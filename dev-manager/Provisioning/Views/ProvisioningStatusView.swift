@@ -125,7 +125,8 @@ struct ProvisioningStatusView: View {
             if let presentation = model.messagePresentation,
                presentation.isError || (model.activeToolID == nil && model.activeInspectionID == nil) {
                 noticeView(presentation)
-            } else if let issue = model.supportedEnvironmentIssue {
+            }
+            if let issue = model.supportedEnvironmentIssue {
                 noticeView(.error("Machine-changing setup is disabled: \(issue)"))
             }
 

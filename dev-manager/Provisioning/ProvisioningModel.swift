@@ -1,7 +1,27 @@
 import Combine
 import Darwin
+import Darwin.membership
 import Foundation
 import AppKit
+
+nonisolated enum ProvisioningAdminEligibility: Sendable {
+    case checking, administrator, notAdministrator, unverified
+
+    static func lookup() async -> Self {
+        await Task.detached(priority: .userInitiated) {
+            // Query macOS membership for the app account, not the inherited
+            // process groups or the user currently at the console.
+            let adminGID: gid_t = 80 // macOS built-in admin group
+            var user = uuid_t(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            var group = user
+            var isMember: Int32 = 0
+            guard mbr_uid_to_uuid(geteuid(), &user) == 0,
+                  mbr_gid_to_uuid(adminGID, &group) == 0,
+                  mbr_check_membership(&user, &group, &isMember) == 0 else { return Self.unverified }
+            return isMember == 1 ? Self.administrator : Self.notAdministrator
+        }.value
+    }
+}
 
 /// Host-facing work is kept behind small closures so model operation tests can
 /// control completion without launching installers or probing the machine.
@@ -15,6 +35,7 @@ struct ProvisioningModelDependencies {
     let copyLoginCode: @MainActor @Sendable (String) -> Void
     let inspectGitHubAuth: @Sendable (ProvisioningGitHubCLIContext, String) async -> GitHubAuthStatus
     let inspectGitHubAuthSummary: @Sendable (ProvisioningGitHubCLIContext) async -> GitHubAuthSummary
+    let adminEligibility: @Sendable () async -> ProvisioningAdminEligibility
     let inspect: @Sendable () async -> ProvisioningInspection
     let inspectTarget: @Sendable (ProvisioningCheck.ID) async -> ProvisioningTargetedInspection
     let requestCommandLineTools: CommandLineToolsRequester
@@ -33,6 +54,7 @@ struct ProvisioningModelDependencies {
         copyLoginCode: @escaping @MainActor @Sendable (String) -> Void = { _ in },
         inspectGitHubAuth: (@Sendable (ProvisioningGitHubCLIContext, String) async -> GitHubAuthStatus)? = nil,
         inspectGitHubAuthSummary: @escaping @Sendable (ProvisioningGitHubCLIContext) async -> GitHubAuthSummary = { _ in .unsupported },
+        adminEligibility: @escaping @Sendable () async -> ProvisioningAdminEligibility = { await ProvisioningAdminEligibility.lookup() },
         inspect: @escaping @Sendable () async -> ProvisioningInspection = { await ProvisioningInspector.inspect() },
         inspectTarget: @escaping @Sendable (ProvisioningCheck.ID) async -> ProvisioningTargetedInspection = { await ProvisioningInspector.inspect(target: $0) },
         requestCommandLineTools: CommandLineToolsRequester? = nil,
@@ -53,6 +75,7 @@ struct ProvisioningModelDependencies {
             GitHubAuthStatus(host: host, outcome: .unverified(reason: .unknownState), environmentCredential: nil)
         }
         self.inspectGitHubAuthSummary = inspectGitHubAuthSummary
+        self.adminEligibility = adminEligibility
         self.inspect = inspect
         self.inspectTarget = inspectTarget
         self.requestCommandLineTools = requestCommandLineTools ?? Self.defaultCommandLineToolsRequester
@@ -263,7 +286,31 @@ final class ProvisioningModel: ObservableObject {
         }
     }
 
-    var supportedEnvironmentIssue: String? { Self.environmentIssue }
+    @Published private var adminEligibility: ProvisioningAdminEligibility = .checking
+    private var adminEligibilityRequest: UUID?
+
+    func refreshAdminEligibilityOnOpen() async {
+        guard !Task.isCancelled else { return }
+        let request = UUID()
+        adminEligibilityRequest = request
+        adminEligibility = .checking
+        let eligibility = await dependencies.adminEligibility()
+        guard !Task.isCancelled, adminEligibilityRequest == request else { return }
+        adminEligibility = eligibility
+    }
+
+    var supportedEnvironmentIssue: String? {
+        var issues: [String] = []
+        if !Self.isAppleSilicon { issues.append("this is not an Apple Silicon process") }
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 15 { issues.append("macOS 15 or later is required") }
+        switch adminEligibility {
+        case .checking: issues.append("administrator membership is being checked")
+        case .administrator: break
+        case .notAdministrator: issues.append("the app’s user account is not an administrator")
+        case .unverified: issues.append("administrator membership could not be verified")
+        }
+        return issues.isEmpty ? nil : issues.joined(separator: "; ")
+    }
 
     private func showProgress(_ text: String) { messagePresentation = .progress(text) }
     private func showError(_ text: String) { messagePresentation = .error(text) }
@@ -513,11 +560,7 @@ final class ProvisioningModel: ObservableObject {
         commandLineToolsRequestNeedsCheck = false
         homebrewHandoffNeedsCheck = false
         refreshShellInspection()
-        if let supportedEnvironmentIssue {
-            showError("Machine-changing setup is disabled: \(supportedEnvironmentIssue)")
-        } else {
-            clearMessage()
-        }
+        clearMessage()
     }
 
     func checkTool(_ id: ProvisioningCheck.ID) async {
@@ -1231,29 +1274,11 @@ final class ProvisioningModel: ObservableObject {
         checks = checks.map { $0.id == .developerTools ? ProvisioningCheck(id: .developerTools, state: state) : $0 }
     }
 
-    private static var environmentIssue: String? {
-        var issues: [String] = []
-        if !isAppleSilicon { issues.append("this is not an Apple Silicon process") }
-        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 15 { issues.append("macOS 15 or later is required") }
-        if !isLoggedInAdministrator { issues.append("the logged-in user is not an administrator") }
-        return issues.isEmpty ? nil : issues.joined(separator: "; ")
-    }
-
     private static var isAppleSilicon: Bool {
         var systemInfo = utsname()
         uname(&systemInfo)
         return withUnsafeBytes(of: &systemInfo.machine) { bytes in
             String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\0")) == "arm64"
         }
-    }
-
-    private static var isLoggedInAdministrator: Bool {
-        guard let adminGroup = getgrnam("admin") else { return false }
-        let adminGID = adminGroup.pointee.gr_gid
-        let count = getgroups(0, nil)
-        guard count >= 0 else { return false }
-        var groups = [gid_t](repeating: 0, count: Int(count))
-        if count > 0 && getgroups(count, &groups) < 0 { return false }
-        return getgid() == adminGID || groups.contains(adminGID)
     }
 }

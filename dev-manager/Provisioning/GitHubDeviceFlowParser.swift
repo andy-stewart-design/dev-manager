@@ -69,6 +69,16 @@ nonisolated struct GitHubDeviceFlowParser {
         return events
     }
 
+    // Match whole prompt lines; never search arbitrary output for a value-shaped token.
+    private static let promptMarker = /\A[!✓✔√→›⚠]\u{FE0F}?[\p{Zs}\t]*/.matchingSemantics(.unicodeScalar)
+    private static let codeLabel = #"(?:one[- ‐‑]time|device|browser) code"#
+    private static let manualCode = try! Regex(#"(?i)\A(?:(?:first )?(?:copy|enter|use) (?:your |the )?)?"# + codeLabel + #" *(?::|：|[–—=]| -) *(?:([A-Za-z0-9-]+)|\( *([A-Za-z0-9-]+) *\))\.?\z"#)
+    private static let copiedCode = try! Regex(#"(?i)\A"# + codeLabel + #" *\( *([A-Za-z0-9-]+) *\) (?:was )?copied to (?:the )?clipboard[.!]?\z"#)
+    private static let clipboardFailure = try! Regex(#"(?i)\A(?:failed|unable) to copy (?:the )?"# + codeLabel + #" to (?:the )?clipboard[.!]?\z"#)
+    private static let browserURL = /(?i)\A(?:open (?:this |the )?url(?: to continue in your (?:web )?browser| in your (?:web )?browser)?|(?:device )?verification (?:url|link)) *(?::|：|[–—=]| -) *(.*)\z/
+    private static let openInBrowser = /(?i)\A(?:press enter to open|open) (.*) in your (?:web )?browser(?:\.{1,3}|…)?\z/
+    private static let diagnosticPromptWords = /(?i)\A(?:first copy|copy|enter|use|one[- ‐‑]time|device|browser|failed to copy|unable to copy|open|press enter|verification|expiring tokens|authentication|host did not issue)\b/
+
     private mutating func parse(_ data: Data, stream: GitHubDeviceFlowStream,
                                 onWarning: ((GitHubDeviceFlowEvent) -> Void)?) throws -> [GitHubDeviceFlowEvent] {
         // Security warnings are facts about lines already read, even if the batch fails.
@@ -92,39 +102,31 @@ nonisolated struct GitHubDeviceFlowParser {
                 while index < scalars.count && ((48...57).contains(scalars[index].value) || scalars[index].value == 59) { index += 1 }
                 guard index < scalars.count, scalars[index].value == 109 else { throw GitHubLoginFailure.unsupportedOutput }
             } else {
-                guard scalar.value >= 32 && scalar.value != 127 && !(128...159).contains(scalar.value) else { throw GitHubLoginFailure.unsupportedOutput }
+                guard scalar.value == 9 || (scalar.value >= 32 && scalar.value != 127 && !(128...159).contains(scalar.value)) else { throw GitHubLoginFailure.unsupportedOutput }
                 clean.unicodeScalars.append(scalar)
             }
             index += 1
         }
+        let trimmed = clean.trimmingCharacters(in: .whitespaces)
+        let prompt = trimmed.replacing(Self.promptMarker, with: "")
+            .replacing(/[\p{Zs}\t]+/, with: " ")
         if diagnosticStream == stream {
             diagnosticStream = nil
-            guard clean.hasPrefix(" "), !clean.trimmingCharacters(in: .whitespaces).isEmpty else { throw GitHubLoginFailure.unsupportedOutput }
-            return []
+            // gh prints one indented clipboard diagnostic. Do not hide a prompt or warning there.
+            if clean.first?.isWhitespace == true, !trimmed.isEmpty,
+               prompt.firstMatch(of: Self.diagnosticPromptWords) == nil,
+               !prompt.contains(" may not support expiring tokens") { return [] }
         }
-        if clean == "! Failed to copy one-time code to clipboard" {
+        if prompt.wholeMatch(of: Self.clipboardFailure) != nil {
             diagnosticStream = stream
             return []
         }
-        if clean.isEmpty { return [] }
-        if clean == "! Expiring tokens require GitHub Enterprise Server 3.23 or later. Requesting a non-expiring token instead." || clean == "! " + hostname.value + " may not support expiring tokens" { return warning(.nonExpiringTokenWarning) }
-        for prefix in ["! ", "✓ ", "✔ ", "√ "] where clean.hasPrefix(prefix) {
-            clean.removeFirst(prefix.count)
-            break
-        }
-        let codePrefix = "First copy your one-time code: "
-        let copiedPrefix = "One-time code ("
-        var candidate: String?
-        var copied = false
-        if clean.hasPrefix(codePrefix) {
-            candidate = String(clean.dropFirst(codePrefix.count))
-        } else if clean.hasPrefix(copiedPrefix) {
-            let suffix = ") copied to clipboard"
-            guard clean.hasSuffix(suffix), clean.count >= copiedPrefix.count + suffix.count else { throw GitHubLoginFailure.unsupportedOutput }
-            candidate = String(clean.dropFirst(copiedPrefix.count).dropLast(suffix.count))
-            copied = true
-        }
-        if let candidate {
+        if trimmed.isEmpty { return [] }
+        let manual = prompt.wholeMatch(of: Self.manualCode)
+        let clipboard = prompt.wholeMatch(of: Self.copiedCode)
+        if let candidate = manual?[1].substring ?? manual?[2].substring ?? clipboard?[1].substring {
+            let candidate = String(candidate)
+            let copied = clipboard != nil
             let bytes = Array(candidate.utf8)
             guard (4...32).contains(bytes.count), bytes.first != 45, bytes.last != 45,
                   bytes.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 }),
@@ -133,15 +135,20 @@ nonisolated struct GitHubDeviceFlowParser {
             code = candidate
             return copied ? [.deviceCode(candidate), .clipboardCopied] : [.deviceCode(candidate)]
         }
-        let urlPrefix = "Open this URL to continue in your web browser: "
-        if clean.hasPrefix(urlPrefix) {
-            let candidate = String(clean.dropFirst(urlPrefix.count))
+        if let value = prompt.wholeMatch(of: Self.browserURL)?.1 ?? prompt.wholeMatch(of: Self.openInBrowser)?.1 {
+            let candidate = String(value)
             guard let parsed = URL(string: candidate), parsed.absoluteString == candidate else { throw GitHubLoginFailure.invalidVerificationURL }
             if hostname.isOAuthAuthorizationFallback(parsed) { throw GitHubLoginFailure.unsupportedDeviceFlow }
             guard hostname.validatesDeviceURL(parsed) else { throw GitHubLoginFailure.invalidVerificationURL }
             if let url { guard url.absoluteString == parsed.absoluteString else { throw GitHubLoginFailure.unsupportedOutput }; return [] }
             url = parsed
             return [.verificationURL(parsed)]
+        }
+        guard !clean.contains("\t") else { throw GitHubLoginFailure.unsupportedOutput }
+        if trimmed == "! Expiring tokens require GitHub Enterprise Server 3.23 or later. Requesting a non-expiring token instead." || trimmed == "! " + hostname.value + " may not support expiring tokens" { return warning(.nonExpiringTokenWarning) }
+        for prefix in ["! ", "✓ ", "✔ ", "√ "] where trimmed.hasPrefix(prefix) {
+            clean = String(trimmed.dropFirst(prefix.count))
+            break
         }
         if clean == "Authentication complete." { return [.authenticationComplete] }
         if clean == "Host did not issue an expiring refreshable token" { return warning(.nonExpiringTokenWarning) }

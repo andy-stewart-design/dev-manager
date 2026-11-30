@@ -65,6 +65,7 @@ struct ProvisioningView: View {
         }
         .padding(20)
         .frame(minWidth: 560, idealWidth: 650, maxWidth: 760, minHeight: 420, idealHeight: 510, maxHeight: 760)
+        .task { await model.refreshAdminEligibilityOnOpen() }
         .task {
             if model.checks.isEmpty {
                 await model.checkAgain()

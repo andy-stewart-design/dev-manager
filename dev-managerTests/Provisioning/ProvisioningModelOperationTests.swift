@@ -7,16 +7,44 @@ import Testing
 @MainActor
 @Suite("Provisioning model operation state", .timeLimit(.minutes(1)))
 struct ProvisioningModelOperationTests {
+    @Test("reopening updates administrator eligibility without another tools inspection")
+    func refreshAdminEligibilityOnReopen() async {
+        let eligibility = AsyncGate<ProvisioningAdminEligibility>()
+        let model = ProvisioningModel(dependencies: .init(
+            adminEligibility: { await eligibility.wait() },
+            inspect: { inspection() }
+        ))
+
+        let first = Task { await model.refreshAdminEligibilityOnOpen() }
+        await eligibility.waitUntilStarted()
+        await eligibility.resolve(.notAdministrator)
+        await first.value
+        await model.checkAgain()
+        #expect(model.supportedEnvironmentIssue?.contains("not an administrator") == true)
+        #expect(model.messagePresentation == nil)
+        #expect(!model.checks.isEmpty)
+
+        let reopened = Task { await model.refreshAdminEligibilityOnOpen() }
+        await eligibility.waitUntilStarted(2)
+        #expect(!model.isSupportedEnvironment)
+        await eligibility.resolve(.administrator)
+        await reopened.value
+        #expect(model.supportedEnvironmentIssue == nil)
+        #expect(model.messagePresentation == nil)
+    }
+
     @Test("full and targeted inspections have distinct derived operation state")
     func inspectionTransitions() async {
         let fullGate = AsyncGate<ProvisioningInspection>()
         let targetGate = AsyncGate<ProvisioningTargetedInspection>()
         let target = ProvisioningCheck.ID.homebrew
         let dependencies = ProvisioningModelDependencies(
+            adminEligibility: { .administrator },
             inspect: { await fullGate.wait() },
             inspectTarget: { _ in await targetGate.wait() }
         )
         let model = ProvisioningModel(dependencies: dependencies)
+        await model.refreshAdminEligibilityOnOpen()
 
         let fullTask = Task { await model.checkAgain() }
         await fullGate.waitUntilStarted()
@@ -50,6 +78,7 @@ struct ProvisioningModelOperationTests {
         let installGate = AsyncGate<ProvisioningProcessResult>()
         let recorder = InstallationRecorderBox()
         let dependencies = ProvisioningModelDependencies(
+            adminEligibility: { .administrator },
             inspect: { await fullGate.wait() },
             inspectTarget: { _ in
                 // The first and second runtime inspections are deliberately
@@ -60,6 +89,7 @@ struct ProvisioningModelOperationTests {
             recordInstallation: { label, result in recorder.record(label, result) }
         )
         let model = ProvisioningModel(dependencies: dependencies)
+        await model.refreshAdminEligibilityOnOpen()
         let fullTask = Task { await model.checkAgain() }
         await fullGate.waitUntilStarted()
         await fullGate.resolve(inspection(fnmState: .missing("fnm missing"), nodeState: .missing("Node missing"), pnpmState: .unverified("Node required")))
@@ -107,6 +137,7 @@ struct ProvisioningModelOperationTests {
         let calls = CallCounter()
         let installCalls = CallCounter()
         let dependencies = ProvisioningModelDependencies(
+            adminEligibility: { .administrator },
             inspect: {
                 switch await calls.next() {
                 case 0: return await inspectionProbe.wait()
@@ -120,6 +151,7 @@ struct ProvisioningModelOperationTests {
             }
         )
         let model = ProvisioningModel(dependencies: dependencies)
+        await model.refreshAdminEligibilityOnOpen()
         await model.checkAgain()
         let checksBeforeCancellation = model.checks
         let contextBeforeCancellation = model.runtimeContext
@@ -162,10 +194,12 @@ struct ProvisioningModelOperationTests {
         let targetProbe = InspectionProbe<ProvisioningTargetedInspection>()
         let target = ProvisioningCheck.ID.fnm
         let dependencies = ProvisioningModelDependencies(
+            adminEligibility: { .administrator },
             inspect: { await fullProbe.wait() },
             inspectTarget: { _ in await targetProbe.wait() }
         )
         let model = ProvisioningModel(dependencies: dependencies)
+        await model.refreshAdminEligibilityOnOpen()
         await model.checkAgain()
         let checksBeforeCancellation = model.checks
 
@@ -202,6 +236,7 @@ struct ProvisioningModelOperationTests {
         let installCalls = CallCounter()
         let recorder = InstallationRecorderBox()
         let dependencies = ProvisioningModelDependencies(
+            adminEligibility: { .administrator },
             inspect: { await fullGate.wait() },
             inspectTarget: { _ in await preflightGate.wait() },
             installFNM: {
@@ -211,6 +246,7 @@ struct ProvisioningModelOperationTests {
             recordInstallation: { label, result in recorder.record(label, result) }
         )
         let model = ProvisioningModel(dependencies: dependencies)
+        await model.refreshAdminEligibilityOnOpen()
         let fullTask = Task { await model.checkAgain() }
         await fullGate.waitUntilStarted()
         await fullGate.resolve(inspection(fnmState: .missing("fnm missing"), nodeState: .missing("Node missing"), pnpmState: .unverified("Node required")))
@@ -260,6 +296,7 @@ struct ProvisioningModelOperationTests {
         let targetGate = AsyncGate<ProvisioningTargetedInspection>()
         let callbackBox = CallbackBox()
         let dependencies = ProvisioningModelDependencies(
+            adminEligibility: { .administrator },
             inspect: { await fullGate.wait() },
             inspectTarget: { _ in await targetGate.wait() },
             requestCommandLineTools: { completion in
@@ -267,6 +304,7 @@ struct ProvisioningModelOperationTests {
             }
         )
         let model = ProvisioningModel(dependencies: dependencies)
+        await model.refreshAdminEligibilityOnOpen()
         let fullTask = Task { await model.checkAgain() }
         await fullGate.waitUntilStarted()
         await fullGate.resolve(inspection(developerToolsState: .missing("developer tools missing")))
@@ -305,6 +343,7 @@ struct ProvisioningModelOperationTests {
         let preflightProbe = InspectionProbe<ProvisioningTargetedInspection>()
         let installCalls = CallCounter()
         let dependencies = ProvisioningModelDependencies(
+            adminEligibility: { .administrator },
             inspect: { await fullProbe.wait() },
             inspectTarget: { _ in await preflightProbe.wait() },
             installFNM: {
@@ -313,6 +352,7 @@ struct ProvisioningModelOperationTests {
             }
         )
         let model = ProvisioningModel(dependencies: dependencies)
+        await model.refreshAdminEligibilityOnOpen()
         await model.checkAgain()
 
         let cancelled = Task { await model.installRuntimeTool(.fnm) }
@@ -338,6 +378,7 @@ struct ProvisioningModelOperationTests {
         let installStarted = AsyncSignal()
         let recorder = InstallationRecorderBox()
         let dependencies = ProvisioningModelDependencies(
+            adminEligibility: { .administrator },
             inspect: { await fullProbe.wait() },
             inspectTarget: { _ in await targetProbe.wait() },
             installFNM: {
@@ -347,6 +388,7 @@ struct ProvisioningModelOperationTests {
             recordInstallation: { label, result in recorder.record(label, result) }
         )
         let model = ProvisioningModel(dependencies: dependencies)
+        await model.refreshAdminEligibilityOnOpen()
         await model.checkAgain()
         let installTask = Task { await model.installRuntimeTool(.fnm) }
         await targetProbe.waitUntilStarted()
@@ -381,12 +423,14 @@ struct ProvisioningModelOperationTests {
         let installGate = AsyncGate<ProvisioningProcessResult>()
         let recorder = InstallationRecorderBox()
         let dependencies = ProvisioningModelDependencies(
+            adminEligibility: { .administrator },
             inspect: { await fullGate.wait() },
             inspectTarget: { _ in await targetGate.wait() },
             installFNM: { await installGate.wait() },
             recordInstallation: { label, result in recorder.record(label, result) }
         )
         let model = ProvisioningModel(dependencies: dependencies)
+        await model.refreshAdminEligibilityOnOpen()
         let fullTask = Task { await model.checkAgain() }
         await fullGate.waitUntilStarted()
         await fullGate.resolve(inspection(fnmState: .missing("fnm missing"), nodeState: .missing("Node missing"), pnpmState: .unverified("Node required")))

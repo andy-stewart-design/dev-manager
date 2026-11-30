@@ -25,11 +25,37 @@ struct GitHubLoginValueTests {
 
     @Test func splitUTF8ANSIAndCRLF() throws {
         var parser = GitHubDeviceFlowParser(hostname: try GitHubHostname("github.com"))
-        let text = "\u{1b}[32m! First copy your one-time code: aB12-C9D0\u{1b}[0m\r\nOpen this URL to continue in your web browser: https://github.com/login/device\r\n✓ Authentication complete.\n! Authentication credentials saved in plain text\n"
+        let text = "\u{1b}[32m⚠️  FIRST\tCOPY your One Time Code ： (aB12-C9D0).\u{1b}[0m\r\nOpen this URL to continue in your web browser: https://github.com/login/device\r\n✓ Authentication complete.\n! Authentication credentials saved in plain text\n"
         var events: [GitHubDeviceFlowEvent] = []
         for byte in text.utf8 { events += try parser.consume(Data([byte]), stream: .stderr) }
         events += try parser.finish()
         #expect(events == [.deviceCode("aB12-C9D0"), .verificationURL(try #require(URL(string: "https://github.com/login/device"))), .authenticationComplete, .plaintextStorageWarning])
+    }
+
+    @Test func alternatePromptTranscripts() throws {
+        let host = try GitHubHostname("github.com")
+        let url = try #require(URL(string: "https://github.com/login/device"))
+        for (transcript, copied) in [
+            ("✔ DEVICE CODE  ( ABC1-2345 ) was copied to the Clipboard!\nPress Enter to open https://github.com/login/device in your browser... ", true),
+            ("⚠ Unable to copy the One Time Code to the clipboard.\n  platform diagnostic\n→ Enter your browser code — ABC1-2345\nVerification link： https://github.com/login/device\n✓ Authentication complete.\n", false),
+            ("Device code: ABC1-2345\nOpen https://github.com/login/device in your web browser.\n", false)
+        ] {
+            var parser = GitHubDeviceFlowParser(hostname: host)
+            let events = try parser.consume(Data(transcript.utf8), stream: .stderr) + parser.finish()
+            #expect(events.filter { $0 != .authenticationComplete } == [.deviceCode("ABC1-2345")] + (copied ? [.clipboardCopied] : []) + [.verificationURL(url)])
+        }
+    }
+
+    @Test func recognizablePromptsStillRequireWholeValues() throws {
+        let host = try GitHubHostname("github.com")
+        for line in ["Build number: ABC1-2345", "Copy your device code: ABC1-2345 OTHER-987", "Device code: [ABC1-2345]extra", "Device code: prefix/ABC1-2345", "Browser code:", "Accept https://github.com/login/device"] {
+            var parser = GitHubDeviceFlowParser(hostname: host)
+            #expect(throws: GitHubLoginFailure.unsupportedOutput) { try parser.consume(Data((line + "\n").utf8), stream: .stderr) }
+        }
+        for value in ["http://github.com/login/device", "https://evil.example/login/device", "https://github.com/login/device https://evil.example/login/device", "https://github.com/login/device?extra", ""] {
+            var parser = GitHubDeviceFlowParser(hostname: host)
+            #expect(throws: GitHubLoginFailure.invalidVerificationURL) { try parser.consume(Data("Verification URL — \(value)\n".utf8), stream: .stderr) }
+        }
     }
 
     @Test func streamBuffersAndDuplicates() throws {

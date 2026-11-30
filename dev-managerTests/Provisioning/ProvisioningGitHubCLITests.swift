@@ -12,6 +12,7 @@ struct ProvisioningGitHubCLITests {
         let installCalls = GitHubCLICallCounter()
         let homebrew = ProvisioningCheck(id: .homebrew, state: .ready("Homebrew"))
         let dependencies = ProvisioningModelDependencies(
+            adminEligibility: { .administrator },
             inspect: {
                 ProvisioningInspection(
                     developerTools: ProvisioningCheck(id: .developerTools, state: .ready("Apple")),
@@ -43,6 +44,7 @@ struct ProvisioningGitHubCLITests {
             recordInstallation: { _, _ in .failed("test recorder intentionally disabled") }
         )
         let model = ProvisioningModel(dependencies: dependencies)
+        await model.refreshAdminEligibilityOnOpen()
         await model.checkAgain()
         #expect(model.checks.first(where: { $0.id == .node })?.state.isMissing == true)
         #expect(model.canInstallGitHubCLI)
