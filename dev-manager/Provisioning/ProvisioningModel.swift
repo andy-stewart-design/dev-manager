@@ -121,7 +121,8 @@ final class ProvisioningModel: ObservableObject {
     @Published var loginHostInput = "github.com"
     enum LoginState: Equatable {
         case entry(error: Bool), preflight, waiting(code: String?, url: URL?), verifying
-        case blocked(String), success(login: String, cancelled: Bool, plaintext: Bool, nonExpiring: Bool), error(String), cancelled
+        case blocked(String), success(login: String), error(String), cancelled
+        case verifiedAfterAttempt(login: String, source: GitHubCredentialSource, reason: String)
     }
     @Published private(set) var loginState: LoginState = .entry(error: false)
     @Published private(set) var loginCodeCopied = false
@@ -132,7 +133,6 @@ final class ProvisioningModel: ObservableObject {
     private var loginCode: String?
     private var loginURL: URL?
     private var loginOpenedBrowser = false
-    private var loginWarned = false
 
     @Published private(set) var operationState: OperationState?
     @Published private(set) var checks: [ProvisioningCheck] = []
@@ -664,7 +664,7 @@ final class ProvisioningModel: ObservableObject {
         gitHubAuthGeneration = UUID()
         isCheckingGitHubAuth = false
         gitHubAuthStatus = nil
-        loginCode = nil; loginURL = nil; loginCodeCopied = false; loginOpenedBrowser = false; loginWarned = false
+        loginCode = nil; loginURL = nil; loginCodeCopied = false; loginOpenedBrowser = false
         operationState = .githubLogin(token: token)
         if isShowingLogin { loginState = .preflight }
         else { loginCoordinator.cancelForOwnerToken(token) }
@@ -683,27 +683,35 @@ final class ProvisioningModel: ObservableObject {
         case .verifying:
             loginCodeCopied = false
             if isShowingLogin { loginState = .verifying }
+        case let .reportedWarnings(plaintext, nonExpiring):
+            if plaintext { plaintextWarningHosts.insert(host.value) }
+            if nonExpiring { nonExpiringWarningHosts.insert(host.value) }
         case let .completed(post, result, cancelled):
-            guard post.host == host.value else {
-                if isShowingLogin { loginState = .error("Authentication status could not be verified.") }; return
-            }
-            gitHubAuthStatus = post
-            if case let .authenticated(login, _) = post.outcome {
-                let plaintext = result.warnedAboutPlaintextStorage || loginWarned
-                if plaintext { plaintextWarningHosts.insert(host.value) }
-                if result.warnedAboutNonExpiringToken { nonExpiringWarningHosts.insert(host.value) }
-                if isShowingLogin { loginState = .success(login: login, cancelled: cancelled, plaintext: plaintext, nonExpiring: nonExpiringWarningHosts.contains(host.value)) }
-            } else if isShowingLogin {
-                if cancelled { loginState = .cancelled }
-                else {
-                    switch result.completion {
-                    case let .failed(failure): loginState = .error(failure.localizedDescription)
-                    case .exited(0): loginState = .error("Sign-in finished but could not be verified. No authenticated account is confirmed.")
-                    case .exited: loginState = .error("GitHub CLI could not complete login.")
-                    case .cleanupUnconfirmed: loginState = .blocked(GitHubLoginCoordinator.cleanupMessage)
-                    case .cancelled: loginState = .cancelled
-                    }
+            let reason: String?
+            if cancelled { reason = GitHubLoginFailure.cancelled.localizedDescription }
+            else {
+                switch result.completion {
+                case let .failed(failure): reason = failure.localizedDescription
+                case .exited(0): reason = nil
+                case .exited: reason = GitHubLoginFailure.processFailed.localizedDescription
+                case .cleanupUnconfirmed: reason = GitHubLoginCoordinator.cleanupMessage
+                case .cancelled: reason = GitHubLoginFailure.cancelled.localizedDescription
                 }
+            }
+            if post.host == host.value { gitHubAuthStatus = post }
+            guard isShowingLogin else { return }
+            if post.host == host.value, case let .authenticated(login, source) = post.outcome {
+                if let reason {
+                    loginState = .verifiedAfterAttempt(login: login, source: source, reason: reason)
+                } else if case .environment = source {
+                    loginState = .verifiedAfterAttempt(login: login, source: source, reason: "The GitHub CLI sign-in command exited successfully.")
+                } else {
+                    loginState = .success(login: login)
+                }
+            } else if cancelled {
+                loginState = .cancelled
+            } else {
+                loginState = .error([reason, "Authentication was not verified."].compactMap { $0 }.joined(separator: " "))
             }
         case .finished:
             if isShowingLogin {
@@ -736,8 +744,7 @@ final class ProvisioningModel: ObservableObject {
         case let .verificationURL(url):
             guard host.validatesDeviceURL(url) else { return }
             loginURL = url
-        case .plaintextStorageWarning: loginWarned = true
-        case .authenticationComplete, .nonExpiringTokenWarning: break
+        case .authenticationComplete, .plaintextStorageWarning, .nonExpiringTokenWarning: return
         }
         loginState = .waiting(code: loginCode, url: loginURL)
         if loginCode != nil, let url = loginURL, !loginOpenedBrowser {

@@ -170,7 +170,7 @@ nonisolated enum GitHubAuthService {
         case "success":
             guard succeeded else { return status(.unverified(reason: .processFailure)) }
             guard let login = entry.login, !login.isEmpty, login.utf8.count <= 100,
-                  login.unicodeScalars.allSatisfy({ $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-") }) else {
+                  login.unicodeScalars.allSatisfy({ $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_") }) else {
                 return status(.unverified(reason: .malformedResponse))
             }
             let credentialSource = source(entry.tokenSource)

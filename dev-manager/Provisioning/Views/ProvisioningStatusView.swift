@@ -37,7 +37,7 @@ enum GitHubAuthSummaryPresentation {
                 if let name = status.environmentCredential { text += "\nEnvironment credential present: \(name.rawValue)." }
             } else { text += "Authentication status has not been checked." }
             if plaintext.contains(host.lowercased()) { text += "\nThe CLI reported plaintext credential storage for this host." }
-            if nonExpiring.contains(host.lowercased()) { text += "\nGitHub CLI reported that this host issued a non-expiring token." }
+            if nonExpiring.contains(host.lowercased()) { text += "\nGitHub CLI reported non-expiring token use or fallback for this host." }
             return text
         }
         var blocks = [block(status, host)]

@@ -30,6 +30,14 @@ struct GitHubAuthServiceTests {
         #expect(!String(describing: parse(unknown)).contains("/secret/path"))
     }
 
+    @Test func managedLoginAllowsUnderscoreWithoutRelaxingDisplaySafety() {
+        let json = #"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"octocat_enterprise"}]}}"#
+        #expect(parse(json).outcome == .authenticated(login: "octocat_enterprise", source: .unknown))
+        for unsafe in ["name with spaces", "name👀", #"name\u001b"#, String(repeating: "a", count: 101)] {
+            #expect(parse(json.replacingOccurrences(of: "octocat_enterprise", with: unsafe)).outcome == .unverified(reason: .malformedResponse))
+        }
+    }
+
     @Test func accountsAndEmptyResults() {
         #expect(parse(#"{"hosts":{}}"#).outcome == .notSignedIn)
         #expect(parse(#"{"hosts":{"github.com":[]}}"#).outcome == .notSignedIn)

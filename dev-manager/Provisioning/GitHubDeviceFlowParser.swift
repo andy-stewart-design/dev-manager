@@ -5,7 +5,7 @@ nonisolated enum GitHubDeviceFlowEvent: Equatable, Sendable {
     case deviceCode(String), clipboardCopied, verificationURL(URL), plaintextStorageWarning, nonExpiringTokenWarning, authenticationComplete
 }
 nonisolated enum GitHubLoginFailure: Error, Equatable, Sendable, LocalizedError {
-    case unsupportedCLI, unsupportedOutput, invalidVerificationURL, processFailed
+    case unsupportedCLI, unsupportedOutput, unsupportedDeviceFlow, invalidVerificationURL, processFailed
     case deadlineExceeded, outputLimitExceeded, cancelled, unavailable
     case capabilityCheckFailed, capabilityCheckTimedOut, unrecognizedCapabilities
 
@@ -16,6 +16,7 @@ nonisolated enum GitHubLoginFailure: Error, Equatable, Sendable, LocalizedError 
         case .unrecognizedCapabilities: "Could not confirm required GitHub CLI sign-in options. Check your GitHub CLI installation."
         case .unsupportedCLI: "This GitHub CLI version is not supported."
         case .unsupportedOutput: "GitHub CLI returned unrecognized login output."
+        case .unsupportedDeviceFlow: "GitHub CLI switched from device sign-in to a browser authorization flow that Dev Manager does not support. In Terminal, run gh auth login, choose the intended host when prompted, then return to Dev Manager and check authentication again."
         case .invalidVerificationURL: "GitHub CLI returned an invalid verification URL."
         case .processFailed: "GitHub CLI could not complete login."
         case .deadlineExceeded: "The login timed out."
@@ -37,7 +38,8 @@ nonisolated struct GitHubDeviceFlowParser {
 
     init(hostname: GitHubHostname) { self.hostname = hostname }
 
-    mutating func consume(_ data: Data, stream: GitHubDeviceFlowStream) throws -> [GitHubDeviceFlowEvent] {
+    mutating func consume(_ data: Data, stream: GitHubDeviceFlowStream,
+                          onWarning: ((GitHubDeviceFlowEvent) -> Void)? = nil) throws -> [GitHubDeviceFlowEvent] {
         guard data.count <= 65_536 - received else { throw GitHubLoginFailure.outputLimitExceeded }
         received += data.count
         var pending: Data
@@ -50,7 +52,7 @@ nonisolated struct GitHubDeviceFlowParser {
         while let newline = pending.firstIndex(of: 10) {
             let line = Data(pending[..<newline])
             pending.removeSubrange(...newline)
-            events += try parse(line, stream: stream)
+            events += try parse(line, stream: stream, onWarning: onWarning)
         }
         switch stream {
         case .stdout: stdout = pending
@@ -59,15 +61,22 @@ nonisolated struct GitHubDeviceFlowParser {
         return events
     }
 
-    mutating func finish() throws -> [GitHubDeviceFlowEvent] {
+    mutating func finish(onWarning: ((GitHubDeviceFlowEvent) -> Void)? = nil) throws -> [GitHubDeviceFlowEvent] {
         var events: [GitHubDeviceFlowEvent] = []
-        if !stdout.isEmpty { events += try parse(stdout, stream: .stdout); stdout.removeAll() }
-        if !stderr.isEmpty { events += try parse(stderr, stream: .stderr); stderr.removeAll() }
+        if !stdout.isEmpty { events += try parse(stdout, stream: .stdout, onWarning: onWarning); stdout.removeAll() }
+        if !stderr.isEmpty { events += try parse(stderr, stream: .stderr, onWarning: onWarning); stderr.removeAll() }
         guard diagnosticStream == nil, code != nil, url != nil else { throw GitHubLoginFailure.unsupportedOutput }
         return events
     }
 
-    private mutating func parse(_ data: Data, stream: GitHubDeviceFlowStream) throws -> [GitHubDeviceFlowEvent] {
+    private mutating func parse(_ data: Data, stream: GitHubDeviceFlowStream,
+                                onWarning: ((GitHubDeviceFlowEvent) -> Void)?) throws -> [GitHubDeviceFlowEvent] {
+        // Security warnings are facts about lines already read, even if the batch fails.
+        func warning(_ event: GitHubDeviceFlowEvent) -> [GitHubDeviceFlowEvent] {
+            guard let onWarning else { return [event] }
+            onWarning(event)
+            return []
+        }
         guard var line = String(data: data, encoding: .utf8) else { throw GitHubLoginFailure.unsupportedOutput }
         if line.hasSuffix("\r") { line.removeLast() }
         // Only SGR formatting is accepted, not arbitrary terminal control sequences.
@@ -98,7 +107,7 @@ nonisolated struct GitHubDeviceFlowParser {
             return []
         }
         if clean.isEmpty { return [] }
-        if clean == "! Expiring tokens require GitHub Enterprise Server 3.23 or later. Requesting a non-expiring token instead." || clean == "! " + hostname.value + " may not support expiring tokens" { return [.nonExpiringTokenWarning] }
+        if clean == "! Expiring tokens require GitHub Enterprise Server 3.23 or later. Requesting a non-expiring token instead." || clean == "! " + hostname.value + " may not support expiring tokens" { return warning(.nonExpiringTokenWarning) }
         for prefix in ["! ", "✓ ", "✔ ", "√ "] where clean.hasPrefix(prefix) {
             clean.removeFirst(prefix.count)
             break
@@ -127,14 +136,16 @@ nonisolated struct GitHubDeviceFlowParser {
         let urlPrefix = "Open this URL to continue in your web browser: "
         if clean.hasPrefix(urlPrefix) {
             let candidate = String(clean.dropFirst(urlPrefix.count))
-            guard let parsed = URL(string: candidate), parsed.absoluteString == candidate, hostname.validatesDeviceURL(parsed) else { throw GitHubLoginFailure.invalidVerificationURL }
+            guard let parsed = URL(string: candidate), parsed.absoluteString == candidate else { throw GitHubLoginFailure.invalidVerificationURL }
+            if hostname.isOAuthAuthorizationFallback(parsed) { throw GitHubLoginFailure.unsupportedDeviceFlow }
+            guard hostname.validatesDeviceURL(parsed) else { throw GitHubLoginFailure.invalidVerificationURL }
             if let url { guard url.absoluteString == parsed.absoluteString else { throw GitHubLoginFailure.unsupportedOutput }; return [] }
             url = parsed
             return [.verificationURL(parsed)]
         }
         if clean == "Authentication complete." { return [.authenticationComplete] }
-        if clean == "Host did not issue an expiring refreshable token" { return [.nonExpiringTokenWarning] }
-        if clean == "Authentication credentials saved in plain text" { return [.plaintextStorageWarning] }
+        if clean == "Host did not issue an expiring refreshable token" { return warning(.nonExpiringTokenWarning) }
+        if clean == "Authentication credentials saved in plain text" { return warning(.plaintextStorageWarning) }
         if clean == "Configured git protocol" || clean == "You were already logged in to this account" ||
             clean == "Host issues expiring refreshable token" || clean == "Received expiring refreshable token" { return [] }
         let configPrefix = "- gh config set -h "
@@ -142,14 +153,8 @@ nonisolated struct GitHubDeviceFlowParser {
             guard clean == configPrefix + hostname.value + " git_protocol https" else { throw GitHubLoginFailure.unsupportedOutput }
             return []
         }
-        let loginPrefix = "Logged in as "
-        if clean.hasPrefix(loginPrefix) {
-            let login = String(clean.dropFirst(loginPrefix.count))
-            let bytes = Array(login.utf8)
-            guard (1...39).contains(bytes.count), bytes.first != 45, bytes.last != 45, !login.contains("--"),
-                  bytes.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 }) else { throw GitHubLoginFailure.unsupportedOutput }
-            return []
-        }
+        // Informational only. Account identity comes from structured auth status.
+        if clean.hasPrefix("Logged in as ") { return [] }
         if clean.hasPrefix("failed to authenticate via web browser:") { throw GitHubLoginFailure.processFailed }
         throw GitHubLoginFailure.unsupportedOutput
     }

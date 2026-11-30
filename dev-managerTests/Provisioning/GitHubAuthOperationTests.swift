@@ -74,6 +74,34 @@ struct GitHubAuthOperationTests {
         #expect(result.completion == .failed(.unsupportedOutput))
     }
 
+    @Test(arguments: [false, true]) func warningsSurviveBadLine(split: Bool) async throws {
+        let host = try GitHubHostname("enterprise.example")
+        let warnings = "! Authentication credentials saved in plain text\n! Host did not issue an expiring refreshable token\n"
+        let result = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.101.0"), hostname: host, onEvent: { _ in }, environment: [:], helpRun: fakeLoginHelp) { _, _, _, _, _, output in
+            let badLine = "unexpected output\n"
+            if split {
+                for byte in warnings.utf8 { #expect(output(.stderr, Data([byte]))) }
+                #expect(!output(.stderr, Data(badLine.utf8)))
+            } else {
+                #expect(!output(.stderr, Data((warnings + badLine).utf8)))
+            }
+            return .consumerStopped
+        }
+        #expect(result.completion == .failed(.unsupportedOutput))
+        #expect(result.warnedAboutPlaintextStorage && result.warnedAboutNonExpiringToken)
+    }
+
+    @Test func warningTailSurvivesIncompleteFlow() async throws {
+        let host = try GitHubHostname("enterprise.example")
+        let result = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.101.0"), hostname: host, onEvent: { _ in }, environment: [:], helpRun: fakeLoginHelp) { _, _, _, _, _, output in
+            #expect(output(.stdout, Data("! Authentication credentials saved in plain text".utf8)))
+            #expect(output(.stderr, Data("! Host did not issue an expiring refreshable token".utf8)))
+            return .exited(0)
+        }
+        #expect(result.completion == .failed(.unsupportedOutput))
+        #expect(result.warnedAboutPlaintextStorage && result.warnedAboutNonExpiringToken)
+    }
+
     @Test("canonical stable versions use bounded help before login")
     func versions() async throws {
         let host = try GitHubHostname("enterprise.example")

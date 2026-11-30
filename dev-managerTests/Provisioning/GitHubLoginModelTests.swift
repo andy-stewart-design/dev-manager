@@ -105,13 +105,14 @@ struct GitHubLoginModelTests {
         model.continueLogin()
         await operationIdle(model)
         if case .error = model.loginState {} else { Issue.record("expected verification error") }
-        #expect(model.nonExpiringWarningHosts.isEmpty)
+        #expect(model.nonExpiringWarningHosts == ["enterprise.example"])
+        #expect(model.plaintextWarningHosts == ["enterprise.example"])
         #expect(model.selectedAuthHost == "enterprise.example")
         model.dismissLogin()
         model.presentLogin()
         #expect(model.loginHostInput == "github.com")
     }
-    @Test("safe login failures are preserved without confirming plaintext")
+    @Test("safe login failures and CLI warnings are preserved")
     func safeFailure() async {
         let fixture = fullInspection()
         let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, _, _ in
@@ -121,8 +122,26 @@ struct GitHubLoginModelTests {
         model.presentLogin()
         model.continueLogin()
         await operationIdle(model)
-        #expect(model.loginState == .error(GitHubLoginFailure.invalidVerificationURL.localizedDescription))
-        #expect(model.plaintextWarningHosts.isEmpty)
+        #expect(model.loginState == .error(GitHubLoginFailure.invalidVerificationURL.localizedDescription + " Authentication was not verified."))
+        #expect(model.plaintextWarningHosts == ["github.com"])
+    }
+
+    @Test(arguments: [false, true]) func verifiedAccountDoesNotImplyAttemptSucceeded(cancelled: Bool) async {
+        let fixture = fullInspection()
+        let store = LoginTestStore()
+        let source: GitHubCredentialSource = cancelled ? .stored : .environment(.ghToken)
+        let failure: GitHubLoginFailure = cancelled ? .cancelled : .unsupportedDeviceFlow
+        let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, _, _ in
+            .init(completion: cancelled ? .cancelled : .failed(failure), warnedAboutPlaintextStorage: true)
+        }, inspectGitHubAuth: { _, host in
+            let count = await store.incrementStatus()
+            return .init(host: host, outcome: count >= 3 ? .authenticated(login: "active_managed", source: source) : .notSignedIn, environmentCredential: nil)
+        }, inspectGitHubAuthSummary: { _ in .unavailable }, inspect: { fixture }))
+        await model.checkAgain(); await authIdle(model)
+        model.presentLogin(); model.continueLogin(); await operationIdle(model)
+        #expect(model.gitHubAuthStatus?.outcome == .authenticated(login: "active_managed", source: source))
+        #expect(model.loginState == .verifiedAfterAttempt(login: "active_managed", source: source, reason: failure.localizedDescription))
+        #expect(model.plaintextWarningHosts == ["github.com"])
     }
 
     @Test("closing displayed code clears public state while process drains")

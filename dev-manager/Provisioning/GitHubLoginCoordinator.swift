@@ -67,6 +67,7 @@ final class GitHubLoginCoordinator: ObservableObject {
         case blocked(String)
         case waiting
         case event(GitHubDeviceFlowEvent)
+        case reportedWarnings(plaintext: Bool, nonExpiring: Bool)
         case verifying
         case completed(GitHubAuthStatus, GitHubAuthOperationResult, Bool)
         case finished
@@ -120,7 +121,9 @@ final class GitHubLoginCoordinator: ObservableObject {
                 }
             }
             if result.completion == .cleanupUnconfirmed { latchCleanupFailure() }
-            let cancelled = Task.isCancelled || result.completion == .cancelled
+            guard !terminating else { return }
+            update(id, .reportedWarnings(plaintext: result.warnedAboutPlaintextStorage,
+                                         nonExpiring: result.warnedAboutNonExpiringToken))
             guard !terminating else { return }
             guard !cleanupLatched else { update(id, .blocked(Self.cleanupMessage)); return }
             update(id, .verifying)
@@ -134,7 +137,7 @@ final class GitHubLoginCoordinator: ObservableObject {
             if post.outcome == .unavailable(reason: .cleanupUnconfirmed) { latchCleanupFailure() }
             guard !terminating else { return }
             guard !cleanupLatched else { update(id, .blocked(Self.cleanupMessage)); return }
-            update(id, .completed(post, result, cancelled))
+            update(id, .completed(post, result, Task.isCancelled || result.completion == .cancelled))
         }
         publishState()
         return id

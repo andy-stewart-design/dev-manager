@@ -106,21 +106,22 @@ nonisolated private final class GitHubAuthParserState: @unchecked Sendable {
     func consume(_ data: Data, stream: GitHubDeviceFlowStream) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard failure == nil else { return false }
-        do { emit(try parser.consume(data, stream: stream)); return true }
+        do { emit(try parser.consume(data, stream: stream, onWarning: recordWarning)); return true }
         catch { failure = (error as? GitHubLoginFailure) ?? .unsupportedOutput; return false }
     }
     func finish() {
         lock.lock(); defer { lock.unlock() }
         guard failure == nil else { return }
-        do { emit(try parser.finish()) }
+        do { emit(try parser.finish(onWarning: recordWarning)) }
         catch { failure = (error as? GitHubLoginFailure) ?? .unsupportedOutput }
     }
+    private func recordWarning(_ event: GitHubDeviceFlowEvent) {
+        if event == .plaintextStorageWarning { warned = true }
+        if event == .nonExpiringTokenWarning { nonExpiring = true }
+        onEvent(event)
+    }
     private func emit(_ events: [GitHubDeviceFlowEvent]) {
-        for event in events {
-            if event == .plaintextStorageWarning { warned = true }
-            if event == .nonExpiringTokenWarning { nonExpiring = true }
-            onEvent(event)
-        }
+        for event in events { onEvent(event) }
     }
     func snapshot() -> (GitHubLoginFailure?, Bool, Bool) {
         lock.lock(); defer { lock.unlock() }; return (failure, warned, nonExpiring)

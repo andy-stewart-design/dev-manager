@@ -67,14 +67,27 @@ struct GitHubLoginView: View {
                     Spacer()
                     Button("Close") { model.dismissLogin() }.keyboardShortcut(.cancelAction)
                 }
-            case let .success(login, cancelled, plaintext, nonExpiring):
-                Text(cancelled ? "Sign-in was cancelled, but credentials for \(login) on \(model.selectedAuthHost) were saved and verified." : "Signed in as \(login) on \(model.selectedAuthHost).")
-                if plaintext { Text("GitHub CLI reported plaintext credential storage for this host.").foregroundStyle(.orange) }
-                if nonExpiring { Text("GitHub CLI reported that this host issued a non-expiring token.").foregroundStyle(.orange) }
+            case let .success(login):
+                Text("Signed in as \(login) on \(model.selectedAuthHost).")
+                HStack { Spacer(); Button("Done") { model.dismissLogin() }.keyboardShortcut(.defaultAction) }
+            case let .verifiedAfterAttempt(login, source, reason):
+                Text(reason)
+                Text("The follow-up check verified \(login) as the active account on \(model.selectedAuthHost). This check does not attribute the credentials to this attempt.")
+                if case let .environment(name) = source { Text("Credential source: app environment (\(name.rawValue)).") }
                 HStack { Spacer(); Button("Done") { model.dismissLogin() }.keyboardShortcut(.defaultAction) }
             case .cancelled:
                 Text("Sign-in was cancelled; no authenticated account was confirmed.")
                 Button("Close") { model.dismissLogin() }.keyboardShortcut(.cancelAction)
+            }
+            switch model.loginState {
+            case .entry, .preflight, .waiting: EmptyView()
+            default:
+                if model.plaintextWarningHosts.contains(model.selectedAuthHost) {
+                    Text("GitHub CLI reported plaintext credential storage for this host.").foregroundStyle(.orange)
+                }
+                if model.nonExpiringWarningHosts.contains(model.selectedAuthHost) {
+                    Text("GitHub CLI reported non-expiring token use or fallback for this host.").foregroundStyle(.orange)
+                }
             }
         }
         .padding(24)

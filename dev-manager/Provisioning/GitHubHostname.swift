@@ -32,6 +32,20 @@ nonisolated struct GitHubHostname: Equatable, Sendable {
         value = normalized
     }
 
+    /// gh v2.104.0 uses cli/oauth v1.3.0, which defines this web-flow endpoint:
+    /// https://github.com/cli/oauth/blob/v1.3.0/oauth.go
+    /// Classify its exact same-host authorize endpoint for recovery messaging only;
+    /// this URL (including any OAuth query parameters) must never be opened here.
+    func isOAuthAuthorizationFallback(_ url: URL) -> Bool {
+        let raw = url.absoluteString
+        guard raw.utf8.allSatisfy({ $0 >= 33 && $0 <= 126 }),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.fragment == nil else { return false }
+        let endpoint = raw.prefix(while: { $0 != "?" })
+        return endpoint.lowercased() == "https://" + value + "/login/oauth/authorize" &&
+            components.percentEncodedPath == "/login/oauth/authorize"
+    }
+
     func validatesDeviceURL(_ url: URL) -> Bool {
         // Inspect the original authority too: URLComponents can hide an empty port or userinfo.
         let raw = url.absoluteString

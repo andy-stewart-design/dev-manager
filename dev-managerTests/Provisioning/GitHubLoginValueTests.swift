@@ -79,6 +79,32 @@ struct GitHubLoginValueTests {
         #expect(throws: GitHubLoginFailure.unsupportedOutput) { try invalid.consume(Data("! other.example may not support expiring tokens\n".utf8), stream: .stderr) }
     }
 
+    @Test func loggedInLineIsInformationalButControlsAreRejected() throws {
+        var parser = GitHubDeviceFlowParser(hostname: try GitHubHostname("github.com"))
+        #expect(try parser.consume(Data("✓ Logged in as managed_name [display text] 🐙\n".utf8), stream: .stderr).isEmpty)
+        #expect(throws: GitHubLoginFailure.unsupportedOutput) {
+            try parser.consume(Data("Logged in as name\u{1b}[2J\n".utf8), stream: .stderr)
+        }
+    }
+
+    @Test func oauthFallbackIsNeverADeviceURL() throws {
+        let host = try GitHubHostname("enterprise.example")
+        let fallback = "https://enterprise.example/login/oauth/authorize?client_id=example&state=private"
+        #expect(!host.validatesDeviceURL(try #require(URL(string: fallback))))
+        var parser = GitHubDeviceFlowParser(hostname: host)
+        #expect(throws: GitHubLoginFailure.unsupportedDeviceFlow) {
+            try parser.consume(Data("Open this URL to continue in your web browser: \(fallback)\n".utf8), stream: .stderr)
+        }
+        for url in ["https://other.example/login/oauth/authorize", "https://enterprise.example:443/login/oauth/authorize", "https://@enterprise.example/login/oauth/authorize", "https://enterprise.example/login/oauth/authorize#fragment", "https://enterprise.example/login/device?extra"] {
+            #expect(throws: GitHubLoginFailure.invalidVerificationURL) {
+                try parser.consume(Data("Open this URL to continue in your web browser: \(url)\n".utf8), stream: .stderr)
+            }
+        }
+        let message = GitHubLoginFailure.unsupportedDeviceFlow.localizedDescription
+        #expect(message.contains("gh auth login") && message.contains("check authentication again"))
+        #expect(!message.contains("private"))
+    }
+
     @Test func limitAndIncompleteFlow() throws {
         var parser = GitHubDeviceFlowParser(hostname: try GitHubHostname("github.com"))
         _ = try parser.consume(Data("! First copy your one-time code: AB12".utf8), stream: .stderr)
