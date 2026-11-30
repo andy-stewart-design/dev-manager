@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct ProvisioningView: View {
-    @StateObject private var model = ProvisioningModel()
+    @StateObject private var model: ProvisioningModel
     @Environment(\.dismiss) private var dismiss
     @State private var isShowingAdvancedSheet = false
     @State private var pendingConsent: ProvisioningConsent?
@@ -9,11 +9,14 @@ struct ProvisioningView: View {
     @State private var pendingFixtureHandoff: FixtureHandoff?
     let onFixtureReady: (URL, String) -> Void
 
-    init(onFixtureReady: @escaping (URL, String) -> Void = { _, _ in }) {
+    init(loginCoordinator: GitHubLoginCoordinator, onFixtureReady: @escaping (URL, String) -> Void = { _, _ in }) {
+        _model = StateObject(wrappedValue: ProvisioningModel(loginCoordinator: loginCoordinator))
         self.onFixtureReady = onFixtureReady
     }
 #else
-    init() {}
+    init(loginCoordinator: GitHubLoginCoordinator) {
+        _model = StateObject(wrappedValue: ProvisioningModel(loginCoordinator: loginCoordinator))
+    }
 #endif
 
     var body: some View {

@@ -127,7 +127,8 @@ final class ProvisioningModel: ObservableObject {
     @Published private(set) var loginCodeCopied = false
     @Published private(set) var plaintextWarningHosts: Set<String> = []
     @Published private(set) var nonExpiringWarningHosts: Set<String> = []
-    private var loginTask: Task<Void, Never>?
+    let loginCoordinator: GitHubLoginCoordinator
+    private var loginCoordinatorSubscription: AnyCancellable?
     private var loginCode: String?
     private var loginURL: URL?
     private var loginOpenedBrowser = false
@@ -245,7 +246,8 @@ final class ProvisioningModel: ObservableObject {
     private(set) var githubCLIContext: ProvisioningGitHubCLIContext? = nil
 
     @MainActor
-    init(dependencies: ProvisioningModelDependencies? = nil) {
+    init(dependencies: ProvisioningModelDependencies? = nil, loginCoordinator: GitHubLoginCoordinator? = nil) {
+        self.loginCoordinator = loginCoordinator ?? GitHubLoginCoordinator()
         self.dependencies = dependencies ?? ProvisioningModelDependencies(runGitHubLogin: { context, host, event in
             await GitHubAuthOperation.run(using: context, hostname: host, onEvent: event)
         }, openLoginURL: { _ = NSWorkspace.shared.open($0) }, copyLoginCode: { code in
@@ -256,6 +258,9 @@ final class ProvisioningModel: ObservableObject {
         }, inspectGitHubAuthSummary: { context in
             await GitHubAuthService.summary(using: context)
         })
+        loginCoordinatorSubscription = self.loginCoordinator.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
     }
 
     var supportedEnvironmentIssue: String? { Self.environmentIssue }
@@ -558,15 +563,29 @@ final class ProvisioningModel: ObservableObject {
         let inspect = dependencies.inspectGitHubAuth
         gitHubAuthStatus = GitHubAuthStatus(host: host, outcome: .checking, environmentCredential: nil)
         isCheckingGitHubAuth = true
-        gitHubAuthTask = Task { [weak self] in
-            let status = await inspect(context, host)
-            guard !Task.isCancelled, let self,
+        gitHubAuthTask = loginCoordinator.startRead(operation: { await inspect(context, host) }, cleanupFailed: { $0.outcome == .unavailable(reason: .cleanupUnconfirmed) }, update: { [weak self] status in
+            guard let self,
                   self.gitHubAuthGeneration == generation,
                   self.githubCLIContext == context, self.selectedAuthHost == host, status.host == host else { return }
             self.gitHubAuthStatus = status
             self.isCheckingGitHubAuth = false
             self.gitHubAuthTask = nil
             self.startGitHubAuthSummary(context: context, host: host)
+        }, cancelled: { [weak self] in
+            guard let self, self.gitHubAuthGeneration == generation else { return }
+            if self.selectedAuthHost == host, self.gitHubAuthStatus?.host == host,
+               self.gitHubAuthStatus?.outcome == .checking {
+                self.gitHubAuthStatus = GitHubAuthStatus(host: host, outcome: .unverified(reason: .unknownState), environmentCredential: nil)
+            }
+            self.isCheckingGitHubAuth = false
+            self.gitHubAuthTask = nil
+        })
+        if gitHubAuthTask == nil {
+            if gitHubAuthGeneration == generation, selectedAuthHost == host,
+               gitHubAuthStatus?.host == host, gitHubAuthStatus?.outcome == .checking {
+                gitHubAuthStatus = GitHubAuthStatus(host: host, outcome: .unverified(reason: .unknownState), environmentCredential: nil)
+            }
+            isCheckingGitHubAuth = false
         }
     }
 
@@ -583,19 +602,23 @@ final class ProvisioningModel: ObservableObject {
         let generation = gitHubAuthSummaryGeneration
         let inspect = dependencies.inspectGitHubAuthSummary
         isCheckingGitHubAuthSummary = true
-        gitHubAuthSummaryTask = Task { [weak self] in
-            let summary = await inspect(context)
-            guard !Task.isCancelled, let self, self.gitHubAuthSummaryGeneration == generation,
+        gitHubAuthSummaryTask = loginCoordinator.startRead(operation: { await inspect(context) }, cleanupFailed: { $0 == .cleanupUnconfirmed }, update: { [weak self] summary in
+            guard let self, self.gitHubAuthSummaryGeneration == generation,
                   self.githubCLIContext == context, self.selectedAuthHost == host,
                   self.state(for: .githubCLI)?.isReady == true else { return }
             self.gitHubAuthSummary = summary
             self.isCheckingGitHubAuthSummary = false
             self.gitHubAuthSummaryTask = nil
-        }
+        }, cancelled: { [weak self] in
+            guard let self, self.gitHubAuthSummaryGeneration == generation else { return }
+            self.isCheckingGitHubAuthSummary = false
+            self.gitHubAuthSummaryTask = nil
+        })
+        if gitHubAuthSummaryTask == nil { isCheckingGitHubAuthSummary = false }
     }
 
     var canPresentLogin: Bool {
-        !isBusy && githubCLIContext != nil && state(for: .githubCLI)?.isReady == true
+        !isBusy && loginCoordinator.rejectionMessage == nil && githubCLIContext != nil && state(for: .githubCLI)?.isReady == true
     }
 
     func presentLogin() {
@@ -616,7 +639,7 @@ final class ProvisioningModel: ObservableObject {
         loginCodeCopied = false
         loginCode = nil
         loginURL = nil
-        loginTask?.cancel()
+        if case let .githubLogin(token) = operationState { loginCoordinator.cancelForOwnerToken(token) }
     }
 
     func continueLogin() {
@@ -624,6 +647,14 @@ final class ProvisioningModel: ObservableObject {
               state(for: .githubCLI)?.isReady == true else { return }
         guard let host = try? GitHubHostname(loginHostInput) else {
             loginState = .entry(error: true); return
+        }
+        guard let token = loginCoordinator.tryStart(context: context, host: host,
+            inspect: dependencies.inspectGitHubAuth, run: dependencies.runGitHubLogin,
+            update: { [weak self] token, update in
+                self?.handleLoginUpdate(update, token: token, context: context, host: host)
+            }) else {
+            if isShowingLogin { loginState = .blocked(loginCoordinator.rejectionMessage ?? "Sign-in could not be started. Try again.") }
+            return
         }
         invalidateGitHubAuthSummary()
         selectedAuthHost = host.value
@@ -634,73 +665,60 @@ final class ProvisioningModel: ObservableObject {
         isCheckingGitHubAuth = false
         gitHubAuthStatus = nil
         loginCode = nil; loginURL = nil; loginCodeCopied = false; loginOpenedBrowser = false; loginWarned = false
-        let token = UUID()
         operationState = .githubLogin(token: token)
-        loginState = .preflight
-        let inspect = dependencies.inspectGitHubAuth
-        let run = dependencies.runGitHubLogin
-        loginTask = Task { [weak self] in
-            let preflight = await inspect(context, host.value)
-            guard let self else { return }
-            defer {
-                if self.operationState == .githubLogin(token: token) {
-                    self.operationState = nil
-                    self.loginTask = nil
-                    self.loginCode = nil; self.loginURL = nil; self.loginCodeCopied = false
-                    if self.githubCLIContext == context, self.selectedAuthHost == host.value, self.state(for: .githubCLI)?.isReady == true {
-                        self.startGitHubAuthSummary(context: context, host: host.value)
-                    }
-                }
-            }
-            guard self.ownsLogin(token, context: context, host: host) else { return }
-            guard preflight.host == host.value else {
-                if self.isShowingLogin { self.loginState = .blocked("Authentication status could not be verified.") }; return
-            }
-            self.gitHubAuthStatus = preflight
-            if Task.isCancelled { if self.isShowingLogin { self.loginState = .cancelled }; return }
-            var environment = preflight.environmentCredential
-            if case let .authenticated(_, .environment(name)) = preflight.outcome { environment = name }
-            if let environment {
-                if self.isShowingLogin { self.loginState = .blocked("The \(environment.rawValue) environment credential takes precedence. Sign-in is blocked; it was not changed.") }; return
-            }
-            switch preflight.outcome {
-            case let .authenticated(login, _):
-                if self.isShowingLogin { self.loginState = .blocked("Already signed in to \(host.value) as \(login). Existing credentials were not replaced.") }; return
-            case .notSignedIn, .invalidCredentials: break
-            default:
-                if self.isShowingLogin { self.loginState = .blocked("Authentication status could not be verified. Check connectivity and try again.") }; return
-            }
-            if self.isShowingLogin { self.loginState = .waiting(code: nil, url: nil) }
-            let result = await run(context, host) { [weak self] event in
-                Task { @MainActor [weak self] in self?.receiveLoginEvent(event, token: token, context: context, host: host) }
-            }
-            guard self.ownsLogin(token, context: context, host: host) else { return }
-            self.loginCodeCopied = false
-            if self.isShowingLogin { self.loginState = .verifying }
-            // A detached read-only inspection must run even when the login task was cancelled.
-            let post = await Task.detached { await inspect(context, host.value) }.value
-            guard self.ownsLogin(token, context: context, host: host) else { return }
+        if isShowingLogin { loginState = .preflight }
+        else { loginCoordinator.cancelForOwnerToken(token) }
+    }
+
+    private func handleLoginUpdate(_ update: GitHubLoginCoordinator.Update, token: UUID,
+                                   context: ProvisioningGitHubCLIContext, host: GitHubHostname) {
+        guard ownsLogin(token, context: context, host: host) else { return }
+        switch update {
+        case let .preflight(status): gitHubAuthStatus = status
+        case let .blocked(message):
+            if isShowingLogin { loginState = .blocked(message) }
+        case .waiting:
+            if isShowingLogin { loginState = .waiting(code: nil, url: nil) }
+        case let .event(event): receiveLoginEvent(event, token: token, context: context, host: host)
+        case .verifying:
+            loginCodeCopied = false
+            if isShowingLogin { loginState = .verifying }
+        case let .completed(post, result, cancelled):
             guard post.host == host.value else {
-                if self.isShowingLogin { self.loginState = .error("Authentication status could not be verified.") }; return
+                if isShowingLogin { loginState = .error("Authentication status could not be verified.") }; return
             }
-            self.gitHubAuthStatus = post
-            let cancelled = Task.isCancelled || result.completion == .cancelled
+            gitHubAuthStatus = post
             if case let .authenticated(login, _) = post.outcome {
-                let plaintext = result.warnedAboutPlaintextStorage || self.loginWarned
-                if plaintext { self.plaintextWarningHosts.insert(host.value) }
-                if result.warnedAboutNonExpiringToken { self.nonExpiringWarningHosts.insert(host.value) }
-                if self.isShowingLogin { self.loginState = .success(login: login, cancelled: cancelled, plaintext: plaintext, nonExpiring: self.nonExpiringWarningHosts.contains(host.value)) }
-            } else if self.isShowingLogin {
-                if cancelled {
-                    self.loginState = .cancelled
-                } else {
+                let plaintext = result.warnedAboutPlaintextStorage || loginWarned
+                if plaintext { plaintextWarningHosts.insert(host.value) }
+                if result.warnedAboutNonExpiringToken { nonExpiringWarningHosts.insert(host.value) }
+                if isShowingLogin { loginState = .success(login: login, cancelled: cancelled, plaintext: plaintext, nonExpiring: nonExpiringWarningHosts.contains(host.value)) }
+            } else if isShowingLogin {
+                if cancelled { loginState = .cancelled }
+                else {
                     switch result.completion {
-                    case let .failed(failure): self.loginState = .error(failure.localizedDescription)
-                    case .exited(0): self.loginState = .error("Sign-in finished but could not be verified. No authenticated account is confirmed.")
-                    case .exited: self.loginState = .error("GitHub CLI could not complete login.")
-                    case .cancelled: self.loginState = .cancelled
+                    case let .failed(failure): loginState = .error(failure.localizedDescription)
+                    case .exited(0): loginState = .error("Sign-in finished but could not be verified. No authenticated account is confirmed.")
+                    case .exited: loginState = .error("GitHub CLI could not complete login.")
+                    case .cleanupUnconfirmed: loginState = .blocked(GitHubLoginCoordinator.cleanupMessage)
+                    case .cancelled: loginState = .cancelled
                     }
                 }
+            }
+        case .finished:
+            if isShowingLogin {
+                switch loginState {
+                case .preflight, .waiting, .verifying:
+                    loginState = .error(loginCoordinator.cleanupUnconfirmed
+                        ? GitHubLoginCoordinator.cleanupMessage
+                        : "Sign-in was interrupted. Retry to check current credentials or close this window.")
+                default: break
+                }
+            }
+            operationState = nil
+            loginCode = nil; loginURL = nil; loginCodeCopied = false
+            if !loginCoordinator.terminating, state(for: .githubCLI)?.isReady == true {
+                startGitHubAuthSummary(context: context, host: host.value)
             }
         }
     }

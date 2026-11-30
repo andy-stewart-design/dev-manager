@@ -46,6 +46,7 @@ enum GitHubAuthSummaryPresentation {
             switch summary {
             case nil: blocks.append(checkingSummary ? "Checking additional logins…" : "Additional logins have not been checked.")
             case .unavailable?, .unsupported?: blocks.append("Additional logins could not be verified.")
+            case .cleanupUnconfirmed?: blocks.append(GitHubLoginCoordinator.cleanupMessage)
             case .available?: break
             }
         }
@@ -198,7 +199,7 @@ struct ProvisioningStatusView: View {
                 }
             },
             details: {
-                if let status, let attention = authAttention(status) {
+                if let attention = model.loginCoordinator.cleanupUnconfirmed ? GitHubLoginCoordinator.cleanupMessage : status.flatMap(authAttention) {
                     Text(attention)
                         .font(.callout)
                         .foregroundStyle(Color.orange)
@@ -402,6 +403,7 @@ struct ProvisioningStatusView: View {
             }
         case .unavailable(let reason):
             switch reason {
+            case .cleanupUnconfirmed: return GitHubLoginCoordinator.cleanupMessage
             case .timeout: return "The authentication check timed out."
             case .network: return "The authentication check encountered a network issue."
             case .tls: return "The authentication check encountered a TLS issue."

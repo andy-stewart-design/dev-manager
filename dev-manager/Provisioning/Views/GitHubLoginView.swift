@@ -60,8 +60,10 @@ struct GitHubLoginView: View {
             case let .blocked(message), let .error(message):
                 Text(message)
                 HStack {
-                    Button("Choose another host") { model.chooseLoginHost() }
-                    Button("Retry") { model.continueLogin() }
+                    if !model.loginCoordinator.cleanupUnconfirmed {
+                        Button("Choose another host") { model.chooseLoginHost() }
+                        Button("Retry") { model.continueLogin() }
+                    }
                     Spacer()
                     Button("Close") { model.dismissLogin() }.keyboardShortcut(.cancelAction)
                 }

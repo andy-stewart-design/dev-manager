@@ -21,6 +21,21 @@ private let fakeLoginHelp: ProvisioningGitHubCLIInspector.Runner = { _, _, _, _ 
 
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct GitHubAuthOperationTests {
+    @Test(arguments: [false, true]) func cleanupFailureSurvivesOperationMapping(helpFails: Bool) async throws {
+        let host = try GitHubHostname("enterprise.example")
+        let result = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.101.0"), hostname: host, onEvent: { _ in }, environment: [:], helpRun: { url, args, env, timeout in
+            if helpFails {
+                return .init(succeeded: false, stdout: "", stderr: "", terminationStatus: -1,
+                    timedOut: true, cleanupUnconfirmed: true)
+            }
+            return await fakeLoginHelp(url, args, env, timeout)
+        }, run: { _, _, _, _, _, _ in
+            #expect(!helpFails)
+            return .cleanupFailed
+        })
+        #expect(result.completion == .cleanupUnconfirmed)
+    }
+
     @Test("login uses the selected host and disables interactive helpers")
     func argumentsAndEnvironment() async throws {
         let host = try GitHubHostname("enterprise.example")
@@ -100,6 +115,15 @@ struct GitHubAuthOperationTests {
         }
     }
 
+    @Test("truncated help fails closed")
+    func truncatedHelp() async throws {
+        let host = try GitHubHostname("enterprise.example")
+        let result = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.106.0"), hostname: host, onEvent: { _ in }, environment: [:], helpRun: { _, _, _, _ in
+            .init(succeeded: true, stdout: "--hostname\n--web\n--git-protocol\n--clipboard\n", stderr: "", terminationStatus: 0, timedOut: false, stdoutTruncated: true)
+        }, run: { _, _, _, _, _, _ in Issue.record("unexpected login"); return .launchFailed })
+        #expect(result.completion == .failed(.unrecognizedCapabilities))
+    }
+
     @Test("documented and host flag declarations work on either help stream")
     func helpFormats() async throws {
         let host = try GitHubHostname("enterprise.example")
@@ -138,6 +162,31 @@ struct GitHubAuthOperationTests {
         gate.continuation.yield(())
         gate.continuation.finish()
         #expect(await task.value.completion == .cancelled)
+    }
+
+    @Test("production help cancellation terminates its process before login")
+    func productionHelpCancellation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let marker = directory.appendingPathComponent("pid")
+        let script = directory.appendingPathComponent("fake-gh")
+        try "#!/bin/sh\necho $$ > \"$MARKER\"\nsleep 30 & wait\n".write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let host = try GitHubHostname("enterprise.example")
+        let task = Task {
+            await GitHubAuthOperation.run(using: .init(executableURL: script, version: "2.106.0"), hostname: host,
+                onEvent: { _ in }, environment: ["MARKER": marker.path], run: { _, _, _, _, _, _ in
+                    Issue.record("unexpected login"); return .launchFailed
+                })
+        }
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: marker.path) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let pid = try #require(Int32(String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        task.cancel()
+        #expect(await task.value.completion == .cancelled)
+        #expect(!ProcessLauncher.isGroupAlive(pid))
     }
 
     @Test("owned output is delivered before the child exits")

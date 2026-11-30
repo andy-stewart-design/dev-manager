@@ -16,7 +16,7 @@ nonisolated enum GitHubCredentialSource: Equatable, Sendable {
 }
 
 nonisolated enum GitHubAuthFailure: Equatable, Sendable {
-    case timeout, network, tls
+    case timeout, network, tls, cleanupUnconfirmed
 }
 
 nonisolated enum GitHubAuthUnsupportedReason: Equatable, Sendable {
@@ -42,7 +42,7 @@ nonisolated struct GitHubAuthStatus: Equatable, Sendable {
 }
 
 nonisolated enum GitHubAuthSummary: Equatable, Sendable {
-    case available([GitHubAuthStatus]), unavailable, unsupported
+    case available([GitHubAuthStatus]), unavailable, unsupported, cleanupUnconfirmed
 }
 
 nonisolated enum GitHubAuthService {
@@ -53,7 +53,7 @@ nonisolated enum GitHubAuthService {
         hostname: String = "github.com",
         environment: [String: String] = ProcessInfo.processInfo.environment,
         run: @escaping Runner = { executable, arguments, environment, timeout in
-            await ProvisioningCommandRunner.run(executable, arguments: arguments, environment: environment, timeout: timeout)
+            await ProvisioningCommandRunner.runCancellable(executable, arguments: arguments, environment: environment, timeout: timeout)
         }
     ) async -> GitHubAuthStatus {
         guard let host = normalizedHost(hostname) else {
@@ -74,7 +74,7 @@ nonisolated enum GitHubAuthService {
         using context: ProvisioningGitHubCLIContext,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         run: @escaping Runner = { executable, arguments, environment, timeout in
-            await ProvisioningCommandRunner.run(executable, arguments: arguments, environment: environment, timeout: timeout)
+            await ProvisioningCommandRunner.runCancellable(executable, arguments: arguments, environment: environment, timeout: timeout)
         }
     ) async -> GitHubAuthSummary {
         guard let modern = supportsVersion(context.version) else { return .unsupported }
@@ -85,7 +85,8 @@ nonisolated enum GitHubAuthService {
     }
 
     static func parseSummary(_ result: ProvisioningProcessResult, environment: [String: String] = [:]) -> GitHubAuthSummary {
-        guard !result.timedOut, result.stdout.utf8.count < 12_000 else { return .unavailable }
+        if result.cleanupUnconfirmed { return .cleanupUnconfirmed }
+        guard !result.timedOut, !result.stdoutTruncated else { return .unavailable }
         guard result.succeeded, result.terminationStatus == 0 else {
             let diagnostic = result.stderr.lowercased()
             if parseDocument(result.stdout) == nil && (diagnostic.contains("unknown flag") || diagnostic.contains("unknown shorthand flag")) { return .unsupported }
@@ -132,7 +133,9 @@ nonisolated enum GitHubAuthService {
         func status(_ outcome: GitHubAuthStatus.Outcome) -> GitHubAuthStatus {
             GitHubAuthStatus(host: host, outcome: outcome, environmentCredential: credential)
         }
+        if result.cleanupUnconfirmed { return status(.unavailable(reason: .cleanupUnconfirmed)) }
         if result.timedOut { return status(.unavailable(reason: .timeout)) }
+        if result.stdoutTruncated { return status(.unverified(reason: .malformedResponse)) }
         guard let document = parseDocument(result.stdout) else {
             let diagnostic = result.stderr.lowercased()
             if diagnostic.contains("unknown flag") || diagnostic.contains("unknown shorthand flag") {

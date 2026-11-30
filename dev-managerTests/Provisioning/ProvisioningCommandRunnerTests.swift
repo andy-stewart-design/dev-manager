@@ -4,7 +4,7 @@ import Foundation
 import Testing
 @testable import dev_manager
 
-@Suite(.serialized)
+@Suite(.serialized, .timeLimit(.minutes(1)))
 struct ProvisioningCommandRunnerTests {
     @Test("bounded runner drains concurrent large stdout and stderr and preserves exact tails")
     func drainsLargeOutputWithoutPipeBackpressure() async throws {
@@ -94,6 +94,66 @@ struct ProvisioningCommandRunnerTests {
         try await waitForFile(leaderFile)
         let leaderID = Int32(try String(contentsOf: leaderFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))!
         #expect(kill(leaderID, 0) != 0)
+    }
+
+    @Test("capture preserves split UTF-8 and tracks each byte limit")
+    func captureBytes() async {
+        let split = await ProvisioningCommandRunner.run(URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "printf '\\342'; printf '\\360' >&2; sleep 0.2; printf '\\202\\254'; printf '\\237\\230\\200' >&2"])
+        #expect(split.stdout == "€" && split.stderr == "😀")
+        #expect(!split.stdoutTruncated && !split.stderrTruncated)
+        let boundary = await ProvisioningCommandRunner.run(URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "head -c 12000 /dev/zero | tr '\\0' a; head -c 12001 /dev/zero | tr '\\0' b >&2"])
+        #expect(boundary.stdout.utf8.count == 12000 && !boundary.stdoutTruncated)
+        #expect(boundary.stderr.utf8.count == 12000 && boundary.stderrTruncated)
+    }
+
+    @Test("truncated UTF-8 tail discards partial leading scalar")
+    func truncatedUTF8Tail() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = root.appendingPathComponent("payload")
+        try Data((String(repeating: "😀", count: 3001) + "X").utf8).write(to: payload)
+        let result = await ProvisioningCommandRunner.run(URL(fileURLWithPath: "/bin/cat"), arguments: [payload.path])
+        #expect(result.succeeded && result.stdoutTruncated)
+        #expect(result.stdout.utf8.count <= 12_000)
+        #expect(!result.stdout.contains("\u{FFFD}"))
+        #expect(result.stdout.hasSuffix("😀X"))
+    }
+
+    @Test("captured cancellation cleans and reaps the owned process group")
+    func capturedCancellation() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let marker = root.appendingPathComponent("pid")
+        let task = Task {
+            await ProvisioningCommandRunner.runCancellable(URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "trap 'exit 0' TERM; sleep 30 & echo $$ > \"$MARKER\"; wait"],
+                environment: ["MARKER": marker.path], timeout: 30)
+        }
+        try await waitForFile(marker)
+        let pid = try #require(Int32(String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        let started = ProcessInfo.processInfo.systemUptime
+        task.cancel()
+        let result = await task.value
+        #expect(result.cancelled && !result.succeeded)
+        #expect(ProcessInfo.processInfo.systemUptime - started < 10)
+        #expect(kill(pid, 0) != 0 && !ProcessLauncher.isGroupAlive(pid))
+    }
+
+    @Test("pre-cancelled captured command does not spawn")
+    func capturedPreCancellation() async {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let gate = AsyncStream<Void>.makeStream()
+        let task = Task {
+            for await _ in gate.stream { break }
+            return await ProvisioningCommandRunner.runCancellable(URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "touch \"$MARKER\""], environment: ["MARKER": marker.path])
+        }
+        task.cancel(); gate.continuation.yield(()); gate.continuation.finish()
+        #expect(await task.value.cancelled)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
     }
 
     private func makeTemporaryDirectory() throws -> URL {

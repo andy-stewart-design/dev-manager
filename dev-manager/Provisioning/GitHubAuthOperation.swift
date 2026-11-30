@@ -1,7 +1,7 @@
 import Foundation
 
 nonisolated struct GitHubAuthOperationResult: Equatable, Sendable {
-    enum Completion: Equatable, Sendable { case exited(Int32), cancelled, failed(GitHubLoginFailure) }
+    enum Completion: Equatable, Sendable { case exited(Int32), cancelled, cleanupUnconfirmed, failed(GitHubLoginFailure) }
     let completion: Completion
     let warnedAboutPlaintextStorage: Bool
     let warnedAboutNonExpiringToken: Bool
@@ -21,7 +21,7 @@ nonisolated enum GitHubAuthOperation {
                     onEvent: @escaping @Sendable (GitHubDeviceFlowEvent) -> Void,
                     environment: [String: String] = ProcessInfo.processInfo.environment,
                     helpRun: @escaping ProvisioningGitHubCLIInspector.Runner = { url, args, env, timeout in
-                        await ProvisioningCommandRunner.run(url, arguments: args, environment: env, timeout: timeout)
+                        await ProvisioningCommandRunner.runCancellable(url, arguments: args, environment: env, timeout: timeout)
                     },
                     run: @escaping Runner = { url, args, env, timeout, limit, output in
                         await ProvisioningOwnedProcess.run(executableURL: url, arguments: args, environment: env,
@@ -41,9 +41,11 @@ nonisolated enum GitHubAuthOperation {
         var env = environment
         for (key, value) in ["GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "GH_DEBUG": "", "DEBUG": "", "GH_FORCE_TTY": "", "NO_COLOR": "1", "CLICOLOR": "0", "CLICOLOR_FORCE": "0", "GH_BROWSER": "/usr/bin/true", "BROWSER": "/usr/bin/true"] { env[key] = value }
         let help = await helpRun(context.executableURL, ["auth", "login", "--help"], env, ProvisioningConfiguration.commandTimeout)
+        if help.cleanupUnconfirmed { return .init(completion: .cleanupUnconfirmed, warnedAboutPlaintextStorage: false) }
         if Task.isCancelled { return .init(completion: .cancelled, warnedAboutPlaintextStorage: false) }
         if help.timedOut { return failure(.capabilityCheckTimedOut) }
         guard help.succeeded, help.terminationStatus == 0 else { return failure(.capabilityCheckFailed) }
+        guard !help.stdoutTruncated, !help.stderrTruncated else { return failure(.unrecognizedCapabilities) }
         guard hasRequiredLoginFlags(help.stdout + "\n" + help.stderr) else { return failure(.unrecognizedCapabilities) }
         let state = GitHubAuthParserState(hostname: hostname, onEvent: onEvent)
         let outcome = await run(context.executableURL,
@@ -58,7 +60,8 @@ nonisolated enum GitHubAuthOperation {
         case .deadlineExceeded: completion = .failed(.deadlineExceeded)
         case .outputLimitExceeded: completion = .failed(.outputLimitExceeded)
         case .consumerStopped: completion = .failed(parserFailure ?? .unsupportedOutput)
-        case .launchFailed, .cleanupFailed: completion = .failed(.unavailable)
+        case .cleanupFailed: completion = .cleanupUnconfirmed
+        case .launchFailed: completion = .failed(.unavailable)
         case .exited(let status):
             if let parserFailure { completion = .failed(parserFailure) }
             else { completion = .exited(status) }

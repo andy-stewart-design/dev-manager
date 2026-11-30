@@ -12,6 +12,13 @@ struct GitHubAuthServiceTests {
         GitHubAuthService.parse(result(json), environment: environment)
     }
 
+    @Test func cleanupFailureTakesPrecedenceOverTimeoutAndOutput() {
+        let result = ProvisioningProcessResult(succeeded: false, stdout: #"{"hosts":{}}"#, stderr: "",
+            terminationStatus: -1, timedOut: true, cancelled: true, cleanupUnconfirmed: true)
+        #expect(GitHubAuthService.parse(result).outcome == .unavailable(reason: .cleanupUnconfirmed))
+        #expect(GitHubAuthService.parseSummary(result) == .cleanupUnconfirmed)
+    }
+
     @Test func actualSchemaAndPrivacy() {
         let json = #"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"monalisa","tokenSource":"GH_CONFIG_DIR/hosts.yml","token":"secret-token","gitProtocol":"https","scopes":"repo"}]}}"#
         let status = parse(json, environment: ["GH_TOKEN": "secret-value"])
@@ -197,7 +204,11 @@ struct GitHubAuthSummaryTests {
         #expect(GitHubAuthService.parseSummary(result(empty)) == .available([]))
         #expect(GitHubAuthService.parseSummary(result(empty, success: false)) == .unavailable)
         #expect(GitHubAuthService.parseSummary(result(empty, timeout: true)) == .unavailable)
-        #expect(GitHubAuthService.parseSummary(result(empty + String(repeating: " ", count: 12_000))) == .unavailable)
+        let complete = empty + String(repeating: " ", count: 12_000 - empty.utf8.count)
+        #expect(GitHubAuthService.parseSummary(result(complete)) == .available([]))
+        let truncated = ProvisioningProcessResult(succeeded: true, stdout: complete, stderr: "", terminationStatus: 0, timedOut: false, stdoutTruncated: true)
+        #expect(GitHubAuthService.parseSummary(truncated) == .unavailable)
+        #expect(GitHubAuthService.parse(truncated).outcome == .unverified(reason: .malformedResponse))
         #expect(GitHubAuthService.parseSummary(result("bad")) == .unavailable)
         #expect(GitHubAuthService.parseSummary(result(#"{"hosts":{},"message":"secret"}"#)) == .unavailable)
         #expect(GitHubAuthService.parseSummary(result(stderr: "unknown flag: --json", success: false)) == .unsupported)

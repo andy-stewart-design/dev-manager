@@ -7,6 +7,19 @@ nonisolated struct ProvisioningProcessResult: Sendable {
     let stderr: String
     let terminationStatus: Int32
     let timedOut: Bool
+    let stdoutTruncated: Bool
+    let stderrTruncated: Bool
+    let cleanupUnconfirmed: Bool
+    let cancelled: Bool
+
+    init(succeeded: Bool, stdout: String, stderr: String, terminationStatus: Int32, timedOut: Bool,
+         stdoutTruncated: Bool = false, stderrTruncated: Bool = false, cancelled: Bool = false, cleanupUnconfirmed: Bool = false) {
+        self.succeeded = succeeded && !cancelled && !cleanupUnconfirmed
+        self.stdout = stdout; self.stderr = stderr; self.terminationStatus = terminationStatus
+        self.cleanupUnconfirmed = cleanupUnconfirmed
+        self.timedOut = timedOut; self.stdoutTruncated = stdoutTruncated
+        self.stderrTruncated = stderrTruncated; self.cancelled = cancelled
+    }
 }
 
 extension ProvisioningProcessResult {
@@ -36,19 +49,19 @@ nonisolated private final class ProvisioningOutputCollector: @unchecked Sendable
     private let lock = NSLock()
     private let streaming: ProvisioningStreamingState?
     init(streaming: ProvisioningStreamingState? = nil) { self.streaming = streaming }
-    private var stdoutStorage = ""
-    private var stderrStorage = ""
+    private var stdoutStorage = Data()
+    private var stderrStorage = Data()
+    private var stdoutTruncated = false
+    private var stderrTruncated = false
 
-    var stdout: String {
-        lock.lock()
-        defer { lock.unlock() }
-        return stdoutStorage
+    var snapshot: (stdout: String, stderr: String, stdoutTruncated: Bool, stderrTruncated: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        return (decodeTail(stdoutStorage, truncated: stdoutTruncated), decodeTail(stderrStorage, truncated: stderrTruncated), stdoutTruncated, stderrTruncated)
     }
 
-    var stderr: String {
-        lock.lock()
-        defer { lock.unlock() }
-        return stderrStorage
+    private func decodeTail(_ data: Data, truncated: Bool) -> String {
+        let bytes = truncated ? data.drop(while: { $0 & 0xC0 == 0x80 }) : data[...]
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     func append(_ data: Data, stream: OutputStream) {
@@ -56,20 +69,19 @@ nonisolated private final class ProvisioningOutputCollector: @unchecked Sendable
             streaming.append(data, stream: stream == .stdout ? .stdout : .stderr)
             return
         }
-        let text = String(decoding: data, as: UTF8.self)
-        lock.lock()
-        defer { lock.unlock() }
+        lock.lock(); defer { lock.unlock() }
         switch stream {
-        case .stdout:
-            stdoutStorage = boundedTail(stdoutStorage + text)
-        case .stderr:
-            stderrStorage = boundedTail(stderrStorage + text)
+        case .stdout: appendTail(data, to: &stdoutStorage, truncated: &stdoutTruncated)
+        case .stderr: appendTail(data, to: &stderrStorage, truncated: &stderrTruncated)
         }
     }
 
-    private func boundedTail(_ text: String) -> String {
-        guard text.utf8.count > Self.maximumBytes else { return text }
-        return String(decoding: Array(text.utf8.suffix(Self.maximumBytes)), as: UTF8.self)
+    private func appendTail(_ data: Data, to storage: inout Data, truncated: inout Bool) {
+        storage.append(data)
+        if storage.count > Self.maximumBytes {
+            truncated = true
+            storage = Data(storage.suffix(Self.maximumBytes))
+        }
     }
 
     enum OutputStream {
@@ -118,6 +130,23 @@ nonisolated enum ProvisioningCommandRunner {
         }
     }
 
+    nonisolated static func runCancellable(
+        _ executableURL: URL, arguments: [String], environment: [String: String] = [:],
+        timeout: TimeInterval = ProvisioningConfiguration.commandTimeout
+    ) async -> ProvisioningProcessResult {
+        let state = ProvisioningDrainCancellation()
+        let mergedEnvironment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(returning: runSynchronously(
+                        executableURL: executableURL, arguments: arguments, environment: mergedEnvironment,
+                        label: nil, timeout: timeout, commandCancellation: state))
+                }
+            }
+        } onCancel: { state.cancel() }
+    }
+
     nonisolated static func runInstallProcess(
         executableURL: URL,
         arguments: [String],
@@ -144,8 +173,12 @@ nonisolated enum ProvisioningCommandRunner {
         environment: [String: String],
         label: String?,
         timeout: TimeInterval,
-        streaming: ProvisioningStreamingState? = nil
+        streaming: ProvisioningStreamingState? = nil,
+        commandCancellation: ProvisioningDrainCancellation? = nil
     ) -> ProvisioningProcessResult {
+        if commandCancellation?.isCancelled == true {
+            return .init(succeeded: false, stdout: "", stderr: "", terminationStatus: -1, timedOut: false, cancelled: true)
+        }
         let spawned: ProvisioningSpawn
         do {
             spawned = try spawnProcess(
@@ -181,7 +214,7 @@ nonisolated enum ProvisioningCommandRunner {
         var leaderExited = false
         var outputCollected = false
         while ProcessInfo.processInfo.systemUptime < deadline {
-            if streaming?.reason != nil { break }
+            if streaming?.reason != nil || commandCancellation?.isCancelled == true { break }
             if !leaderExited { leaderExited = hasObservedExit(spawned.processID) }
             outputCollected = drains.wait(timeout: .now()) == .success
             if leaderExited && outputCollected { break }
@@ -190,7 +223,7 @@ nonisolated enum ProvisioningCommandRunner {
         if !leaderExited { leaderExited = hasObservedExit(spawned.processID) }
         outputCollected = drains.wait(timeout: .now()) == .success
 
-        var timedOut = !leaderExited || !outputCollected
+        var timedOut = (!leaderExited || !outputCollected) && commandCancellation?.isCancelled != true
         if timedOut && streaming == nil {
             collector.append(Data("\nTimed out; terminating the provisioning process group.\n".utf8), stream: .stderr)
         }
@@ -204,7 +237,10 @@ nonisolated enum ProvisioningCommandRunner {
             processID: spawned.processID,
             grace: ProvisioningConfiguration.processCleanupGrace
         )
-        if !groupWasClean { timedOut = true; streaming?.cleanupFailed() }
+        if !groupWasClean {
+            if streaming == nil && commandCancellation == nil { timedOut = true }
+            streaming?.cleanupFailed()
+        }
 
         if !outputCollected {
             if drains.wait(timeout: .now() + ProvisioningConfiguration.processCleanupGrace) == .success {
@@ -214,30 +250,32 @@ nonisolated enum ProvisioningCommandRunner {
                 _ = drains.wait(timeout: .now() + ProvisioningConfiguration.processDrainCancellationGrace)
             }
         }
-        if !outputCollected { timedOut = true }
+        if !outputCollected && commandCancellation?.isCancelled != true { timedOut = true }
 
         guard let status = reapProcess(
             spawned.processID,
             timeout: ProvisioningConfiguration.processCleanupGrace
         ) else {
-            timedOut = true
+            if streaming == nil && commandCancellation == nil { timedOut = true }
             streaming?.cleanupFailed()
+            let output = collector.snapshot
             return ProvisioningProcessResult(
                 succeeded: false,
-                stdout: collector.stdout,
-                stderr: collector.stderr,
+                stdout: output.stdout,
+                stderr: output.stderr,
                 terminationStatus: -1,
-                timedOut: true
+                timedOut: timedOut, stdoutTruncated: output.stdoutTruncated, stderrTruncated: output.stderrTruncated, cancelled: commandCancellation?.isCancelled == true, cleanupUnconfirmed: true
             )
         }
 
         let terminationStatus = exitCode(status)
+        let output = collector.snapshot
         return ProvisioningProcessResult(
             succeeded: !timedOut && outputCollected && groupWasClean && terminationStatus == 0,
-            stdout: collector.stdout,
-            stderr: collector.stderr,
+            stdout: output.stdout,
+            stderr: output.stderr,
             terminationStatus: terminationStatus,
-            timedOut: timedOut
+            timedOut: timedOut, stdoutTruncated: output.stdoutTruncated, stderrTruncated: output.stderrTruncated, cancelled: commandCancellation?.isCancelled == true, cleanupUnconfirmed: !groupWasClean
         )
     }
 
@@ -354,6 +392,11 @@ nonisolated enum ProvisioningCommandRunner {
         defer { envp.compactMap { $0 }.forEach { free($0) } }
 
         var processID: pid_t = 0
+        guard setNonBlocking(stdoutPipe.read), setNonBlocking(stderrPipe.read) else {
+            closeParentDescriptors()
+            throw ProvisioningProcessError.spawnFailed("could not configure nonblocking output streams")
+        }
+
         let result = argv.withUnsafeMutableBufferPointer { argvBuffer in
             envp.withUnsafeMutableBufferPointer { envBuffer in
                 posix_spawn(
@@ -375,12 +418,6 @@ nonisolated enum ProvisioningCommandRunner {
             throw ProvisioningProcessError.spawnFailed(String(cString: strerror(result)))
         }
 
-        guard setNonBlocking(stdoutPipe.read), setNonBlocking(stderrPipe.read) else {
-            _ = kill(-processID, SIGKILL)
-            _ = reapProcess(processID, timeout: ProvisioningConfiguration.processCleanupGrace)
-            close(stdoutPipe.read); close(stderrPipe.read)
-            throw ProvisioningProcessError.spawnFailed("could not configure nonblocking output streams")
-        }
         return ProvisioningSpawn(processID: processID, stdout: stdoutPipe.read, stderr: stderrPipe.read)
     }
 
@@ -435,12 +472,12 @@ nonisolated enum ProvisioningCommandRunner {
         }
         guard hasLiveOwnedProcess() else { return true }
         _ = kill(-processID, SIGTERM)
-        let termDeadline = Date().addingTimeInterval(grace)
-        while hasLiveOwnedProcess() && Date() < termDeadline { usleep(50_000) }
+        let termDeadline = ProcessInfo.processInfo.systemUptime + grace
+        while hasLiveOwnedProcess() && ProcessInfo.processInfo.systemUptime < termDeadline { usleep(50_000) }
         if hasLiveOwnedProcess() {
             _ = kill(-processID, SIGKILL)
-            let killDeadline = Date().addingTimeInterval(grace)
-            while hasLiveOwnedProcess() && Date() < killDeadline { usleep(50_000) }
+            let killDeadline = ProcessInfo.processInfo.systemUptime + grace
+            while hasLiveOwnedProcess() && ProcessInfo.processInfo.systemUptime < killDeadline { usleep(50_000) }
         }
         return !hasLiveOwnedProcess()
     }
@@ -460,9 +497,9 @@ nonisolated enum ProvisioningCommandRunner {
     }
 
     private nonisolated static func reapProcess(_ processID: Int32, timeout: TimeInterval) -> Int32? {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
         var status: Int32 = 0
-        while Date() < deadline {
+        while ProcessInfo.processInfo.systemUptime < deadline {
             let result = waitpid(processID, &status, WNOHANG)
             if result == processID { return status }
             if result < 0, errno != EINTR { return nil }

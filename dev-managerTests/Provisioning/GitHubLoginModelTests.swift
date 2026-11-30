@@ -21,6 +21,37 @@ struct GitHubLoginModelTests {
     }
 
 
+    @Test(arguments: [0, 1, 2]) func refusedQuitLeavesRetryableModal(phase: Int) async {
+        let fixture = fullInspection()
+        let owner = GitHubLoginCoordinator()
+        let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, _, _ in
+            .init(completion: .cancelled, warnedAboutPlaintextStorage: false)
+        }, inspectGitHubAuth: { _, host in
+            .init(host: host, outcome: .notSignedIn, environmentCredential: nil)
+        }, inspectGitHubAuthSummary: { _ in .unavailable }, inspect: { fixture }), loginCoordinator: owner)
+        await model.checkAgain()
+        await authIdle(model)
+        let observer = model.$loginState.sink { state in
+            switch state {
+            case .preflight where phase == 0, .waiting where phase == 1, .verifying where phase == 2:
+                owner.beginTermination()
+            default: break
+            }
+        }
+        model.presentLogin()
+        model.continueLogin()
+        for await terminating in owner.$isTerminating.values where terminating { break }
+        #expect(!(await prepareForApplicationTermination(loginCoordinator: owner) { false }))
+        observer.cancel()
+        #expect(model.isShowingLogin && model.operationState == nil)
+        if case .error = model.loginState {} else { Issue.record("Expected a retryable terminal state") }
+        model.continueLogin()
+        #expect(model.operationState != nil)
+        await operationIdle(model)
+        model.dismissLogin()
+        #expect(!model.isShowingLogin)
+    }
+
     @Test("existing and unverifiable credentials block login")
     func blockedPreflight() async {
         let outcomes: [GitHubAuthStatus.Outcome] = [.authenticated(login: "existing", source: .stored), .unavailable(reason: .network), .unavailable(reason: .tls), .unverified(reason: .unknownState)]
