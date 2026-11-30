@@ -33,10 +33,9 @@ nonisolated enum GitHubAuthOperation {
         if Task.isCancelled { return .init(completion: .cancelled, warnedAboutPlaintextStorage: false) }
         guard GitHubAuthService.supportsVersion(context.version) != nil else { return failure(.unsupportedCLI) }
         let host = hostname.value
-        let publicHost = host == "github.com" || host == "github.localhost" || host.hasSuffix(".ghe.com")
-        let names = publicHost ? ["GH_TOKEN", "GITHUB_TOKEN"] : ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+        let names = GitHubEnvironmentCredential.applicable(to: host)
         // Check both the supplied snapshot and current inherited environment before spawning.
-        guard !names.contains(where: { !(environment[$0] ?? "").isEmpty || !(ProcessInfo.processInfo.environment[$0] ?? "").isEmpty }) else {
+        guard !names.contains(where: { !(environment[$0.rawValue] ?? "").isEmpty || !(ProcessInfo.processInfo.environment[$0.rawValue] ?? "").isEmpty }) else {
             return failure(.unavailable)
         }
         var env = environment

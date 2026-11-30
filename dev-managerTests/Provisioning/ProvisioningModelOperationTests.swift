@@ -1,10 +1,11 @@
 #if DEBUG
 import Foundation
+import Combine
 import Testing
 @testable import dev_manager
 
 @MainActor
-@Suite("Provisioning model operation state")
+@Suite("Provisioning model operation state", .timeLimit(.minutes(1)))
 struct ProvisioningModelOperationTests {
     @Test("full and targeted inspections have distinct derived operation state")
     func inspectionTransitions() async {
@@ -18,7 +19,7 @@ struct ProvisioningModelOperationTests {
         let model = ProvisioningModel(dependencies: dependencies)
 
         let fullTask = Task { await model.checkAgain() }
-        await Task.yield()
+        await fullGate.waitUntilStarted()
         guard case let .inspection(_, activeTarget) = model.operationState else {
             Issue.record("full inspection was not active")
             return
@@ -30,7 +31,7 @@ struct ProvisioningModelOperationTests {
         #expect(model.operationState == nil)
 
         let targetTask = Task { await model.checkTool(target) }
-        await Task.yield()
+        await targetGate.waitUntilStarted()
         guard case let .inspection(_, activeTarget) = model.operationState else {
             Issue.record("targeted inspection was not active")
             return
@@ -60,12 +61,12 @@ struct ProvisioningModelOperationTests {
         )
         let model = ProvisioningModel(dependencies: dependencies)
         let fullTask = Task { await model.checkAgain() }
-        await Task.yield()
+        await fullGate.waitUntilStarted()
         await fullGate.resolve(inspection(fnmState: .missing("fnm missing"), nodeState: .missing("Node missing"), pnpmState: .unverified("Node required")))
         await fullTask.value
 
         let installTask = Task { await model.installRuntimeTool(.fnm) }
-        await Task.yield()
+        await preflightGate.waitUntilStarted()
         guard case let .tool(_, target, phase) = model.operationState else {
             Issue.record("runtime operation was not active")
             return
@@ -76,16 +77,21 @@ struct ProvisioningModelOperationTests {
             return
         }
         await preflightGate.resolve(targetedInspection(.fnm, fnmState: .missing("fnm still missing"), fnmURL: URL(fileURLWithPath: "/tmp/fnm")))
-        await Task.yield()
+        await installGate.waitUntilStarted()
         guard case let .tool(_, _, installPhase) = model.operationState else {
             Issue.record("runtime operation ended before installation")
             return
         }
         #expect(installPhase == .installing)
         await installGate.resolve(successfulProcess())
-        // The simple dependency above supplies the preflight result each time;
-        // replace the model's postflight gate by completing the same controlled
-        // stream only after installation has begun.
+        await preflightGate.waitUntilStarted(2)
+        guard case let .tool(_, _, postPhase) = model.operationState,
+              case .reinspecting = postPhase else {
+            Issue.record("runtime operation did not enter postflight")
+            await preflightGate.resolve(targetedInspection(.fnm))
+            await installTask.value
+            return
+        }
         await preflightGate.resolve(targetedInspection(.fnm, fnmState: .ready("fnm ready"), fnmURL: URL(fileURLWithPath: "/tmp/fnm")))
         await installTask.value
         #expect(model.operationState == nil)
@@ -206,17 +212,16 @@ struct ProvisioningModelOperationTests {
         )
         let model = ProvisioningModel(dependencies: dependencies)
         let fullTask = Task { await model.checkAgain() }
-        await Task.yield()
+        await fullGate.waitUntilStarted()
         await fullGate.resolve(inspection(fnmState: .missing("fnm missing"), nodeState: .missing("Node missing"), pnpmState: .unverified("Node required")))
         await fullTask.value
 
         let cancelled = Task { await model.installRuntimeTool(.fnm) }
-        await Task.yield()
+        await preflightGate.waitUntilStarted()
         await preflightGate.resolve(targetedInspection(.fnm, fnmState: .missing("fnm still missing")))
-        await Task.yield()
+        await installGate.waitUntilStarted()
         #expect(model.isInstallingRuntime)
         cancelled.cancel()
-        await Task.yield()
         #expect(model.isBusy)
         #expect(model.isInstallingRuntime)
         #expect(await installCalls.value == 1)
@@ -242,7 +247,7 @@ struct ProvisioningModelOperationTests {
         #expect(model.isBusy)
         model.isShowingToolConsent = false
         let task = Task { await model.checkAgain() }
-        await Task.yield()
+        await gate.waitUntilStarted()
         #expect(model.isChecking)
         await gate.resolve(inspection())
         await task.value
@@ -263,23 +268,24 @@ struct ProvisioningModelOperationTests {
         )
         let model = ProvisioningModel(dependencies: dependencies)
         let fullTask = Task { await model.checkAgain() }
-        await Task.yield()
+        await fullGate.waitUntilStarted()
         await fullGate.resolve(inspection(developerToolsState: .missing("developer tools missing")))
         await fullTask.value
 
         let requestTask = Task { await model.requestCommandLineTools() }
-        await Task.yield()
+        await targetGate.waitUntilStarted()
         await targetGate.resolve(targetedInspection(.developerTools, developerToolsState: .missing("still missing")))
         await requestTask.value
         #expect(model.commandLineToolsRequestNeedsCheck)
         #expect(model.isBusy)
+        await callbackBox.waitUntilSet()
         await callbackBox.call(index: 0, status: 0)
-        await Task.yield()
+        for await state in model.$operationState.values where state == nil { break }
         #expect(!model.isBusy)
         #expect(model.commandLineToolsRequestNeedsCheck)
 
         let newerInspection = Task { await model.checkAgain() }
-        await Task.yield()
+        await fullGate.waitUntilStarted(2)
         let currentMessage = model.messagePresentation
         let currentChecks = model.checks
         await callbackBox.call(index: 0, status: 1)
@@ -382,14 +388,15 @@ struct ProvisioningModelOperationTests {
         )
         let model = ProvisioningModel(dependencies: dependencies)
         let fullTask = Task { await model.checkAgain() }
-        await Task.yield()
+        await fullGate.waitUntilStarted()
         await fullGate.resolve(inspection(fnmState: .missing("fnm missing"), nodeState: .missing("Node missing"), pnpmState: .unverified("Node required")))
         await fullTask.value
         let installTask = Task { await model.installRuntimeTool(.fnm) }
-        await Task.yield()
+        await targetGate.waitUntilStarted()
         await targetGate.resolve(targetedInspection(.fnm, fnmState: .missing("still missing")))
-        await Task.yield()
+        await installGate.waitUntilStarted()
         await installGate.resolve(failedProcess())
+        await targetGate.waitUntilStarted(2)
         await targetGate.resolve(targetedInspection(.fnm, fnmState: .missing("still missing")))
         await installTask.value
         #expect(model.operationState == nil)
@@ -429,19 +436,19 @@ private final class InstallationRecorderBox: @unchecked Sendable {
     }
 }
 
-@MainActor
-private func yieldUntilIdle(_ model: ProvisioningModel) async {
-    for _ in 0..<16 {
-        guard model.operationState != nil else { return }
-        await Task.yield()
-    }
-}
-
 private actor CallbackBox {
     private var callbacks: [(@Sendable (Int32) -> Void)] = []
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func waitUntilSet() async {
+        if !callbacks.isEmpty { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
 
     func set(_ callback: @escaping @Sendable (Int32) -> Void) {
         callbacks.append(callback)
+        startWaiters.forEach { $0.resume() }
+        startWaiters.removeAll()
     }
 
     func call(index: Int, status: Int32) {
@@ -472,8 +479,19 @@ private actor AsyncSignal {
 private actor AsyncGate<Value: Sendable> {
     private var continuations: [CheckedContinuation<Value, Never>] = []
     private var pending: [Value] = []
+    private var startedCount = 0
+    private var startWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    func waitUntilStarted(_ expected: Int = 1) async {
+        guard startedCount < expected else { return }
+        await withCheckedContinuation { startWaiters.append((expected, $0)) }
+    }
 
     func wait() async -> Value {
+        startedCount += 1
+        let ready = startWaiters.filter { $0.0 <= startedCount }
+        startWaiters.removeAll { $0.0 <= startedCount }
+        ready.forEach { $0.1.resume() }
         if !pending.isEmpty { return pending.removeFirst() }
         return await withCheckedContinuation { continuation in
             continuations.append(continuation)

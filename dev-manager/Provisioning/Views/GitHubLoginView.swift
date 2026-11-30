@@ -70,9 +70,6 @@ struct GitHubLoginView: View {
                 if plaintext { Text("GitHub CLI reported plaintext credential storage for this host.").foregroundStyle(.orange) }
                 if nonExpiring { Text("GitHub CLI reported that this host issued a non-expiring token.").foregroundStyle(.orange) }
                 HStack { Spacer(); Button("Done") { model.dismissLogin() }.keyboardShortcut(.defaultAction) }
-            case .cancelling:
-                progressRow("Cancelling…")
-                cancelButton
             case .cancelled:
                 Text("Sign-in was cancelled; no authenticated account was confirmed.")
                 Button("Close") { model.dismissLogin() }.keyboardShortcut(.cancelAction)

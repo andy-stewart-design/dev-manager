@@ -5,7 +5,7 @@ nonisolated enum GitHubDeviceFlowEvent: Equatable, Sendable {
     case deviceCode(String), clipboardCopied, verificationURL(URL), plaintextStorageWarning, nonExpiringTokenWarning, authenticationComplete
 }
 nonisolated enum GitHubLoginFailure: Error, Equatable, Sendable, LocalizedError {
-    case unsupportedCLI, unsupportedOutput, invalidVerificationURL, expired, processFailed
+    case unsupportedCLI, unsupportedOutput, invalidVerificationURL, processFailed
     case deadlineExceeded, outputLimitExceeded, cancelled, unavailable
     case capabilityCheckFailed, capabilityCheckTimedOut, unrecognizedCapabilities
 
@@ -17,7 +17,6 @@ nonisolated enum GitHubLoginFailure: Error, Equatable, Sendable, LocalizedError 
         case .unsupportedCLI: "This GitHub CLI version is not supported."
         case .unsupportedOutput: "GitHub CLI returned unrecognized login output."
         case .invalidVerificationURL: "GitHub CLI returned an invalid verification URL."
-        case .expired: "The device login expired."
         case .processFailed: "GitHub CLI could not complete login."
         case .deadlineExceeded: "The login timed out."
         case .outputLimitExceeded: "GitHub CLI produced too much output."

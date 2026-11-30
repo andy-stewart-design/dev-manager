@@ -3,6 +3,11 @@ import Foundation
 nonisolated enum GitHubEnvironmentCredential: String, Equatable, Sendable {
     case ghToken = "GH_TOKEN", githubToken = "GITHUB_TOKEN"
     case ghEnterpriseToken = "GH_ENTERPRISE_TOKEN", githubEnterpriseToken = "GITHUB_ENTERPRISE_TOKEN"
+
+    static func applicable(to host: String) -> [Self] {
+        host == "github.com" || host == "github.localhost" || host.hasSuffix(".ghe.com")
+            ? [.ghToken, .githubToken] : [.ghEnterpriseToken, .githubEnterpriseToken]
+    }
 }
 
 nonisolated enum GitHubCredentialSource: Equatable, Sendable {
@@ -167,9 +172,7 @@ nonisolated enum GitHubAuthService {
             }
             let credentialSource = source(entry.tokenSource)
             if case .environment(let token) = credentialSource {
-                let publicHost = isPublicHost(host)
-                let publicToken = token == .ghToken || token == .githubToken
-                guard publicHost == publicToken else { return status(.unverified(reason: .malformedResponse)) }
+                guard GitHubEnvironmentCredential.applicable(to: host).contains(token) else { return status(.unverified(reason: .malformedResponse)) }
             }
             return status(.authenticated(login: login, source: credentialSource))
         default: return status(.unverified(reason: .unknownState))
@@ -244,14 +247,8 @@ nonisolated enum GitHubAuthService {
         return nil
     }
 
-    private static func isPublicHost(_ host: String) -> Bool {
-        host == "github.com" || host == "github.localhost" || host.hasSuffix(".ghe.com")
-    }
-
     private static func environmentCredential(host: String, environment: [String: String]) -> GitHubEnvironmentCredential? {
-        let publicHost = isPublicHost(host)
-        let candidates: [GitHubEnvironmentCredential] = publicHost ? [.ghToken, .githubToken] : [.ghEnterpriseToken, .githubEnterpriseToken]
-        return candidates.first { !(environment[$0.rawValue] ?? "").isEmpty }
+        return GitHubEnvironmentCredential.applicable(to: host).first { !(environment[$0.rawValue] ?? "").isEmpty }
     }
 
     private static func normalizedHost(_ value: String) -> String? {

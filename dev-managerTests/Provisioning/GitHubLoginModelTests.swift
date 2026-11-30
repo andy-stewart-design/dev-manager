@@ -4,7 +4,7 @@ import Testing
 @testable import dev_manager
 
 @MainActor
-@Suite("GitHub login model")
+@Suite("GitHub login model", .timeLimit(.minutes(1)))
 struct GitHubLoginModelTests {
     private func fullInspection() -> ProvisioningInspection {
         func ready(_ id: ProvisioningCheck.ID) -> ProvisioningCheck { .init(id: id, state: .ready("ready")) }
@@ -33,7 +33,7 @@ struct GitHubLoginModelTests {
             await model.checkAgain()
             model.presentLogin()
             model.continueLogin()
-            for _ in 0..<1000 where model.operationState != nil { await Task.yield() }
+            await operationIdle(model)
             if case .blocked = model.loginState {} else { Issue.record("expected blocked state") }
         }
     }
@@ -72,7 +72,7 @@ struct GitHubLoginModelTests {
         model.presentLogin()
         model.loginHostInput = "enterprise.example"
         model.continueLogin()
-        for _ in 0..<1000 where model.operationState != nil { await Task.yield() }
+        await operationIdle(model)
         if case .error = model.loginState {} else { Issue.record("expected verification error") }
         #expect(model.nonExpiringWarningHosts.isEmpty)
         #expect(model.selectedAuthHost == "enterprise.example")
@@ -89,7 +89,7 @@ struct GitHubLoginModelTests {
         await model.checkAgain()
         model.presentLogin()
         model.continueLogin()
-        for _ in 0..<1000 where model.operationState != nil { await Task.yield() }
+        await operationIdle(model)
         #expect(model.loginState == .error(GitHubLoginFailure.invalidVerificationURL.localizedDescription))
         #expect(model.plaintextWarningHosts.isEmpty)
     }
@@ -107,9 +107,9 @@ struct GitHubLoginModelTests {
         model.presentLogin()
         model.continueLogin()
         await gate.waitUntilStarted()
-        for _ in 0..<1000 {
-            if case .waiting(code: .some, url: .some) = model.loginState { break }
-            await Task.yield()
+        await loginState(model) {
+            if case .waiting(code: .some, url: .some) = $0 { return true }
+            return false
         }
         if case .waiting(code: .some, url: .some) = model.loginState {} else { Issue.record("expected displayed device code") }
         model.dismissLogin()
@@ -118,7 +118,7 @@ struct GitHubLoginModelTests {
         model.copyLoginDeviceCode()
         model.openLoginBrowser()
         await gate.resolve(.init(completion: .cancelled, warnedAboutPlaintextStorage: false))
-        for _ in 0..<1000 where model.operationState != nil { await Task.yield() }
+        await operationIdle(model)
         #expect(model.operationState == nil)
         #expect(model.loginState == .cancelled)
     }
@@ -201,7 +201,9 @@ struct GitHubLoginModelTests {
         #expect(spies.events == ["open"])
         #expect(!model.loginCodeCopied)
         await store.emit(.clipboardCopied)
-        for _ in 0..<100 where !model.loginCodeCopied { await Task.yield() }
+        if !model.loginCodeCopied {
+            for await copied in model.$loginCodeCopied.values where copied { break }
+        }
         #expect(model.loginCodeCopied)
         await store.emit(.verificationURL(url)); await store.emit(.deviceCode("TEST-1234"))
         model.openLoginBrowser(); model.copyLoginDeviceCode()

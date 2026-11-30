@@ -99,6 +99,8 @@ struct GitHubAuthServiceTests {
         #expect(GitHubAuthService.parse(empty, hostname: "team.ghe.com", environment: env).environmentCredential == .ghToken)
         #expect(GitHubAuthService.parse(empty, hostname: "github.localhost", environment: env).environmentCredential == .ghToken)
         #expect(GitHubAuthService.parse(empty, hostname: "enterprise.example", environment: env).environmentCredential == .ghEnterpriseToken)
+        #expect(GitHubAuthService.parse(empty, hostname: "github.com.evil", environment: env).environmentCredential == .ghEnterpriseToken)
+        #expect(GitHubAuthService.parse(empty, hostname: "enterprise.example", environment: ["GH_ENTERPRISE_TOKEN": "", "GITHUB_ENTERPRISE_TOKEN": "x"]).environmentCredential == .githubEnterpriseToken)
         #expect(GitHubAuthService.parse(empty, environment: ["GH_TOKEN": "", "GITHUB_TOKEN": "x"]).environmentCredential == .githubToken)
     }
 

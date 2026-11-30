@@ -121,7 +121,7 @@ final class ProvisioningModel: ObservableObject {
     @Published var loginHostInput = "github.com"
     enum LoginState: Equatable {
         case entry(error: Bool), preflight, waiting(code: String?, url: URL?), verifying
-        case blocked(String), success(login: String, cancelled: Bool, plaintext: Bool, nonExpiring: Bool), error(String), cancelling, cancelled
+        case blocked(String), success(login: String, cancelled: Bool, plaintext: Bool, nonExpiring: Bool), error(String), cancelled
     }
     @Published private(set) var loginState: LoginState = .entry(error: false)
     @Published private(set) var loginCodeCopied = false

@@ -20,14 +20,14 @@ Dev Manager does not install project dependencies. Current arbitrary project com
 
 Dev Manager is not a full interactive PTY terminal.
 
-GitHub CLI is optional. When available, browser-based sign-in can be started from the provisioning UI for GitHub.com or an Enterprise host; login requires canonical stable CLI 2.x version 2.81 or newer, the required login flags, and verified post-login status. There is no arbitrary upper minor-version limit; unrecognized output fails closed, and future versions are not blanket-verified. The CLI may store credentials in plaintext, and Enterprise behavior has not been live-verified.
+GitHub CLI is optional. When available, browser-based sign-in can be started from the provisioning UI for GitHub.com or an Enterprise host; login requires canonical stable CLI 2.x version 2.81 or newer, the required login flags, and verified post-login status. There is no arbitrary upper minor-version limit; unrecognized output fails closed, and future versions are not blanket-verified. The CLI may store credentials in plaintext. The user reports successful GitHub.com and Enterprise login happy paths; this is not full acceptance. Cancellation, expiry, privacy, and local regression manual cases are not all confirmed; see the [verification status](plans/github-cli/plan.md#current-status).
 
 ## Build from source
 
 1. Open `dev-manager.xcodeproj` in Xcode. The project was created with Xcode 27.2, so use a current Xcode.
 2. Select the `dev-manager` app scheme and run or build the app. The app target and scheme are both `dev-manager`; the product is **Dev Manager**.
 
-The current project metadata is version `0.1.0`, build `1`, with a macOS 15.0 deployment target.
+The deployment target is macOS 15.0; numeric Version and Build are configured in the app target’s General settings.
 
 ## Distribution
 
@@ -42,3 +42,5 @@ Do not commit private keys, `.p12` files, credentials, or build artifacts.
 ## Known limitations
 
 - The initial baseline covers Vite, Next, and Astro HTTP projects, including delayed startup wrappers; multi-site projects, silent-server fallback, and HTTPS verification remain deferred.
+
+Plan evidence records are local-only and ignored; historical evidence links in archived plans are not available in a fresh clone. Never commit evidence, authentication transcripts, device codes, tokens, or private authentication JSON.

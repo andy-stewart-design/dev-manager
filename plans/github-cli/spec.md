@@ -2,7 +2,7 @@
 
 ## Status
 
-- Readiness: Ready for planning
+- Status: Three phases implemented; manual acceptance is partial. See the [current status](plan.md#current-status).
 - Blocking decisions: None; the remaining uncertainty is implementation validation, not a material product decision.
 - Overview: [overview.md](overview.md)
 - Implementation plan: [plan.md](plan.md)
@@ -27,9 +27,9 @@ Non-goals:
 - Bun, PTY-based auth, embedded web views, arbitrary OAuth flows, or a fallback from an Enterprise host to GitHub.com.
 - Changes to normal project runner behavior, existing tool pins/shells, distribution/signing, or installation-log format/retention policy. The optional binary row follows the existing provisioning surface, including its current Release availability; GitHub CLI installation results may use that log, authentication output may not.
 
-## Current behavior and evidence
+## Original baseline — starting checkout observations
 
-These are static observations, not runtime proof:
+These historical static observations describe the original checkout, not the current implementation or runtime proof:
 
 - [`ProvisioningCheck.swift`](../../dev-manager/Provisioning/ProvisioningCheck.swift) has no GitHub CLI check ID, and [`ProvisioningInspector.swift`](../../dev-manager/Provisioning/ProvisioningInspector.swift) only inspects Apple developer tools, Homebrew, fnm, Node, and pnpm. Its targeted inspection already refreshes the runtime group together.
 - [`ProvisioningModel.swift`](../../dev-manager/Provisioning/ProvisioningModel.swift) enforces Apple developer tools → Homebrew → fnm → Node → pnpm and serializes row operations. GitHub CLI must branch after the Apple/Homebrew prerequisites, never depend on Node readiness.
@@ -37,7 +37,7 @@ These are static observations, not runtime proof:
 - [`ProvisioningConfiguration.swift`](../../dev-manager/Provisioning/ProvisioningConfiguration.swift) owns the Homebrew location and environment policy; [`ProvisioningRuntimeInstaller.swift`](../../dev-manager/Provisioning/ProvisioningRuntimeInstaller.swift) installs only fnm, Node, and pnpm today.
 - [`ProvisioningCommandRunner.swift`](../../dev-manager/Provisioning/ProvisioningCommandRunner.swift) uses `/dev/null` stdin, concurrent bounded in-memory output tails, and separate eight-second inspection/fifteen-minute installation deadlines. It cannot safely deliver a live device code; auth needs a focused operation with its own bounded protocol handling.
 - [`ProvisioningInstallationLog.swift`](../../dev-manager/Provisioning/ProvisioningInstallationLog.swift) is private, bounded, and intended for installation results. Authentication output, codes, tokens, and transcripts must not be written there.
-- [`ContentView.swift`](../../dev-manager/App/ContentView.swift) exposes the provisioning surface in both Debug and Release; only the owned fixture handoff remains `DEBUG`-only. The existing platform scope and visibility are preserved. The existing [provisioning spike specification](../provisioning-spike/spec.md) explicitly deferred GitHub authentication and contains no GitHub auth implementation.
+- [`ContentView.swift`](../../dev-manager/App/ContentView.swift) exposes the provisioning surface in both Debug and Release; only the owned fixture handoff remains `DEBUG`-only. The existing platform scope and visibility are preserved. The existing [provisioning spike specification](../_completed/provisioning-spike/spec.md) explicitly deferred GitHub authentication and contains no GitHub auth implementation.
 - External behavior references: [`gh auth login`](https://cli.github.com/manual/gh_auth_login), [`gh auth status`](https://cli.github.com/manual/gh_auth_status), [`gh help environment`](https://cli.github.com/manual/gh_help_environment), the [official auth flow](https://raw.githubusercontent.com/cli/cli/v2.104.0/internal/authflow/flow.go), [host handling](https://raw.githubusercontent.com/cli/cli/v2.104.0/internal/ghinstance/host.go), [status handling](https://raw.githubusercontent.com/cli/cli/v2.104.0/pkg/cmd/auth/status/status.go), [login flow](https://raw.githubusercontent.com/cli/cli/v2.104.0/pkg/cmd/auth/shared/login_flow.go), and [go-gh auth](https://raw.githubusercontent.com/cli/go-gh/trunk/pkg/auth/auth.go). These references inform the contract; they are not runtime observations of this checkout.
 
 ## Requirements and invariants
@@ -97,14 +97,14 @@ The app owns optional-row presentation, consent, hostname validation, bounded op
 
 - **Inferred validation default:** accepting bare hostnames and HTTPS root URLs, while rejecting ports and other URL components, is a conservative policy based on current CLI restrictions. Validate those restrictions against the supported CLI during implementation; a broader host-management UI is not implied.
 - The existing provisioning visibility and platform scope remain the compatibility boundary; the current surface is available in Debug and Release, while distribution exposure is not part of this specification.
-- A supported `gh` version and structured status/device-flow parsing strategy will be established before live auth work. Human GitHub test-account and Enterprise access may be unavailable; fakes can test parsing but cannot prove live compatibility.
+- Login supports canonical stable CLI 2.x versions >= 2.81 after checking required flags via dynamic help, including boolean optional forms; there is no upper patch restriction. Unknown output fails closed, and modern status requires `--no-refresh` for privacy. Human GitHub test-account and Enterprise access may be unavailable; fakes can test parsing but cannot prove live compatibility.
 - A valid existing auth entry for the selected host should be shown rather than replaced. Host persistence is not required; resetting to `github.com` is acceptable.
 - Enterprise support is conditional on device flow being available through the supported CLI and host; normal browser SSO/TLS behavior is sufficient.
 
 ## Risks and open decisions
 
 - Blocking: None before planning. No material product decision prevents plan authoring.
-- Non-blocking: CLI human output and auth internals can change by version; constrain supported versions and fail safely on unknown output.
+- Non-blocking: CLI human output and auth internals can change by version; check required capabilities and fail safely on unknown output.
 - Non-blocking: Enterprise device flow and a human test account may not be available for manual acceptance; label those cases unrun rather than claiming compatibility.
 - Non-blocking: Near-simultaneous grant/cancel races can only report actual state after reinspection; they cannot revoke a grant safely.
 
