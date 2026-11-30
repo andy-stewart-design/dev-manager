@@ -38,12 +38,35 @@ struct GitHubLoginModelTests {
         }
     }
 
+    @Test("blocked preflight refreshes additional logins")
+    func blockedRefreshesSummary() async {
+        for credential in [false, true] {
+            let fixture = fullInspection()
+            let selected = GitHubAuthStatus(host: "github.com", outcome: .authenticated(login: "existing", source: .stored), environmentCredential: credential ? .ghToken : nil)
+            let other = GitHubAuthStatus(host: "other.example", outcome: .authenticated(login: "other", source: .stored), environmentCredential: nil)
+            let summary = GitHubAuthSummary.available([selected, other])
+            let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, _, _ in
+                Issue.record("login must not launch")
+                return .init(completion: .failed(.unavailable), warnedAboutPlaintextStorage: false)
+            }, inspectGitHubAuth: { _, _ in selected }, inspectGitHubAuthSummary: { _ in summary }, inspect: { fixture }))
+            await model.checkAgain()
+            await authIdle(model)
+            model.presentLogin()
+            model.continueLogin()
+            await operationIdle(model)
+            for await value in model.$gitHubAuthSummary.values where value == summary { break }
+            #expect(model.gitHubAuthStatus == selected)
+            #expect(GitHubAuthSummaryPresentation.hostLabel("github.com", summary: model.gitHubAuthSummary) == "github.com +1")
+            if case .blocked = model.loginState {} else { Issue.record("expected blocked state") }
+        }
+    }
+
     @Test("exit zero without verified credentials is not success")
     func postflightRequired() async {
         let fixture = fullInspection()
         let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, host, _ in
             #expect(host.value == "enterprise.example")
-            return .init(completion: .exited(0), warnedAboutPlaintextStorage: true)
+            return .init(completion: .exited(0), warnedAboutPlaintextStorage: true, warnedAboutNonExpiringToken: true)
         }, inspectGitHubAuth: { _, host in .init(host: host, outcome: .notSignedIn, environmentCredential: nil) }, inspect: { fixture }))
         await model.checkAgain()
         model.presentLogin()
@@ -51,6 +74,7 @@ struct GitHubLoginModelTests {
         model.continueLogin()
         for _ in 0..<1000 where model.operationState != nil { await Task.yield() }
         if case .error = model.loginState {} else { Issue.record("expected verification error") }
+        #expect(model.nonExpiringWarningHosts.isEmpty)
         #expect(model.selectedAuthHost == "enterprise.example")
         model.dismissLogin()
         model.presentLogin()
@@ -196,7 +220,7 @@ struct GitHubLoginModelTests {
         let store = LoginTestStore()
         let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, host, _ in
             await store.login(host.value)
-            return .init(completion: .exited(0), warnedAboutPlaintextStorage: true)
+            return .init(completion: .exited(0), warnedAboutPlaintextStorage: true, warnedAboutNonExpiringToken: true)
         }, inspectGitHubAuth: { _, host in
             let authenticated = await store.hasCredential(host)
             if host == "unknown.example" { return .init(host: host, outcome: .unverified(reason: .unknownState), environmentCredential: nil) }
@@ -206,10 +230,12 @@ struct GitHubLoginModelTests {
         model.presentLogin(); model.continueLogin(); await operationIdle(model)
         if case .success = model.loginState {} else { Issue.record("expected success") }
         #expect(model.plaintextWarningHosts == ["github.com"])
+        #expect(model.nonExpiringWarningHosts == ["github.com"])
         model.dismissLogin(); model.presentLogin(); model.continueLogin(); await operationIdle(model)
         if case .blocked = model.loginState {} else { Issue.record("expected blocked retry") }
         #expect(await store.loginCount == 1)
         #expect(model.plaintextWarningHosts == ["github.com"])
+        #expect(model.nonExpiringWarningHosts == ["github.com"])
         model.chooseLoginHost(); model.loginHostInput = "enterprise.example"
         model.continueLogin(); await operationIdle(model)
         #expect(await store.loginCount == 2)

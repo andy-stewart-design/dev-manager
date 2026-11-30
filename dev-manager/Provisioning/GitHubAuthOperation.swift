@@ -4,6 +4,13 @@ nonisolated struct GitHubAuthOperationResult: Equatable, Sendable {
     enum Completion: Equatable, Sendable { case exited(Int32), cancelled, failed(GitHubLoginFailure) }
     let completion: Completion
     let warnedAboutPlaintextStorage: Bool
+    let warnedAboutNonExpiringToken: Bool
+
+    init(completion: Completion, warnedAboutPlaintextStorage: Bool, warnedAboutNonExpiringToken: Bool = false) {
+        self.completion = completion
+        self.warnedAboutPlaintextStorage = warnedAboutPlaintextStorage
+        self.warnedAboutNonExpiringToken = warnedAboutNonExpiringToken
+    }
 }
 
 nonisolated enum GitHubAuthOperation {
@@ -13,6 +20,9 @@ nonisolated enum GitHubAuthOperation {
     static func run(using context: ProvisioningGitHubCLIContext, hostname: GitHubHostname,
                     onEvent: @escaping @Sendable (GitHubDeviceFlowEvent) -> Void,
                     environment: [String: String] = ProcessInfo.processInfo.environment,
+                    helpRun: @escaping ProvisioningGitHubCLIInspector.Runner = { url, args, env, timeout in
+                        await ProvisioningCommandRunner.run(url, arguments: args, environment: env, timeout: timeout)
+                    },
                     run: @escaping Runner = { url, args, env, timeout, limit, output in
                         await ProvisioningOwnedProcess.run(executableURL: url, arguments: args, environment: env,
                             timeout: timeout, maximumOutputBytes: limit, onOutput: output)
@@ -21,9 +31,7 @@ nonisolated enum GitHubAuthOperation {
             .init(completion: .failed(failure), warnedAboutPlaintextStorage: false)
         }
         if Task.isCancelled { return .init(completion: .cancelled, warnedAboutPlaintextStorage: false) }
-        let parts = context.version.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3, parts[0] == "2", let minor = Int(parts[1]), (101...105).contains(minor),
-              parts[2] == "0" else { return failure(.unsupportedCLI) }
+        guard GitHubAuthService.supportsVersion(context.version) != nil else { return failure(.unsupportedCLI) }
         let host = hostname.value
         let publicHost = host == "github.com" || host == "github.localhost" || host.hasSuffix(".ghe.com")
         let names = publicHost ? ["GH_TOKEN", "GITHUB_TOKEN"] : ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
@@ -33,13 +41,18 @@ nonisolated enum GitHubAuthOperation {
         }
         var env = environment
         for (key, value) in ["GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "GH_DEBUG": "", "DEBUG": "", "GH_FORCE_TTY": "", "NO_COLOR": "1", "CLICOLOR": "0", "CLICOLOR_FORCE": "0", "GH_BROWSER": "/usr/bin/true", "BROWSER": "/usr/bin/true"] { env[key] = value }
+        let help = await helpRun(context.executableURL, ["auth", "login", "--help"], env, ProvisioningConfiguration.commandTimeout)
+        if Task.isCancelled { return .init(completion: .cancelled, warnedAboutPlaintextStorage: false) }
+        if help.timedOut { return failure(.capabilityCheckTimedOut) }
+        guard help.succeeded, help.terminationStatus == 0 else { return failure(.capabilityCheckFailed) }
+        guard hasRequiredLoginFlags(help.stdout + "\n" + help.stderr) else { return failure(.unrecognizedCapabilities) }
         let state = GitHubAuthParserState(hostname: hostname, onEvent: onEvent)
         let outcome = await run(context.executableURL,
             ["auth", "login", "--hostname", host, "--git-protocol", "https", "--web", "--clipboard=true"], env, 900, 65536) { stream, data in
                 state.consume(data, stream: stream == .stdout ? .stdout : .stderr)
             }
         if case .exited = outcome { state.finish() }
-        let (parserFailure, warned) = state.snapshot()
+        let (parserFailure, warned, nonExpiring) = state.snapshot()
         let completion: GitHubAuthOperationResult.Completion
         switch outcome {
         case .cancelled: completion = .cancelled
@@ -51,7 +64,28 @@ nonisolated enum GitHubAuthOperation {
             if let parserFailure { completion = .failed(parserFailure) }
             else { completion = .exited(status) }
         }
-        return .init(completion: completion, warnedAboutPlaintextStorage: warned)
+        return .init(completion: completion, warnedAboutPlaintextStorage: warned, warnedAboutNonExpiringToken: nonExpiring)
+    }
+
+    private static func hasRequiredLoginFlags(_ help: String) -> Bool {
+        var flags = Set<String>()
+        for line in help.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("-") else { continue }
+            let tokens = trimmed.split(whereSeparator: { $0.isWhitespace })
+            for token in tokens {
+                guard token.hasPrefix("-") else { break }
+                var option = String(token)
+                let hasAlias = option.hasSuffix(",")
+                if hasAlias { option.removeLast() }
+                for name in ["--clipboard", "--web"] {
+                    if option == name + "[=true|false]" || option == name + "[=true]" { option = name }
+                }
+                flags.insert(option)
+                if !hasAlias { break }
+            }
+        }
+        return Set(["--hostname", "--web", "--git-protocol", "--clipboard"]).isSubset(of: flags)
     }
 }
 
@@ -63,6 +97,7 @@ nonisolated private final class GitHubAuthParserState: @unchecked Sendable {
     private let onEvent: @Sendable (GitHubDeviceFlowEvent) -> Void
     private var failure: GitHubLoginFailure?
     private var warned = false
+    private var nonExpiring = false
     init(hostname: GitHubHostname, onEvent: @escaping @Sendable (GitHubDeviceFlowEvent) -> Void) {
         parser = GitHubDeviceFlowParser(hostname: hostname); self.onEvent = onEvent
     }
@@ -81,10 +116,11 @@ nonisolated private final class GitHubAuthParserState: @unchecked Sendable {
     private func emit(_ events: [GitHubDeviceFlowEvent]) {
         for event in events {
             if event == .plaintextStorageWarning { warned = true }
+            if event == .nonExpiringTokenWarning { nonExpiring = true }
             onEvent(event)
         }
     }
-    func snapshot() -> (GitHubLoginFailure?, Bool) {
-        lock.lock(); defer { lock.unlock() }; return (failure, warned)
+    func snapshot() -> (GitHubLoginFailure?, Bool, Bool) {
+        lock.lock(); defer { lock.unlock() }; return (failure, warned, nonExpiring)
     }
 }

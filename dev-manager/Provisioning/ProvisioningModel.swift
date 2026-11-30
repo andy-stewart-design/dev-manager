@@ -14,6 +14,7 @@ struct ProvisioningModelDependencies {
     let openLoginURL: @MainActor @Sendable (URL) -> Void
     let copyLoginCode: @MainActor @Sendable (String) -> Void
     let inspectGitHubAuth: @Sendable (ProvisioningGitHubCLIContext, String) async -> GitHubAuthStatus
+    let inspectGitHubAuthSummary: @Sendable (ProvisioningGitHubCLIContext) async -> GitHubAuthSummary
     let inspect: @Sendable () async -> ProvisioningInspection
     let inspectTarget: @Sendable (ProvisioningCheck.ID) async -> ProvisioningTargetedInspection
     let requestCommandLineTools: CommandLineToolsRequester
@@ -31,6 +32,7 @@ struct ProvisioningModelDependencies {
         openLoginURL: @escaping @MainActor @Sendable (URL) -> Void = { _ in },
         copyLoginCode: @escaping @MainActor @Sendable (String) -> Void = { _ in },
         inspectGitHubAuth: (@Sendable (ProvisioningGitHubCLIContext, String) async -> GitHubAuthStatus)? = nil,
+        inspectGitHubAuthSummary: @escaping @Sendable (ProvisioningGitHubCLIContext) async -> GitHubAuthSummary = { _ in .unsupported },
         inspect: @escaping @Sendable () async -> ProvisioningInspection = { await ProvisioningInspector.inspect() },
         inspectTarget: @escaping @Sendable (ProvisioningCheck.ID) async -> ProvisioningTargetedInspection = { await ProvisioningInspector.inspect(target: $0) },
         requestCommandLineTools: CommandLineToolsRequester? = nil,
@@ -50,6 +52,7 @@ struct ProvisioningModelDependencies {
         self.inspectGitHubAuth = inspectGitHubAuth ?? { _, host in
             GitHubAuthStatus(host: host, outcome: .unverified(reason: .unknownState), environmentCredential: nil)
         }
+        self.inspectGitHubAuthSummary = inspectGitHubAuthSummary
         self.inspect = inspect
         self.inspectTarget = inspectTarget
         self.requestCommandLineTools = requestCommandLineTools ?? Self.defaultCommandLineToolsRequester
@@ -107,6 +110,10 @@ final class ProvisioningModel: ObservableObject {
     let dependencies: ProvisioningModelDependencies
     @Published private(set) var gitHubAuthStatus: GitHubAuthStatus?
     @Published private(set) var isCheckingGitHubAuth = false
+    @Published private(set) var gitHubAuthSummary: GitHubAuthSummary?
+    private var gitHubAuthSummaryTask: Task<Void, Never>?
+    @Published private(set) var isCheckingGitHubAuthSummary = false
+    private var gitHubAuthSummaryGeneration = UUID()
     private var gitHubAuthTask: Task<Void, Never>?
     private var gitHubAuthGeneration = UUID()
     @Published private(set) var selectedAuthHost = "github.com"
@@ -114,11 +121,12 @@ final class ProvisioningModel: ObservableObject {
     @Published var loginHostInput = "github.com"
     enum LoginState: Equatable {
         case entry(error: Bool), preflight, waiting(code: String?, url: URL?), verifying
-        case blocked(String), success(login: String, cancelled: Bool, plaintext: Bool), error(String), cancelling, cancelled
+        case blocked(String), success(login: String, cancelled: Bool, plaintext: Bool, nonExpiring: Bool), error(String), cancelling, cancelled
     }
     @Published private(set) var loginState: LoginState = .entry(error: false)
     @Published private(set) var loginCodeCopied = false
     @Published private(set) var plaintextWarningHosts: Set<String> = []
+    @Published private(set) var nonExpiringWarningHosts: Set<String> = []
     private var loginTask: Task<Void, Never>?
     private var loginCode: String?
     private var loginURL: URL?
@@ -245,6 +253,8 @@ final class ProvisioningModel: ObservableObject {
             _ = NSPasteboard.general.setString(code, forType: .string)
         }, inspectGitHubAuth: { context, host in
             await GitHubAuthService.status(using: context, hostname: host)
+        }, inspectGitHubAuthSummary: { context in
+            await GitHubAuthService.summary(using: context)
         })
     }
 
@@ -527,7 +537,15 @@ final class ProvisioningModel: ObservableObject {
 
     /// Account inspection is independent of local readiness and installer ownership.
     func refreshGitHubAuthStatus() {
+        if githubCLIContext == nil || state(for: .githubCLI)?.isReady != true {
+            invalidateGitHubAuthSummary()
+            gitHubAuthTask?.cancel()
+            gitHubAuthGeneration = UUID()
+            gitHubAuthStatus = nil
+            isCheckingGitHubAuth = false
+        }
         guard !isShowingLogin, operationState.map({ if case .githubLogin = $0 { return true }; return false }) != true else { return }
+        invalidateGitHubAuthSummary()
         gitHubAuthTask?.cancel()
         let generation = UUID()
         gitHubAuthGeneration = generation
@@ -544,10 +562,35 @@ final class ProvisioningModel: ObservableObject {
             let status = await inspect(context, host)
             guard !Task.isCancelled, let self,
                   self.gitHubAuthGeneration == generation,
-                  self.githubCLIContext == context, status.host == host else { return }
+                  self.githubCLIContext == context, self.selectedAuthHost == host, status.host == host else { return }
             self.gitHubAuthStatus = status
             self.isCheckingGitHubAuth = false
             self.gitHubAuthTask = nil
+            self.startGitHubAuthSummary(context: context, host: host)
+        }
+    }
+
+    private func invalidateGitHubAuthSummary() {
+        gitHubAuthSummaryTask?.cancel()
+        gitHubAuthSummaryTask = nil
+        isCheckingGitHubAuthSummary = false
+        gitHubAuthSummaryGeneration = UUID()
+        gitHubAuthSummary = nil
+    }
+
+    private func startGitHubAuthSummary(context: ProvisioningGitHubCLIContext, host: String) {
+        invalidateGitHubAuthSummary()
+        let generation = gitHubAuthSummaryGeneration
+        let inspect = dependencies.inspectGitHubAuthSummary
+        isCheckingGitHubAuthSummary = true
+        gitHubAuthSummaryTask = Task { [weak self] in
+            let summary = await inspect(context)
+            guard !Task.isCancelled, let self, self.gitHubAuthSummaryGeneration == generation,
+                  self.githubCLIContext == context, self.selectedAuthHost == host,
+                  self.state(for: .githubCLI)?.isReady == true else { return }
+            self.gitHubAuthSummary = summary
+            self.isCheckingGitHubAuthSummary = false
+            self.gitHubAuthSummaryTask = nil
         }
     }
 
@@ -582,6 +625,7 @@ final class ProvisioningModel: ObservableObject {
         guard let host = try? GitHubHostname(loginHostInput) else {
             loginState = .entry(error: true); return
         }
+        invalidateGitHubAuthSummary()
         selectedAuthHost = host.value
         loginHostInput = host.value
         gitHubAuthTask?.cancel()
@@ -603,6 +647,9 @@ final class ProvisioningModel: ObservableObject {
                     self.operationState = nil
                     self.loginTask = nil
                     self.loginCode = nil; self.loginURL = nil; self.loginCodeCopied = false
+                    if self.githubCLIContext == context, self.selectedAuthHost == host.value, self.state(for: .githubCLI)?.isReady == true {
+                        self.startGitHubAuthSummary(context: context, host: host.value)
+                    }
                 }
             }
             guard self.ownsLogin(token, context: context, host: host) else { return }
@@ -641,7 +688,8 @@ final class ProvisioningModel: ObservableObject {
             if case let .authenticated(login, _) = post.outcome {
                 let plaintext = result.warnedAboutPlaintextStorage || self.loginWarned
                 if plaintext { self.plaintextWarningHosts.insert(host.value) }
-                if self.isShowingLogin { self.loginState = .success(login: login, cancelled: cancelled, plaintext: plaintext) }
+                if result.warnedAboutNonExpiringToken { self.nonExpiringWarningHosts.insert(host.value) }
+                if self.isShowingLogin { self.loginState = .success(login: login, cancelled: cancelled, plaintext: plaintext, nonExpiring: self.nonExpiringWarningHosts.contains(host.value)) }
             } else if self.isShowingLogin {
                 if cancelled {
                     self.loginState = .cancelled
@@ -671,7 +719,7 @@ final class ProvisioningModel: ObservableObject {
             guard host.validatesDeviceURL(url) else { return }
             loginURL = url
         case .plaintextStorageWarning: loginWarned = true
-        case .authenticationComplete: break
+        case .authenticationComplete, .nonExpiringTokenWarning: break
         }
         loginState = .waiting(code: loginCode, url: loginURL)
         if loginCode != nil, let url = loginURL, !loginOpenedBrowser {

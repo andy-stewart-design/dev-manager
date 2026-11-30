@@ -24,4 +24,22 @@ struct GitHubGroupPresentationTests {
         #expect(GitHubGroupPresentation.derive(cli: ready, hasContext: true, auth: status(.unsupported(reason: .capability))) == .attention)
         #expect(GitHubGroupPresentation.derive(cli: ready, hasContext: true, auth: status(.unverified(reason: .unknownState))) == .unverified)
     }
+    @Test func additionalHostsAreDistinctAndVerified() {
+        let auth: GitHubAuthStatus.Outcome = .authenticated(login: "alice", source: .keychain)
+        let summary = GitHubAuthSummary.available([status(auth), status(auth, host: "GITHUB.COM"),
+            status(auth, host: "enterprise.example"), status(auth, host: "ENTERPRISE.EXAMPLE"),
+            status(.invalidCredentials, host: "bad.example"), status(.unverified(reason: .unknownState), host: "unknown.example")])
+        #expect(GitHubAuthSummaryPresentation.hostLabel("github.com", summary: summary) == "github.com +1")
+        #expect(GitHubAuthSummaryPresentation.hostLabel("github.com", summary: .unavailable) == "github.com")
+    }
+
+    @Test func additionalHostDetailIsSafeAndIncludesWarnings() {
+        let selected = status(.authenticated(login: "alice", source: .keychain))
+        let other = GitHubAuthStatus(host: "enterprise.example", outcome: .authenticated(login: "bob", source: .environment(.ghEnterpriseToken)), environmentCredential: .ghEnterpriseToken)
+        let detail = GitHubAuthSummaryPresentation.detail(status: selected, host: "github.com", available: true, summary: .available([other]), plaintext: ["enterprise.example"], nonExpiring: ["github.com"])
+        #expect(detail.contains("alice") && detail.contains("bob") && detail.contains("enterprise.example"))
+        #expect(detail.contains("GH_ENTERPRISE_TOKEN") && detail.contains("plaintext") && detail.contains("non-expiring"))
+        #expect(!detail.contains("Keychain") && !detail.contains("Credential source"))
+        #expect(GitHubAuthSummaryPresentation.detail(status: selected, host: "github.com", available: true, summary: .unavailable, plaintext: [], nonExpiring: []).contains("could not be verified"))
+    }
 }

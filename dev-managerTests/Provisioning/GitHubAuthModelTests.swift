@@ -20,6 +20,22 @@ private actor AuthGate {
     func resolve(_ status: GitHubAuthStatus) { continuation?.resume(returning: status); continuation = nil }
 }
 
+private actor SummaryGate {
+    private var continuation: CheckedContinuation<GitHubAuthSummary, Never>?
+    private var started: CheckedContinuation<Void, Never>?
+    private(set) var calls = 0
+    func wait() async -> GitHubAuthSummary {
+        calls += 1
+        started?.resume(); started = nil
+        return await withCheckedContinuation { continuation = $0 }
+    }
+    func waitUntilStarted() async {
+        if calls > 0 { return }
+        await withCheckedContinuation { started = $0 }
+    }
+    func resolve(_ result: GitHubAuthSummary) { continuation?.resume(returning: result); continuation = nil }
+}
+
 @MainActor
 @Suite("GitHub authentication model")
 struct GitHubAuthModelTests {
@@ -35,6 +51,41 @@ struct GitHubAuthModelTests {
             homebrew: ready(.homebrew), fnm: ready(.fnm), fnmExecutableURL: runtime.fnmExecutableURL,
             chosenFNMDirectoryURL: root, node: ready(.node), pnpm: ready(.pnpm), runtimeContext: runtime,
             githubCLI: ready(.githubCLI), githubCLIContext: .init(executableURL: URL(fileURLWithPath: "/tmp/gh"), version: "2.80.0"))
+    }
+
+    @Test("selected authentication is ready while summary is pending, and node refresh does not requery")
+    func summaryIsIndependent() async {
+        let gate = SummaryGate()
+        let fixture = fullInspection()
+        let selected = GitHubAuthStatus(host: "github.com", outcome: .authenticated(login: "alice", source: .stored), environmentCredential: nil)
+        let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, _ in selected }, inspectGitHubAuthSummary: { _ in await gate.wait() }, inspect: { fixture }, inspectTarget: { id in
+            ProvisioningTargetedInspection(checks: [.init(id: id, state: .ready("ready"))], fnmExecutableURL: fixture.fnmExecutableURL, chosenFNMDirectoryURL: fixture.chosenFNMDirectoryURL, runtimeContext: fixture.runtimeContext)
+        }))
+        await model.checkAgain()
+        await gate.waitUntilStarted()
+        #expect(model.gitHubAuthStatus == selected && !model.isCheckingGitHubAuth && !model.isBusy)
+        #expect(model.gitHubAuthSummary == nil)
+        await model.checkTool(.node)
+        #expect(await gate.calls == 1)
+        await gate.resolve(.unavailable)
+        for _ in 0..<20 { await Task.yield() }
+        #expect(model.gitHubAuthStatus == selected)
+        #expect(model.gitHubAuthSummary == .unavailable)
+    }
+
+    @Test("losing CLI context discards a pending summary")
+    func missingContextClearsSummary() async {
+        let gate = SummaryGate()
+        let fixture = fullInspection()
+        let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, host in .init(host: host, outcome: .notSignedIn, environmentCredential: nil) }, inspectGitHubAuthSummary: { _ in await gate.wait() }, inspect: { fixture }, inspectTarget: { _ in
+            ProvisioningTargetedInspection(checks: [.init(id: .githubCLI, state: .missing("missing"))], fnmExecutableURL: nil, runtimeContext: nil)
+        }))
+        await model.checkAgain()
+        await gate.waitUntilStarted()
+        await model.checkTool(.githubCLI)
+        await gate.resolve(.available([]))
+        for _ in 0..<20 { await Task.yield() }
+        #expect(model.gitHubAuthSummary == nil && model.gitHubAuthStatus == nil)
     }
 
     @Test("local inspection finishes independently of a suspended account check")

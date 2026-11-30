@@ -70,6 +70,15 @@ struct GitHubLoginValueTests {
         #expect(!GitHubLoginFailure.unsupportedOutput.localizedDescription.contains("secret diagnostic"))
     }
 
+    @Test func nonExpiringWarningIsSpecific() throws {
+        var parser = GitHubDeviceFlowParser(hostname: try GitHubHostname("enterprise.example"))
+        let text = "! Expiring tokens require GitHub Enterprise Server 3.23 or later. Requesting a non-expiring token instead.\n! One-time code (ABC1-2345) copied to clipboard\nOpen this URL to continue in your web browser: https://enterprise.example/login/device\n"
+        let events = try parser.consume(Data(text.utf8), stream: .stderr) + parser.finish()
+        #expect(events == [.nonExpiringTokenWarning, .deviceCode("ABC1-2345"), .clipboardCopied, .verificationURL(try #require(URL(string: "https://enterprise.example/login/device")))])
+        var invalid = GitHubDeviceFlowParser(hostname: try GitHubHostname("enterprise.example"))
+        #expect(throws: GitHubLoginFailure.unsupportedOutput) { try invalid.consume(Data("! other.example may not support expiring tokens\n".utf8), stream: .stderr) }
+    }
+
     @Test func limitAndIncompleteFlow() throws {
         var parser = GitHubDeviceFlowParser(hostname: try GitHubHostname("github.com"))
         _ = try parser.consume(Data("! First copy your one-time code: AB12".utf8), stream: .stderr)

@@ -15,12 +15,16 @@ private final class OwnedTaskBox: @unchecked Sendable {
     }
 }
 
+private let fakeLoginHelp: ProvisioningGitHubCLIInspector.Runner = { _, _, _, _ in
+    .init(succeeded: true, stdout: "  -h, --hostname string  Host\n      --web  Web\n      --git-protocol string  Protocol\n      --clipboard  Copy\n", stderr: "", terminationStatus: 0, timedOut: false)
+}
+
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct GitHubAuthOperationTests {
     @Test("login uses the selected host and disables interactive helpers")
     func argumentsAndEnvironment() async throws {
         let host = try GitHubHostname("enterprise.example")
-        let result = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.101.0"), hostname: host, onEvent: { _ in }, environment: [:]) { url, args, env, _, _, output in
+        let result = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.101.0"), hostname: host, onEvent: { _ in }, environment: [:], helpRun: fakeLoginHelp) { url, args, env, _, _, output in
             #expect(url.path == "/tmp/fake-gh")
             #expect(args == ["auth", "login", "--hostname", "enterprise.example", "--git-protocol", "https", "--web", "--clipboard=true"])
             #expect(env["GH_PROMPT_DISABLED"] == "1")
@@ -39,20 +43,101 @@ struct GitHubAuthOperationTests {
             Issue.record("unexpected child")
             return .launchFailed
         }
-        let unsupported = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.106.0"), hostname: host, onEvent: { _ in }, environment: [:], run: runner)
+        let unsupported = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "3.0.0"), hostname: host, onEvent: { _ in }, environment: [:], helpRun: fakeLoginHelp, run: runner)
         #expect(unsupported.completion == .failed(.unsupportedCLI))
-        let token = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.101.0"), hostname: host, onEvent: { _ in }, environment: ["GH_ENTERPRISE_TOKEN": "fake"], run: runner)
+        let token = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.101.0"), hostname: host, onEvent: { _ in }, environment: ["GH_ENTERPRISE_TOKEN": "fake"], helpRun: fakeLoginHelp, run: runner)
         #expect(token.completion == .failed(.unavailable))
     }
 
     @Test("unknown output stops consumption with a fixed safe error")
     func unknownOutput() async throws {
         let host = try GitHubHostname("enterprise.example")
-        let result = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.101.0"), hostname: host, onEvent: { _ in }, environment: [:]) { _, _, _, _, _, output in
+        let result = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.101.0"), hostname: host, onEvent: { _ in }, environment: [:], helpRun: fakeLoginHelp) { _, _, _, _, _, output in
             #expect(!output(.stderr, Data("unrecognized sensitive output\n".utf8)))
             return .consumerStopped
         }
         #expect(result.completion == .failed(.unsupportedOutput))
+    }
+
+    @Test("canonical stable versions use bounded help before login")
+    func versions() async throws {
+        let host = try GitHubHostname("enterprise.example")
+        for version in ["2.81.0", "2.102.7", "2.106.0", "2.106.1", "2.200.3"] {
+            let result = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: version), hostname: host, onEvent: { _ in }, environment: [:], helpRun: { url, args, env, timeout in
+                #expect(url.path == "/tmp/fake-gh" && args == ["auth", "login", "--help"])
+                #expect(timeout == 8 && env["GH_PROMPT_DISABLED"] == "1" && env["GH_DEBUG"] == "")
+                return await fakeLoginHelp(url, args, env, timeout)
+            }, run: { _, args, _, _, _, output in
+                #expect(args == ["auth", "login", "--hostname", "enterprise.example", "--git-protocol", "https", "--web", "--clipboard=true"])
+                _ = output(.stderr, Data("! Expiring tokens require GitHub Enterprise Server 3.23 or later. Requesting a non-expiring token instead.\n! One-time code (ABCD-1234) copied to clipboard\nOpen this URL to continue in your web browser: https://enterprise.example/login/device\n".utf8))
+                return .exited(0)
+            })
+            #expect(result.completion == .exited(0) && result.warnedAboutNonExpiringToken && !result.warnedAboutPlaintextStorage)
+        }
+        for version in ["2.80.9", "3.0.0", "2.106", "2.106.0-rc.1", "2.0106.0", "2.106.01", "2.99999999999999999999999999.0"] {
+            let result = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: version), hostname: host, onEvent: { _ in }, environment: [:], helpRun: { _, _, _, _ in
+                Issue.record("unexpected help"); return .init(succeeded: false, stdout: "", stderr: "", terminationStatus: 1, timedOut: false)
+            }, run: { _, _, _, _, _, _ in Issue.record("unexpected login"); return .launchFailed })
+            #expect(result.completion == .failed(.unsupportedCLI))
+        }
+    }
+
+    @Test("help failures and misleading option descriptions fail closed")
+    func invalidHelp() async throws {
+        let host = try GitHubHostname("enterprise.example")
+        let fixtures: [(String, Int32, Bool)] = [
+            ("  --hostname string  host\n  --web  web\n  --git-protocol string  protocol\n", 0, false),
+            ("  --hostname string  host\n  --webhook  --web\n  --git-protocol string  protocol\n  --clipboard  copy\n", 0, false),
+            ("  --hostname string  host\n  --web  web\n  --git-protocol string  protocol\n  --clipboard  copy\n", 1, false),
+            ("", 0, true)
+        ]
+        for (index, fixture) in fixtures.enumerated() {
+            let (text, status, timedOut) = fixture
+            let result = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.106.0"), hostname: host, onEvent: { _ in }, environment: [:], helpRun: { _, _, _, _ in
+                .init(succeeded: status == 0, stdout: text, stderr: "", terminationStatus: status, timedOut: timedOut)
+            }, run: { _, _, _, _, _, _ in Issue.record("unexpected login"); return .launchFailed })
+            #expect(result.completion == .failed(timedOut ? .capabilityCheckTimedOut : (index == 2 ? .capabilityCheckFailed : .unrecognizedCapabilities)))
+        }
+    }
+
+    @Test("documented and host flag declarations work on either help stream")
+    func helpFormats() async throws {
+        let host = try GitHubHostname("enterprise.example")
+        let fixtures = [
+            "  -c, --clipboard             Copy one-time OAuth device code to clipboard\n  -p, --git-protocol string   Protocol\n  -h, --hostname string       Host\n  -w, --web                   Open browser\n",
+            "  -c,  --clipboard[=true|false]  Copy\n  -p,\t--git-protocol string  Protocol\n  -h,  --hostname string Host\n  -w,\t--web[=true|false]  Browser\n",
+            "--clipboard[=true] Copy\n--git-protocol string Protocol\n--hostname string Host\n--web[=true] Browser\n"
+        ]
+        for text in fixtures {
+            for stderrOnly in [false, true] {
+                let result = await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.106.1"), hostname: host, onEvent: { _ in }, environment: [:], helpRun: { _, _, _, _ in
+                    .init(succeeded: true, stdout: stderrOnly ? "" : text, stderr: stderrOnly ? text : "", terminationStatus: 0, timedOut: false)
+                }, run: { _, _, _, _, _, output in
+                    _ = output(.stdout, Data("First copy your one-time code: ABCD-1234\nOpen this URL to continue in your web browser: https://enterprise.example/login/device\n".utf8))
+                    return .exited(0)
+                })
+                #expect(result.completion == .exited(0))
+            }
+        }
+    }
+
+    @Test("cancellation while help is blocked prevents login")
+    func cancelledHelp() async throws {
+        let host = try GitHubHostname("enterprise.example")
+        let started = AsyncStream<Void>.makeStream()
+        let gate = AsyncStream<Void>.makeStream()
+        let task = Task {
+            await GitHubAuthOperation.run(using: .init(executableURL: URL(fileURLWithPath: "/tmp/fake-gh"), version: "2.106.0"), hostname: host, onEvent: { _ in }, environment: [:], helpRun: { url, args, env, timeout in
+                started.continuation.yield(())
+                for await _ in gate.stream { break }
+                return await fakeLoginHelp(url, args, env, timeout)
+            }, run: { _, _, _, _, _, _ in Issue.record("unexpected login"); return .launchFailed })
+        }
+        for await _ in started.stream { break }
+        task.cancel()
+        gate.continuation.yield(())
+        gate.continuation.finish()
+        #expect(await task.value.completion == .cancelled)
     }
 
     @Test("owned output is delivered before the child exits")

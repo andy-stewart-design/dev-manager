@@ -1,5 +1,58 @@
 import SwiftUI
 
+enum GitHubAuthSummaryPresentation {
+    static func otherHosts(_ summary: GitHubAuthSummary?, selectedHost: String) -> [GitHubAuthStatus] {
+        guard case let .available(statuses) = summary else { return [] }
+        let selected = (try? GitHubHostname(selectedHost))?.value ?? selectedHost.lowercased()
+        var seen: Set<String> = [selected]
+        return statuses.sorted { $0.host.lowercased() < $1.host.lowercased() }.filter { status in
+            guard let host = try? GitHubHostname(status.host) else { return false }
+            return seen.insert(host.value).inserted
+        }
+    }
+
+    static func hostLabel(_ host: String, summary: GitHubAuthSummary?) -> String {
+        let count = otherHosts(summary, selectedHost: host).filter {
+            if case .authenticated = $0.outcome { return true }; return false
+        }.count
+        return count == 0 ? host : "\(host) +\(count)"
+    }
+
+    static func detail(status: GitHubAuthStatus?, host: String, available: Bool, summary: GitHubAuthSummary?, plaintext: Set<String>, nonExpiring: Set<String>, checkingSummary: Bool = false) -> String {
+        func block(_ status: GitHubAuthStatus?, _ host: String) -> String {
+            var text = "Host: \(host)\nStatus: "
+            if !available { text += "Install GitHub CLI to check authentication." }
+            else if let status {
+                switch status.outcome {
+                case .checking: text += "Checking authentication status."
+                case .notSignedIn: text += "Not signed in."
+                case let .authenticated(login, source):
+                    text += "Signed in as \(login)."
+                    if case let .environment(name) = source { text += "\nApp environment: \(name.rawValue)." }
+                case .invalidCredentials: text += "Credentials could not be verified."
+                case .unavailable: text += "Authentication check unavailable."
+                case .unsupported: text += "Authentication check unsupported."
+                case .unverified: text += "Authentication status is unverified."
+                }
+                if let name = status.environmentCredential { text += "\nEnvironment credential present: \(name.rawValue)." }
+            } else { text += "Authentication status has not been checked." }
+            if plaintext.contains(host.lowercased()) { text += "\nThe CLI reported plaintext credential storage for this host." }
+            if nonExpiring.contains(host.lowercased()) { text += "\nGitHub CLI reported that this host issued a non-expiring token." }
+            return text
+        }
+        var blocks = [block(status, host)]
+        blocks += otherHosts(summary, selectedHost: host).map { block($0, $0.host) }
+        if available {
+            switch summary {
+            case nil: blocks.append(checkingSummary ? "Checking additional logins…" : "Additional logins have not been checked.")
+            case .unavailable?, .unsupported?: blocks.append("Additional logins could not be verified.")
+            case .available?: break
+            }
+        }
+        return blocks.joined(separator: "\n\n")
+    }
+}
+
 enum GitHubGroupPresentation: Equatable {
     case ready, checking, setup, unverified, attention
 
@@ -125,6 +178,8 @@ struct ProvisioningStatusView: View {
         let available = checkState(for: .githubCLI).isReady && model.githubCLIContext != nil
         let status = available ? model.gitHubAuthStatus : nil
         let presentation = authPresentation(status, available: available)
+        let isAuthenticated: Bool
+        if case .authenticated = status?.outcome { isAuthenticated = true } else { isAuthenticated = false }
         let host = model.selectedAuthHost
         return rowLayout(
             leadingStatus: {
@@ -135,11 +190,11 @@ struct ProvisioningStatusView: View {
             titleInfo: {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text("Authentication").fontWeight(.medium)
-                    Text("\(host)")
+                    Text(GitHubAuthSummaryPresentation.hostLabel(host, summary: model.gitHubAuthSummary))
                         .font(.callout)
                         .fontWeight(.regular)
                         .foregroundStyle(.secondary)
-                    ProvisioningInfoButton(title: "Authentication", detail: authDetail(status, host: host, available: available) + (model.plaintextWarningHosts.contains(host) ? " The CLI reported plaintext credential storage for this host." : ""))
+                    ProvisioningInfoButton(title: "Authentication", detail: GitHubAuthSummaryPresentation.detail(status: status, host: host, available: available, summary: model.gitHubAuthSummary, plaintext: model.plaintextWarningHosts, nonExpiring: model.nonExpiringWarningHosts, checkingSummary: model.isCheckingGitHubAuthSummary))
                 }
             },
             details: {
@@ -156,7 +211,7 @@ struct ProvisioningStatusView: View {
                     Button { model.refreshGitHubAuthStatus() } label: { Image(systemName: "arrow.clockwise") }
                         .help("Check status")
                         .disabled(!available || model.isBusy || model.isCheckingGitHubAuth)
-                    Button("Sign in") { model.presentLogin() }
+                    Button(isAuthenticated ? "Add login" : "Sign in") { model.presentLogin() }
                         .buttonStyle(.bordered)
                         .disabled(!model.canPresentLogin)
                 }
@@ -353,33 +408,6 @@ struct ProvisioningStatusView: View {
             }
         default: return nil
         }
-    }
-
-    private func authDetail(_ status: GitHubAuthStatus?, host: String, available: Bool) -> String {
-        guard available else { return "Host: \(host)\nInstall GitHub CLI to check authentication." }
-        guard let status else { return "Host: \(host)\nAuthentication status has not been checked." }
-        let description: String
-        switch status.outcome {
-        case .checking: description = "Checking authentication status."
-        case .notSignedIn: description = "Not signed in."
-        case let .authenticated(login, source):
-            let sourceName: String
-            switch source {
-            case .environment(let credential): sourceName = "App environment (\(credential.rawValue))"
-            case .stored: sourceName = "Stored credential"
-            case .keychain: sourceName = "Keychain"
-            case .unknown: sourceName = "Unknown"
-            }
-            description = "Signed in as \(login).\nCredential source: \(sourceName)."
-        case .invalidCredentials, .unsupported, .unavailable:
-            description = authAttention(status) ?? "Authentication status unavailable."
-        case .unverified: description = "Authentication status is unverified."
-        }
-        var detail = "Host: \(host)\nStatus: \(description)"
-        if let credential = status.environmentCredential {
-            detail += "\nEnvironment credential present: \(credential.rawValue)."
-        }
-        return detail
     }
 
     @ViewBuilder

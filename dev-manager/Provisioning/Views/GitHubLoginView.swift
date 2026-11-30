@@ -3,6 +3,7 @@ import SwiftUI
 struct GitHubLoginView: View {
     @ObservedObject var model: ProvisioningModel
     @FocusState private var hostFocused: Bool
+    private let codeBoxMinHeight: CGFloat = 68
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -12,6 +13,8 @@ struct GitHubLoginView: View {
                 Text("Choose a GitHub host. Continuing allows GitHub CLI to save credentials and prefer HTTPS for this host. Keychain is preferred, but the CLI may fall back to plaintext storage. GitHub CLI tries to copy the device code, and the app opens the browser when ready.")
                 TextField("Hostname", text: $model.loginHostInput)
                     .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled(true)
+                    .writingToolsBehavior(.disabled)
                     .focused($hostFocused)
                     .onSubmit { model.continueLogin() }
                 if error { Text("Enter a valid hostname or HTTPS root URL without credentials, a port, query, or fragment.").foregroundStyle(.red) }
@@ -21,7 +24,7 @@ struct GitHubLoginView: View {
                     Button("Continue") { model.continueLogin() }.keyboardShortcut(.defaultAction)
                 }
             case .preflight:
-                ProgressView("Checking existing credentials for \(model.selectedAuthHost)…")
+                progressRow("Checking existing credentials for \(model.selectedAuthHost)…")
                 cancelButton
             case let .waiting(code, url):
                 Text("Paste this code in your browser to finish signing in to \(model.selectedAuthHost).")
@@ -32,15 +35,15 @@ struct GitHubLoginView: View {
                         Button("Copy code") { model.copyLoginDeviceCode() }
                     }
                     .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: codeBoxMinHeight, alignment: .leading)
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-                } else { ProgressView("Waiting for device code…") }
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(model.loginCodeCopied ? "Code copied to clipboard. Waiting for sign-in…" : "Waiting for sign-in…")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                } else {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(.quaternary)
+                        .frame(maxWidth: .infinity, minHeight: codeBoxMinHeight, maxHeight: codeBoxMinHeight)
+                        .accessibilityHidden(true)
                 }
+                progressRow(code == nil ? "Waiting for device code…" : (model.loginCodeCopied ? "Code copied to clipboard. Waiting for sign-in…" : "Waiting for sign-in…"))
                 Divider()
                 HStack {
                     Button("Cancel") { model.dismissLogin() }.keyboardShortcut(.cancelAction)
@@ -52,7 +55,7 @@ struct GitHubLoginView: View {
                         .disabled(url == nil)
                 }
             case .verifying:
-                ProgressView("Verifying credentials for \(model.selectedAuthHost)…")
+                progressRow("Verifying credentials for \(model.selectedAuthHost)…")
                 cancelButton
             case let .blocked(message), let .error(message):
                 Text(message)
@@ -62,12 +65,13 @@ struct GitHubLoginView: View {
                     Spacer()
                     Button("Close") { model.dismissLogin() }.keyboardShortcut(.cancelAction)
                 }
-            case let .success(login, cancelled, plaintext):
+            case let .success(login, cancelled, plaintext, nonExpiring):
                 Text(cancelled ? "Sign-in was cancelled, but credentials for \(login) on \(model.selectedAuthHost) were saved and verified." : "Signed in as \(login) on \(model.selectedAuthHost).")
                 if plaintext { Text("GitHub CLI reported plaintext credential storage for this host.").foregroundStyle(.orange) }
+                if nonExpiring { Text("GitHub CLI reported that this host issued a non-expiring token.").foregroundStyle(.orange) }
                 HStack { Spacer(); Button("Done") { model.dismissLogin() }.keyboardShortcut(.defaultAction) }
             case .cancelling:
-                ProgressView("Cancelling…")
+                progressRow("Cancelling…")
                 cancelButton
             case .cancelled:
                 Text("Sign-in was cancelled; no authenticated account was confirmed.")
@@ -78,6 +82,13 @@ struct GitHubLoginView: View {
         .frame(width: 480)
         .onAppear { hostFocused = true }
         .onExitCommand { model.dismissLogin() }
+    }
+
+    private func progressRow(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(text).font(.callout).foregroundStyle(.secondary)
+        }
     }
 
     private var cancelButton: some View {

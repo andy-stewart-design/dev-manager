@@ -2,14 +2,18 @@ import Foundation
 
 nonisolated enum GitHubDeviceFlowStream: Sendable { case stdout, stderr }
 nonisolated enum GitHubDeviceFlowEvent: Equatable, Sendable {
-    case deviceCode(String), clipboardCopied, verificationURL(URL), plaintextStorageWarning, authenticationComplete
+    case deviceCode(String), clipboardCopied, verificationURL(URL), plaintextStorageWarning, nonExpiringTokenWarning, authenticationComplete
 }
 nonisolated enum GitHubLoginFailure: Error, Equatable, Sendable, LocalizedError {
     case unsupportedCLI, unsupportedOutput, invalidVerificationURL, expired, processFailed
     case deadlineExceeded, outputLimitExceeded, cancelled, unavailable
+    case capabilityCheckFailed, capabilityCheckTimedOut, unrecognizedCapabilities
 
     var errorDescription: String? {
         switch self {
+        case .capabilityCheckFailed: "Could not run the GitHub CLI sign-in options check."
+        case .capabilityCheckTimedOut: "The GitHub CLI sign-in options check timed out."
+        case .unrecognizedCapabilities: "Could not confirm required GitHub CLI sign-in options. Check your GitHub CLI installation."
         case .unsupportedCLI: "This GitHub CLI version is not supported."
         case .unsupportedOutput: "GitHub CLI returned unrecognized login output."
         case .invalidVerificationURL: "GitHub CLI returned an invalid verification URL."
@@ -95,6 +99,7 @@ nonisolated struct GitHubDeviceFlowParser {
             return []
         }
         if clean.isEmpty { return [] }
+        if clean == "! Expiring tokens require GitHub Enterprise Server 3.23 or later. Requesting a non-expiring token instead." || clean == "! " + hostname.value + " may not support expiring tokens" { return [.nonExpiringTokenWarning] }
         for prefix in ["! ", "✓ ", "✔ ", "√ "] where clean.hasPrefix(prefix) {
             clean.removeFirst(prefix.count)
             break
@@ -129,10 +134,10 @@ nonisolated struct GitHubDeviceFlowParser {
             return [.verificationURL(parsed)]
         }
         if clean == "Authentication complete." { return [.authenticationComplete] }
+        if clean == "Host did not issue an expiring refreshable token" { return [.nonExpiringTokenWarning] }
         if clean == "Authentication credentials saved in plain text" { return [.plaintextStorageWarning] }
         if clean == "Configured git protocol" || clean == "You were already logged in to this account" ||
-            clean == "Host issues expiring refreshable token" || clean == "Received expiring refreshable token" ||
-            clean == "Host did not issue an expiring refreshable token" { return [] }
+            clean == "Host issues expiring refreshable token" || clean == "Received expiring refreshable token" { return [] }
         let configPrefix = "- gh config set -h "
         if clean.hasPrefix(configPrefix) {
             guard clean == configPrefix + hostname.value + " git_protocol https" else { throw GitHubLoginFailure.unsupportedOutput }

@@ -36,6 +36,10 @@ nonisolated struct GitHubAuthStatus: Equatable, Sendable {
     let environmentCredential: GitHubEnvironmentCredential?
 }
 
+nonisolated enum GitHubAuthSummary: Equatable, Sendable {
+    case available([GitHubAuthStatus]), unavailable, unsupported
+}
+
 nonisolated enum GitHubAuthService {
     typealias Runner = ProvisioningGitHubCLIInspector.Runner
 
@@ -54,19 +58,64 @@ nonisolated enum GitHubAuthService {
         guard let modern = supportsVersion(context.version) else {
             return GitHubAuthStatus(host: host, outcome: .unsupported(reason: .cliVersion), environmentCredential: credential)
         }
+        let childEnvironment = hardenedEnvironment(environment)
+        var arguments = ["auth", "status", "--hostname", host, "--json", "hosts"]
+        if modern { arguments.append("--no-refresh") }
+        let result = await run(context.executableURL, arguments, childEnvironment, ProvisioningConfiguration.commandTimeout)
+        return parse(result, hostname: host, environment: environment)
+    }
+
+    static func summary(
+        using context: ProvisioningGitHubCLIContext,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        run: @escaping Runner = { executable, arguments, environment, timeout in
+            await ProvisioningCommandRunner.run(executable, arguments: arguments, environment: environment, timeout: timeout)
+        }
+    ) async -> GitHubAuthSummary {
+        guard let modern = supportsVersion(context.version) else { return .unsupported }
+        var arguments = ["auth", "status", "--json", "hosts"]
+        if modern { arguments.append("--no-refresh") }
+        let result = await run(context.executableURL, arguments, hardenedEnvironment(environment), ProvisioningConfiguration.commandTimeout)
+        return parseSummary(result, environment: environment)
+    }
+
+    static func parseSummary(_ result: ProvisioningProcessResult, environment: [String: String] = [:]) -> GitHubAuthSummary {
+        guard !result.timedOut, result.stdout.utf8.count < 12_000 else { return .unavailable }
+        guard result.succeeded, result.terminationStatus == 0 else {
+            let diagnostic = result.stderr.lowercased()
+            if parseDocument(result.stdout) == nil && (diagnostic.contains("unknown flag") || diagnostic.contains("unknown shorthand flag")) { return .unsupported }
+            return .unavailable
+        }
+        guard let data = result.stdout.data(using: .utf8),
+              let document = try? JSONDecoder().decode(SummaryDocument.self, from: data) else { return .unavailable }
+        var hosts: [String: SummaryEntries] = [:]
+        for (key, entries) in document.hosts {
+            guard let host = normalizedHost(key), hosts[host] == nil else { return .unavailable }
+            hosts[host] = entries
+        }
+        return .available(hosts.keys.sorted().map { host in
+            switch hosts[host]! {
+            case .valid(let entries): return parseHost(entries, host: host, succeeded: true, environment: environment)
+            case .malformed: return GitHubAuthStatus(host: host, outcome: .unverified(reason: .malformedResponse), environmentCredential: environmentCredential(host: host, environment: environment))
+            }
+        })
+    }
+
+    private static func hardenedEnvironment(_ environment: [String: String]) -> [String: String] {
         var childEnvironment = environment
-        // The runner merges its input over the inherited environment, so empty overrides
-        // are necessary even when the caller supplies a restricted environment.
+        // The runner merges over the inherited environment, requiring empty overrides.
         childEnvironment["GH_DEBUG"] = ""
         childEnvironment["DEBUG"] = ""
         childEnvironment["GH_FORCE_TTY"] = ""
         childEnvironment["GH_PROMPT_DISABLED"] = "1"
         childEnvironment["GH_NO_UPDATE_NOTIFIER"] = "1"
         childEnvironment["NO_COLOR"] = "1"
-        var arguments = ["auth", "status", "--hostname", host, "--json", "hosts"]
-        if modern { arguments.append("--no-refresh") }
-        let result = await run(context.executableURL, arguments, childEnvironment, ProvisioningConfiguration.commandTimeout)
-        return parse(result, hostname: host, environment: environment)
+        return childEnvironment
+    }
+
+    private static func parseDocument(_ stdout: String) -> Document? {
+        guard let data = stdout.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(Document.self, from: data)
     }
 
     /// Converts untrusted process output into a fixed vocabulary; no diagnostic text escapes.
@@ -79,8 +128,7 @@ nonisolated enum GitHubAuthService {
             GitHubAuthStatus(host: host, outcome: outcome, environmentCredential: credential)
         }
         if result.timedOut { return status(.unavailable(reason: .timeout)) }
-        guard let data = result.stdout.data(using: .utf8),
-              let document = try? JSONDecoder().decode(Document.self, from: data) else {
+        guard let document = parseDocument(result.stdout) else {
             let diagnostic = result.stderr.lowercased()
             if diagnostic.contains("unknown flag") || diagnostic.contains("unknown shorthand flag") {
                 return status(.unsupported(reason: .capability))
@@ -94,7 +142,15 @@ nonisolated enum GitHubAuthService {
         guard let entries = matching.first?.value else {
             return status(result.succeeded && document.hosts.isEmpty ? .notSignedIn : .unverified(reason: .processFailure))
         }
-        if entries.isEmpty { return status(result.succeeded ? .notSignedIn : .unverified(reason: .processFailure)) }
+        return parseHost(entries, host: host, succeeded: result.succeeded, environment: environment)
+    }
+
+    private static func parseHost(_ entries: [Entry], host: String, succeeded: Bool, environment: [String: String]) -> GitHubAuthStatus {
+        let credential = environmentCredential(host: host, environment: environment)
+        func status(_ outcome: GitHubAuthStatus.Outcome) -> GitHubAuthStatus {
+            GitHubAuthStatus(host: host, outcome: outcome, environmentCredential: credential)
+        }
+        if entries.isEmpty { return status(succeeded ? .notSignedIn : .unverified(reason: .processFailure)) }
         let active = entries.filter(\.active)
         guard active.count == 1 else { return status(.unverified(reason: .ambiguousAccounts)) }
         let entry = active[0]
@@ -104,7 +160,7 @@ nonisolated enum GitHubAuthService {
         case "error": return status(technicalFailure(entry.error ?? "") ?? .unverified(reason: .accountError))
         case "timeout": return status(.unavailable(reason: .timeout))
         case "success":
-            guard result.succeeded else { return status(.unverified(reason: .processFailure)) }
+            guard succeeded else { return status(.unverified(reason: .processFailure)) }
             guard let login = entry.login, !login.isEmpty, login.utf8.count <= 100,
                   login.unicodeScalars.allSatisfy({ $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-") }) else {
                 return status(.unverified(reason: .malformedResponse))
@@ -120,6 +176,23 @@ nonisolated enum GitHubAuthService {
         }
     }
 
+    private enum SummaryEntries: Decodable {
+        case valid([Entry]), malformed
+        init(from decoder: Decoder) throws {
+            if let entries = try? [Entry](from: decoder) { self = .valid(entries) }
+            else { self = .malformed }
+        }
+    }
+    private struct SummaryDocument: Decodable {
+        let hosts: [String: SummaryEntries]
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: DynamicKey.self)
+            guard container.allKeys.map(\.stringValue) == ["hosts"] else {
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Unexpected top-level keys"))
+            }
+            hosts = try container.decode([String: SummaryEntries].self, forKey: DynamicKey(stringValue: "hosts")!)
+        }
+    }
     private struct Document: Decodable {
         let hosts: [String: [Entry]]
 
@@ -193,7 +266,7 @@ nonisolated enum GitHubAuthService {
     }
 
     // Only known stable major version 2 is accepted; no prerelease or suffixes.
-    private static func supportsVersion(_ value: String) -> Bool? {
+    static func supportsVersion(_ value: String) -> Bool? {
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3, parts.allSatisfy({ !$0.isEmpty && ($0.count == 1 || $0.first != "0") && $0.utf8.allSatisfy { (48...57).contains($0) } }),
               let major = Int(parts[0]), let minor = Int(parts[1]), Int(parts[2]) != nil,
