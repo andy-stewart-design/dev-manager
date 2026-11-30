@@ -42,48 +42,71 @@ nonisolated enum ProvisioningGitHubCLIInspector {
         fileExists: @escaping FileExists = { FileManager.default.fileExists(atPath: $0) },
         isExecutable: @escaping IsExecutable = { FileManager.default.isExecutableFile(atPath: $0) },
         run: @escaping Runner = { executable, arguments, environment, timeout in
-            await ProvisioningCommandRunner.run(executable, arguments: arguments, environment: environment, timeout: timeout)
+            await ProvisioningCommandRunner.runCancellable(executable, arguments: arguments, environment: environment, timeout: timeout)
         }
-    ) async -> (check: ProvisioningCheck, context: ProvisioningGitHubCLIContext?) {
+    ) async -> (check: ProvisioningCheck, context: ProvisioningGitHubCLIContext?, cleanupUnconfirmed: Bool) {
         let candidates = candidateURLs(environment: environment, homeDirectory: homeDirectory)
         var foundNonExecutable: URL?
         var executableFailure: (URL, String)?
 
+        var diagnosticFallback: (ProvisioningCheck, ProvisioningGitHubCLIContext, Bool)?
+        let interrupted = ProvisioningCheck(id: .githubCLI, state: .attention("GitHub CLI discovery was interrupted."))
+
         for candidate in candidates {
+            if Task.isCancelled { return (interrupted, nil, false) }
             guard fileExists(candidate.path) else { continue }
             guard isExecutable(candidate.path) else {
                 foundNonExecutable = foundNonExecutable ?? candidate
                 continue
             }
             let result = await run(candidate, ["--version"], [:], ProvisioningConfiguration.commandTimeout)
-            guard result.succeeded,
-                  let version = parseVersion(from: result.stdout) ?? parseVersion(from: result.stderr) else {
+            if result.cleanupUnconfirmed {
+                return (ProvisioningCheck(id: .githubCLI, state: .attention("GitHub CLI subprocess cleanup could not be confirmed.")), nil, true)
+            }
+            if Task.isCancelled || result.cancelled { return (interrupted, nil, false) }
+            guard let version = checkedVersion(result) else {
                 executableFailure = executableFailure ?? (candidate, result.failureDescription(for: "gh --version", timeout: ProvisioningConfiguration.commandTimeout))
                 continue
             }
             let context = ProvisioningGitHubCLIContext(executableURL: candidate, version: version)
-            return (
-                ProvisioningCheck(id: .githubCLI, state: .ready("gh version \(version) at \(candidate.path)")),
-                context
-            )
+            let check = ProvisioningCheck(id: .githubCLI, state: .ready("gh version \(version) at \(candidate.path)"))
+            if GitHubAuthService.versionCapability(version) != .unsupported { return (check, context, false) }
+            diagnosticFallback = diagnosticFallback ?? (check, context, false)
         }
 
+        if let diagnosticFallback { return diagnosticFallback }
         if let executableFailure {
             return (
                 ProvisioningCheck(id: .githubCLI, state: .attention("Found \(executableFailure.0.path), but its bounded gh --version check was not usable: \(executableFailure.1)")),
-                nil
+                nil, false
             )
         }
         if let foundNonExecutable {
             return (
                 ProvisioningCheck(id: .githubCLI, state: .attention("A GitHub CLI file exists at \(foundNonExecutable.path), but it is not executable. No file was overwritten.")),
-                nil
+                nil, false
             )
         }
         return (
             ProvisioningCheck(id: .githubCLI, state: .missing("GitHub CLI was not found in the bounded GUI PATH or standard locations.")),
-            nil
+            nil, false
         )
+    }
+
+    static func checkedVersion(_ result: ProvisioningProcessResult) -> String? {
+        guard result.succeeded, result.terminationStatus == 0, !result.timedOut,
+              !result.stdoutTruncated, !result.stderrTruncated else { return nil }
+        // Accept the version on either stream, not competing versions or diagnostics.
+        let output: String
+        if result.stderr.isEmpty { output = result.stdout }
+        else if result.stdout.isEmpty { output = result.stderr }
+        else { return nil }
+        guard let version = parseVersion(from: output) else { return nil }
+        let lines = output.split(whereSeparator: \.isNewline)
+        guard lines.count == 1 || (lines.count == 2 &&
+            (lines[1] == "https://github.com/cli/cli/releases/tag/v\(version)" ||
+             lines[1] == "https://github.com/cli/cli/releases/latest")) else { return nil }
+        return version
     }
 
     static func parseVersion(from output: String) -> String? {

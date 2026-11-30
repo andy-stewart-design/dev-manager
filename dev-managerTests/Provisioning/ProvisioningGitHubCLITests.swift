@@ -94,6 +94,21 @@ struct ProvisioningGitHubCLITests {
         #expect(result.context?.version == "2.83.1")
     }
 
+    @Test func supportedVersionWinsOverEarlierDiagnosticFallback() async {
+        for hasSupported in [true, false] {
+            let result = await ProvisioningGitHubCLIInspector.inspect(
+                environment: ["PATH": "/later/bin"],
+                fileExists: { $0 == "/opt/homebrew/bin/gh" || (hasSupported && $0 == "/later/bin/gh") },
+                isExecutable: { _ in true },
+                run: { url, _, _, _ in
+                    let version = url.path == "/later/bin/gh" ? "2.200.0" : "2.80.0"
+                    return .init(succeeded: true, stdout: "gh version \(version)", stderr: "", terminationStatus: 0, timedOut: false)
+                })
+            #expect(result.context?.executableURL.path == (hasSupported ? "/later/bin/gh" : "/opt/homebrew/bin/gh"))
+            #expect(result.context?.version == (hasSupported ? "2.200.0" : "2.80.0"))
+        }
+    }
+
     @Test("malformed, timed out, and non-executable candidates require attention")
     func malformedCandidatesRequireAttention() async {
         let home = URL(fileURLWithPath: "/tmp/gh-attention-home")

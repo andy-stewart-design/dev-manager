@@ -62,6 +62,24 @@ final class GitHubLoginCoordinator: ObservableObject {
         return task
     }
 
+    /// Track discovery through quit just like account reads, but let its caller
+    /// retain inspection/installer ownership until the subprocess has drained.
+    func discover<Value: Sendable>(operation: @escaping @Sendable () async -> Value,
+                                   cleanupFailed: @escaping @MainActor (Value) -> Bool) async -> Value? {
+        guard !Task.isCancelled, !terminating else { return nil }
+        let id = UUID()
+        let task = Task { await operation() }
+        let monitor = Task { [self] in
+            defer { managedReadTasks[id] = nil }
+            let value = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+            if cleanupFailed(value) { latchCleanupFailure() }
+        }
+        managedReadTasks[id] = monitor
+        await withTaskCancellationHandler { await monitor.value } onCancel: { task.cancel() }
+        guard !task.isCancelled, !Task.isCancelled, !terminating else { return nil }
+        return await task.value
+    }
+
     enum Update {
         case preflight(GitHubAuthStatus)
         case blocked(String)

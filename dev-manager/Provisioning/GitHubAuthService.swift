@@ -59,14 +59,10 @@ nonisolated enum GitHubAuthService {
         guard let host = normalizedHost(hostname) else {
             return GitHubAuthStatus(host: "", outcome: .unsupported(reason: .invalidHost), environmentCredential: nil)
         }
-        let credential = environmentCredential(host: host, environment: environment)
-        guard let modern = supportsVersion(context.version) else {
-            return GitHubAuthStatus(host: host, outcome: .unsupported(reason: .cliVersion), environmentCredential: credential)
+        guard let result = await invokeStatus(using: context, host: host, environment: environment, run: run) else {
+            return GitHubAuthStatus(host: host, outcome: .unsupported(reason: .cliVersion),
+                environmentCredential: environmentCredential(host: host, environment: environment))
         }
-        let childEnvironment = hardenedEnvironment(environment)
-        var arguments = ["auth", "status", "--hostname", host, "--json", "hosts"]
-        if modern { arguments.append("--no-refresh") }
-        let result = await run(context.executableURL, arguments, childEnvironment, ProvisioningConfiguration.commandTimeout)
         return parse(result, hostname: host, environment: environment)
     }
 
@@ -77,16 +73,38 @@ nonisolated enum GitHubAuthService {
             await ProvisioningCommandRunner.runCancellable(executable, arguments: arguments, environment: environment, timeout: timeout)
         }
     ) async -> GitHubAuthSummary {
-        guard let modern = supportsVersion(context.version) else { return .unsupported }
-        var arguments = ["auth", "status", "--json", "hosts"]
-        if modern { arguments.append("--no-refresh") }
-        let result = await run(context.executableURL, arguments, hardenedEnvironment(environment), ProvisioningConfiguration.commandTimeout)
+        guard let result = await invokeStatus(using: context, host: nil, environment: environment, run: run) else {
+            return .unsupported
+        }
         return parseSummary(result, environment: environment)
+    }
+
+    private static func invokeStatus(using context: ProvisioningGitHubCLIContext, host: String?,
+                                     environment: [String: String], run: Runner) async -> ProvisioningProcessResult? {
+        let url = context.executableURL
+        let env = hardenedEnvironment(environment)
+        let timeout = ProvisioningConfiguration.commandTimeout
+        let cancelled = ProvisioningProcessResult(succeeded: false, stdout: "", stderr: "", terminationStatus: -1, timedOut: false, cancelled: true)
+        guard !Task.isCancelled else { return cancelled }
+
+        let versionResult = await run(url, ["--version"], env, timeout)
+        if versionResult.cleanupUnconfirmed { return versionResult }
+        if Task.isCancelled || versionResult.cancelled { return cancelled }
+        guard let version = ProvisioningGitHubCLIInspector.checkedVersion(versionResult) else {
+            // Do not interpret version output as authentication status.
+            return ProvisioningProcessResult(succeeded: false, stdout: "", stderr: "",
+                terminationStatus: versionResult.terminationStatus, timedOut: versionResult.timedOut)
+        }
+
+        let capability = versionCapability(version)
+        guard capability != .unsupported else { return nil }
+        let args = ["auth", "status"] + (host.map { ["--hostname", $0] } ?? []) + ["--json", "hosts"]
+        return await run(url, args + (capability == .protectedStatusRequired ? ["--no-refresh"] : []), env, timeout)
     }
 
     static func parseSummary(_ result: ProvisioningProcessResult, environment: [String: String] = [:]) -> GitHubAuthSummary {
         if result.cleanupUnconfirmed { return .cleanupUnconfirmed }
-        guard !result.timedOut, !result.stdoutTruncated else { return .unavailable }
+        guard !result.cancelled, !result.timedOut, !result.stdoutTruncated else { return .unavailable }
         guard result.succeeded, result.terminationStatus == 0 else {
             let diagnostic = result.stderr.lowercased()
             if parseDocument(result.stdout) == nil && (diagnostic.contains("unknown flag") || diagnostic.contains("unknown shorthand flag")) { return .unsupported }
@@ -135,6 +153,7 @@ nonisolated enum GitHubAuthService {
         }
         if result.cleanupUnconfirmed { return status(.unavailable(reason: .cleanupUnconfirmed)) }
         if result.timedOut { return status(.unavailable(reason: .timeout)) }
+        if result.cancelled { return status(.unverified(reason: .processFailure)) }
         if result.stdoutTruncated { return status(.unverified(reason: .malformedResponse)) }
         guard let document = parseDocument(result.stdout) else {
             let diagnostic = result.stderr.lowercased()
@@ -266,11 +285,13 @@ nonisolated enum GitHubAuthService {
     }
 
     // Only known stable major version 2 is accepted; no prerelease or suffixes.
-    static func supportsVersion(_ value: String) -> Bool? {
+    enum VersionCapability { case unsupported, legacy, protectedStatusRequired }
+
+    static func versionCapability(_ value: String) -> VersionCapability {
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3, parts.allSatisfy({ !$0.isEmpty && ($0.count == 1 || $0.first != "0") && $0.utf8.allSatisfy { (48...57).contains($0) } }),
               let major = Int(parts[0]), let minor = Int(parts[1]), Int(parts[2]) != nil,
-              major == 2, minor >= 81 else { return nil }
-        return minor >= 103
+              major == 2, minor >= 81 else { return .unsupported }
+        return minor >= 103 ? .protectedStatusRequired : .legacy
     }
 }

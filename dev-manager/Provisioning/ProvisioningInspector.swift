@@ -23,7 +23,7 @@ nonisolated enum ProvisioningInspector {
             pnpm: runtime.pnpm,
             runtimeContext: runtime.context,
             githubCLI: githubCLI.check,
-            githubCLIContext: githubCLI.context
+            githubCLIContext: githubCLI.context, githubCLICleanupUnconfirmed: githubCLI.cleanupUnconfirmed
         )
     }
 
@@ -42,7 +42,7 @@ nonisolated enum ProvisioningInspector {
                 fnmExecutableURL: nil,
                 runtimeContext: nil,
                 githubCLI: result.check,
-                githubCLIContext: result.context
+                githubCLIContext: result.context, githubCLICleanupUnconfirmed: result.cleanupUnconfirmed
             )
         case .fnm, .node, .pnpm:
             // Runtime rows refresh one bounded, coherent context. A failed refresh

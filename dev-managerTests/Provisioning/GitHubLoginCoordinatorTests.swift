@@ -7,7 +7,7 @@ import Testing
 @MainActor
 @Suite("GitHub login coordinator lifecycle", .timeLimit(.minutes(1)))
 struct GitHubLoginCoordinatorTests {
-    private let context = ProvisioningGitHubCLIContext(executableURL: URL(fileURLWithPath: "/tmp/gh"), version: "test")
+    private let context = ProvisioningGitHubCLIContext(executableURL: URL(fileURLWithPath: "/tmp/gh"), version: "2.103.0")
     private let host = try! GitHubHostname("github.com")
     private let result = GitHubAuthOperationResult(completion: .cancelled, warnedAboutPlaintextStorage: false)
 
@@ -103,6 +103,10 @@ struct GitHubLoginCoordinatorTests {
         let sentinel = directory.appendingPathComponent("preflight")
         try """
         #!/bin/sh
+        if [ "$1" = "--version" ]; then
+            echo 'gh version 2.89.0'
+            exit 0
+        fi
         if [ ! -f "$PREFLIGHT" ]; then
             /usr/bin/touch "$PREFLIGHT"
             printf '%s\\n' '{"hosts":{}}'

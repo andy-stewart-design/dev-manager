@@ -209,9 +209,9 @@ struct ProvisioningStatusView: View {
             trailingAction: {
                 HStack {
                     if model.isCheckingGitHubAuth { ProgressView().controlSize(.small) }
-                    Button { model.refreshGitHubAuthStatus() } label: { Image(systemName: "arrow.clockwise") }
-                        .help("Check status")
-                        .disabled(!available || model.isBusy || model.isCheckingGitHubAuth)
+                    Button { Task { await model.rediscoverGitHubCLIAndRefreshAuth() } } label: { Image(systemName: "arrow.clockwise") }
+                        .help("Rediscover GitHub CLI and check status")
+                        .disabled(!model.canRefreshGitHubAuth)
                     Button(isAuthenticated ? "Add login" : "Sign in") { model.presentLogin() }
                         .buttonStyle(.bordered)
                         .disabled(!model.canPresentLogin)

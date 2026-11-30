@@ -119,35 +119,88 @@ struct GitHubAuthServiceTests {
         #expect(GitHubAuthService.parse(empty, environment: ["GH_TOKEN": "", "GITHUB_TOKEN": "x"]).environmentCredential == .githubToken)
     }
 
-    @Test func versionArgumentsAndNoDowngrade() async {
+    @Test(arguments: ["2.81.0", "2.101.0", "2.102.9", "2.103.0", "2.110.0"])
+    func selectsOneStatusCommandFromFreshVersion(version: String) async {
         let recorder = AuthRecorder()
-        let runner: GitHubAuthService.Runner = { url, args, env, timeout in
-            await recorder.record(url, args, env, timeout)
-            return ProvisioningProcessResult(succeeded: false, stdout: "", stderr: "unknown flag: --no-refresh", terminationStatus: 1, timedOut: false)
-        }
         let url = URL(fileURLWithPath: "/fake/gh")
-        let modern = ProvisioningGitHubCLIContext(executableURL: url, version: "2.103.0")
-        let status = await GitHubAuthService.status(using: modern, hostname: " GITHUB.COM ", environment: ["GH_TOKEN": "value", "GH_DEBUG": "api", "GH_HOST": "elsewhere"], run: runner)
-        #expect(status.outcome == .unsupported(reason: .capability))
-        let calls = await recorder.calls
-        #expect(calls.count == 1)
-        #expect(calls[0].arguments == ["auth", "status", "--hostname", "github.com", "--json", "hosts", "--no-refresh"])
-        #expect(calls[0].url == url)
-        #expect(calls[0].environment["GH_TOKEN"] == "value")
-        #expect(calls[0].environment["GH_DEBUG"] == "")
-        #expect(calls[0].environment["GH_PROMPT_DISABLED"] == "1")
-        #expect(calls[0].timeout == ProvisioningConfiguration.commandTimeout)
-        let old = ProvisioningGitHubCLIContext(executableURL: url, version: "2.81.0")
-        _ = await GitHubAuthService.status(using: old, environment: [:], run: runner)
-        let oldCalls = await recorder.calls
-        #expect(oldCalls.last?.arguments == ["auth", "status", "--hostname", "github.com", "--json", "hosts"])
-        for version in ["2.80.9", "2.103.0-rc1", "3.0.0", "bad", "02.103.0", "2.0103.0", "2.103.00", "2.103.999999999999999999999999"] {
-            let context = ProvisioningGitHubCLIContext(executableURL: url, version: version)
-            #expect(await GitHubAuthService.status(using: context, environment: [:], run: runner).outcome == .unsupported(reason: .cliVersion))
+        let context = ProvisioningGitHubCLIContext(executableURL: url, version: "2.80.0")
+        let status = await GitHubAuthService.status(using: context, hostname: " GITHUB.COM ",
+            environment: ["GH_TOKEN": "value", "GH_DEBUG": "api"]) { url, args, env, timeout in
+            await recorder.record(url, args, env, timeout)
+            return .init(succeeded: true, stdout: args == ["--version"] ? "gh version \(version)" : #"{"hosts":{}}"#,
+                stderr: "", terminationStatus: 0, timedOut: false)
         }
-        #expect(await GitHubAuthService.status(using: modern, hostname: "github.com;touch /tmp/pwn", environment: [:], run: runner).outcome == .unsupported(reason: .invalidHost))
-        #expect(await recorder.calls.count == 2)
+        let modern = ["2.103.0", "2.110.0"].contains(version)
+        let calls = await recorder.calls
+        #expect(status.outcome == .notSignedIn)
+        #expect(calls.map(\.arguments) == [["--version"], ["auth", "status", "--hostname", "github.com", "--json", "hosts"] + (modern ? ["--no-refresh"] : [])])
+        for call in calls {
+            #expect(call.url == url)
+            #expect(call.environment["GH_TOKEN"] == "value")
+            #expect(call.environment["GH_DEBUG"] == "")
+            #expect(call.environment["GH_PROMPT_DISABLED"] == "1")
+            #expect(call.timeout == ProvisioningConfiguration.commandTimeout)
+        }
     }
+
+    @Test func versionFailuresDoNotRunStatus() async {
+        let context = ProvisioningGitHubCLIContext(executableURL: URL(fileURLWithPath: "/fake/gh"), version: "2.101.0")
+        let cases: [(ProvisioningProcessResult, GitHubAuthStatus.Outcome)] = [
+            (result("gh version 2.80.9"), .unsupported(reason: .cliVersion)),
+            (result("gh version 3.0.0"), .unsupported(reason: .cliVersion)),
+            (result("gh version 2.103.0-rc1"), .unsupported(reason: .cliVersion)),
+            (result("bad"), .unverified(reason: .processFailure)),
+            (result("gh version 2.101.0", stderr: "unknown flag", success: false), .unverified(reason: .processFailure)),
+            (result(success: false, timeout: true), .unavailable(reason: .timeout)),
+            (.init(succeeded: true, stdout: "gh version 2.101.0", stderr: "", terminationStatus: 0, timedOut: false, cancelled: true), .unverified(reason: .processFailure)),
+            (.init(succeeded: false, stdout: "", stderr: "", terminationStatus: 1, timedOut: false, cleanupUnconfirmed: true), .unavailable(reason: .cleanupUnconfirmed))
+        ]
+        for (failure, expected) in cases {
+            let recorder = AuthRecorder()
+            let status = await GitHubAuthService.status(using: context, environment: [:]) { url, args, env, timeout in
+                await recorder.record(url, args, env, timeout)
+                return failure
+            }
+            #expect(status.outcome == expected)
+            #expect(await recorder.calls.map(\.arguments) == [["--version"]])
+        }
+    }
+
+    @Test func samePathUpgradeChangesArgumentsWithoutRetryingFailedModernStatus() async {
+        let recorder = AuthRecorder()
+        let context = ProvisioningGitHubCLIContext(executableURL: URL(fileURLWithPath: "/fake/gh"), version: "2.101.0")
+        for version in ["2.101.0", "2.103.0"] {
+            let status = await GitHubAuthService.status(using: context, environment: [:]) { url, args, env, timeout in
+                await recorder.record(url, args, env, timeout)
+                if args == ["--version"] {
+                    return .init(succeeded: true, stdout: "gh version \(version)", stderr: "", terminationStatus: 0, timedOut: false)
+                }
+                let modern = version == "2.103.0"
+                return .init(succeeded: !modern, stdout: modern ? "" : #"{"hosts":{}}"#,
+                    stderr: modern ? "unknown flag: --no-refresh" : "", terminationStatus: modern ? 1 : 0, timedOut: false)
+            }
+            #expect(status.outcome == (version == "2.103.0" ? .unsupported(reason: .capability) : .notSignedIn))
+        }
+        let args = ["auth", "status", "--hostname", "github.com", "--json", "hosts"]
+        #expect(await recorder.calls.map(\.arguments) == [["--version"], args, ["--version"], args + ["--no-refresh"]])
+    }
+
+    @Test func installedGitHubCLIWithIsolatedConfig() async throws {
+        let url = URL(fileURLWithPath: "/opt/homebrew/bin/gh")
+        guard FileManager.default.isExecutableFile(atPath: url.path) else { return }
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let env = ["HOME": home.path, "XDG_CONFIG_HOME": home.path, "GH_CONFIG_DIR": home.path,
+                   "GH_HOST": "", "GH_TOKEN": "", "GITHUB_TOKEN": "", "GH_ENTERPRISE_TOKEN": "", "GITHUB_ENTERPRISE_TOKEN": ""]
+        let versionResult = await ProvisioningCommandRunner.runCancellable(url, arguments: ["--version"], environment: env,
+            timeout: ProvisioningConfiguration.commandTimeout)
+        guard ProvisioningGitHubCLIInspector.checkedVersion(versionResult) == "2.101.0" else { return }
+        let context = ProvisioningGitHubCLIContext(executableURL: url, version: "2.101.0")
+        #expect(await GitHubAuthService.status(using: context, environment: env).outcome == .notSignedIn)
+        #expect(await GitHubAuthService.summary(using: context, environment: env) == .available([]))
+    }
+
 }
 
 private actor AuthRecorder {
@@ -223,27 +276,22 @@ struct GitHubAuthSummaryTests {
         #expect(GitHubAuthService.parseSummary(result(empty, stderr: "unknown flag", success: false)) == .unavailable)
     }
 
-    @Test func queryArgumentsAndUnsupportedVersion() async {
+    @Test(arguments: ["2.80.0", "2.101.0", "2.103.0"])
+    func summaryUsesFreshVersion(version: String) async {
         let recorder = AuthRecorder()
-        let runner: GitHubAuthService.Runner = { url, args, env, timeout in
+        let context = ProvisioningGitHubCLIContext(executableURL: URL(fileURLWithPath: "/fake/gh"), version: "2.103.0")
+        let summary = await GitHubAuthService.summary(using: context, environment: ["GH_CONFIG_DIR": "/config"]) { url, args, env, timeout in
             await recorder.record(url, args, env, timeout)
-            return ProvisioningProcessResult(succeeded: true, stdout: #"{"hosts":{}}"#, stderr: "", terminationStatus: 0, timedOut: false)
+            return .init(succeeded: true, stdout: args == ["--version"] ? "gh version \(version)" : #"{"hosts":{}}"#,
+                stderr: "", terminationStatus: 0, timedOut: false)
         }
-        let url = URL(fileURLWithPath: "/fake/gh")
-        let env = ["GH_TOKEN": "secret", "GH_CONFIG_DIR": "/config", "GH_DEBUG": "api"]
-        #expect(await GitHubAuthService.summary(using: .init(executableURL: url, version: "2.80.0"), environment: env, run: runner) == .unsupported)
-        #expect(await recorder.calls.isEmpty)
-        _ = await GitHubAuthService.summary(using: .init(executableURL: url, version: "2.103.0"), environment: env, run: runner)
-        _ = await GitHubAuthService.summary(using: .init(executableURL: url, version: "2.81.0"), environment: env, run: runner)
         let calls = await recorder.calls
-        #expect(calls.count == 2)
-        #expect(calls[0].arguments == ["auth", "status", "--json", "hosts", "--no-refresh"])
-        #expect(calls[1].arguments == ["auth", "status", "--json", "hosts"])
-        #expect(calls[0].timeout == 8)
-        #expect(calls[0].environment["GH_TOKEN"] == "secret")
-        #expect(calls[0].environment["GH_CONFIG_DIR"] == "/config")
-        #expect(calls[0].environment["GH_DEBUG"] == "")
-        #expect(calls[0].environment["GH_PROMPT_DISABLED"] == "1")
-        #expect(calls[0].environment["GH_NO_UPDATE_NOTIFIER"] == "1")
+        var expected = [["--version"]]
+        if version != "2.80.0" {
+            expected.append(["auth", "status", "--json", "hosts"] + (version == "2.103.0" ? ["--no-refresh"] : []))
+        }
+        #expect(summary == (version == "2.80.0" ? .unsupported : .available([])))
+        #expect(calls.map(\.arguments) == expected)
+        #expect(calls.allSatisfy { $0.environment["GH_CONFIG_DIR"] == "/config" && $0.environment["GH_NO_UPDATE_NOTIFIER"] == "1" })
     }
 }

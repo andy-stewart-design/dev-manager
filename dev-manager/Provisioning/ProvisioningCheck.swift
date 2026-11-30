@@ -85,6 +85,7 @@ nonisolated struct ProvisioningInspection: Sendable {
     let runtimeContext: ProvisioningRuntimeContext?
     let githubCLI: ProvisioningCheck
     let githubCLIContext: ProvisioningGitHubCLIContext?
+    let githubCLICleanupUnconfirmed: Bool
 
     nonisolated init(
         developerTools: ProvisioningCheck,
@@ -97,7 +98,8 @@ nonisolated struct ProvisioningInspection: Sendable {
         pnpm: ProvisioningCheck,
         runtimeContext: ProvisioningRuntimeContext?,
         githubCLI: ProvisioningCheck = ProvisioningCheck(id: .githubCLI, state: .checking),
-        githubCLIContext: ProvisioningGitHubCLIContext? = nil
+        githubCLIContext: ProvisioningGitHubCLIContext? = nil,
+        githubCLICleanupUnconfirmed: Bool = false
     ) {
         self.developerTools = developerTools
         self.developerToolsExecutableURL = developerToolsExecutableURL
@@ -110,6 +112,7 @@ nonisolated struct ProvisioningInspection: Sendable {
         self.runtimeContext = runtimeContext
         self.githubCLI = githubCLI
         self.githubCLIContext = githubCLIContext
+        self.githubCLICleanupUnconfirmed = githubCLICleanupUnconfirmed
     }
 }
 
@@ -120,6 +123,7 @@ nonisolated struct ProvisioningTargetedInspection: Sendable {
     let runtimeContext: ProvisioningRuntimeContext?
     let githubCLI: ProvisioningCheck?
     let githubCLIContext: ProvisioningGitHubCLIContext?
+    let githubCLICleanupUnconfirmed: Bool
 
     nonisolated init(
         checks: [ProvisioningCheck],
@@ -127,7 +131,8 @@ nonisolated struct ProvisioningTargetedInspection: Sendable {
         chosenFNMDirectoryURL: URL? = nil,
         runtimeContext: ProvisioningRuntimeContext?,
         githubCLI: ProvisioningCheck? = nil,
-        githubCLIContext: ProvisioningGitHubCLIContext? = nil
+        githubCLIContext: ProvisioningGitHubCLIContext? = nil,
+        githubCLICleanupUnconfirmed: Bool = false
     ) {
         self.checks = checks
         self.fnmExecutableURL = fnmExecutableURL
@@ -135,6 +140,7 @@ nonisolated struct ProvisioningTargetedInspection: Sendable {
         self.runtimeContext = runtimeContext
         self.githubCLI = githubCLI
         self.githubCLIContext = githubCLIContext
+        self.githubCLICleanupUnconfirmed = githubCLICleanupUnconfirmed
     }
 }
 

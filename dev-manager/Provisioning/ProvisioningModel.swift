@@ -496,9 +496,8 @@ final class ProvisioningModel: ObservableObject {
         }
         showProgress("Inspecting installed tools…")
 
-        // Cancellation does not release ownership: the inspector is not
-        // cancellation-aware and must drain before another inspection starts.
-        let inspection = await dependencies.inspect()
+        // Cancellation does not release ownership until the inspection drains.
+        guard let inspection = await loginCoordinator.discover(operation: dependencies.inspect, cleanupFailed: { $0.githubCLICleanupUnconfirmed }) else { return }
         guard !Task.isCancelled, ownsInspection(operationID, target: nil) else { return }
 
         // Apply checks and their concrete context together so a failed refresh
@@ -529,15 +528,29 @@ final class ProvisioningModel: ObservableObject {
         defer { finishInspection(operationID) }
         showProgress("Checking \(id.title)…")
 
-        // Cancellation does not release ownership: the inspector is not
-        // cancellation-aware and must drain before another inspection starts.
-        let inspection = await dependencies.inspectTarget(id)
+        // Cancellation does not release ownership until the inspection drains.
+        guard let inspection = await inspectToolSnapshot(id) else { return }
         guard !Task.isCancelled, ownsInspection(operationID, target: id) else { return }
         apply(inspection, for: id)
         if id == .developerTools { commandLineToolsRequestNeedsCheck = false }
         if id == .homebrew { homebrewHandoffNeedsCheck = false }
         refreshShellInspection()
         clearMessage()
+    }
+
+    var canRefreshGitHubAuth: Bool {
+        hasLoadedInitialInspection && !isBusy && loginCoordinator.rejectionMessage == nil
+    }
+
+    func rediscoverGitHubCLIAndRefreshAuth() async {
+        guard canRefreshGitHubAuth else { return }
+        await checkTool(.githubCLI)
+    }
+
+    private func inspectToolSnapshot(_ id: ProvisioningCheck.ID) async -> ProvisioningTargetedInspection? {
+        let inspect = dependencies.inspectTarget
+        guard id == .githubCLI else { return await inspect(id) }
+        return await loginCoordinator.discover(operation: { await inspect(id) }, cleanupFailed: { $0.githubCLICleanupUnconfirmed })
     }
 
     /// Account inspection is independent of local readiness and installer ownership.
@@ -618,7 +631,9 @@ final class ProvisioningModel: ObservableObject {
     }
 
     var canPresentLogin: Bool {
-        !isBusy && loginCoordinator.rejectionMessage == nil && githubCLIContext != nil && state(for: .githubCLI)?.isReady == true
+        guard !isBusy, loginCoordinator.rejectionMessage == nil, let context = githubCLIContext,
+              state(for: .githubCLI)?.isReady == true else { return false }
+        return GitHubAuthService.versionCapability(context.version) != .unsupported
     }
 
     func presentLogin() {
@@ -1158,9 +1173,8 @@ final class ProvisioningModel: ObservableObject {
             operationState = .tool(token: operationID, target: id, phase: .reinspecting(inspectionToken))
         }
         showProgress("Checking \(id.title)…")
-        // Keep the parent tool operation while this non-cancellation-aware
-        // inspection drains; the owning tool orchestration performs cleanup.
-        let inspection = await dependencies.inspectTarget(id)
+        // Keep the parent tool operation while this inspection drains.
+        guard let inspection = await inspectToolSnapshot(id) else { return false }
         guard !Task.isCancelled, ownsToolInspection(id, operationID: operationID, inspectionToken: inspectionToken) else { return false }
         apply(inspection, for: id)
         operationState = .tool(token: operationID, target: id, phase: .installing)

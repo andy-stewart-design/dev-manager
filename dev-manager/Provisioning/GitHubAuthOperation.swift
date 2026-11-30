@@ -31,7 +31,7 @@ nonisolated enum GitHubAuthOperation {
             .init(completion: .failed(failure), warnedAboutPlaintextStorage: false)
         }
         if Task.isCancelled { return .init(completion: .cancelled, warnedAboutPlaintextStorage: false) }
-        guard GitHubAuthService.supportsVersion(context.version) != nil else { return failure(.unsupportedCLI) }
+        guard GitHubAuthService.versionCapability(context.version) != .unsupported else { return failure(.unsupportedCLI) }
         let host = hostname.value
         let names = GitHubEnvironmentCredential.applicable(to: host)
         // Check both the supplied snapshot and current inherited environment before spawning.

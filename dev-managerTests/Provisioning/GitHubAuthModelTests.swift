@@ -39,7 +39,7 @@ private actor SummaryGate {
 @MainActor
 @Suite("GitHub authentication model")
 struct GitHubAuthModelTests {
-    private func fullInspection() -> ProvisioningInspection {
+    private func fullInspection(ready cliReady: Bool = true) -> ProvisioningInspection {
         func ready(_ id: ProvisioningCheck.ID) -> ProvisioningCheck { .init(id: id, state: .ready("ready")) }
         let root = URL(fileURLWithPath: "/tmp/fnm")
         let bin = root.appendingPathComponent("node-versions/v22.14.0/installation/bin")
@@ -50,7 +50,8 @@ struct GitHubAuthModelTests {
         return ProvisioningInspection(developerTools: ready(.developerTools), developerToolsExecutableURL: nil,
             homebrew: ready(.homebrew), fnm: ready(.fnm), fnmExecutableURL: runtime.fnmExecutableURL,
             chosenFNMDirectoryURL: root, node: ready(.node), pnpm: ready(.pnpm), runtimeContext: runtime,
-            githubCLI: ready(.githubCLI), githubCLIContext: .init(executableURL: URL(fileURLWithPath: "/tmp/gh"), version: "2.80.0"))
+            githubCLI: cliReady ? ready(.githubCLI) : .init(id: .githubCLI, state: .missing("missing")),
+            githubCLIContext: cliReady ? .init(executableURL: URL(fileURLWithPath: "/tmp/gh"), version: "2.200.0") : nil)
     }
 
     @Test("selected authentication is ready while summary is pending, and node refresh does not requery")
@@ -122,6 +123,24 @@ struct GitHubAuthModelTests {
         for _ in 0..<20 { await Task.yield() }
         #expect(model.gitHubAuthStatus == nil && !model.isCheckingGitHubAuth)
     }
+    @Test func manualRefreshRediscoversEvenWithoutReadyCLI() async {
+        let fixture = fullInspection(ready: false)
+        let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, host in
+            .init(host: host, outcome: .notSignedIn, environmentCredential: nil)
+        }, inspect: { fixture }, inspectTarget: { id in
+            #expect(id == .githubCLI)
+            let check = ProvisioningCheck(id: id, state: .ready("Recovered gh"))
+            return .init(checks: [check], fnmExecutableURL: nil, runtimeContext: nil, githubCLI: check,
+                         githubCLIContext: .init(executableURL: URL(fileURLWithPath: "/recovered/gh"), version: "2.200.0"))
+        }))
+        await model.checkAgain()
+        #expect(model.canRefreshGitHubAuth)
+        #expect(model.githubCLIContext == nil)
+        await model.rediscoverGitHubCLIAndRefreshAuth()
+        #expect(model.githubCLIContext?.executableURL.path == "/recovered/gh")
+        #expect(model.githubCLIContext?.version == "2.200.0")
+    }
+
     @Test("superseded account checks cannot publish late results")
     func supersededCheck() async {
         let first = AuthGate()
