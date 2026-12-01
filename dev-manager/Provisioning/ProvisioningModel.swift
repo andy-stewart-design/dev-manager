@@ -1,6 +1,27 @@
 import Combine
 import Darwin
+import Darwin.membership
 import Foundation
+import AppKit
+
+nonisolated enum ProvisioningAdminEligibility: Sendable {
+    case checking, administrator, notAdministrator, unverified
+
+    static func lookup() async -> Self {
+        await Task.detached(priority: .userInitiated) {
+            // Query macOS membership for the app account, not the inherited
+            // process groups or the user currently at the console.
+            let adminGID: gid_t = 80 // macOS built-in admin group
+            var user = uuid_t(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            var group = user
+            var isMember: Int32 = 0
+            guard mbr_uid_to_uuid(geteuid(), &user) == 0,
+                  mbr_gid_to_uuid(adminGID, &group) == 0,
+                  mbr_check_membership(&user, &group, &isMember) == 0 else { return Self.unverified }
+            return isMember == 1 ? Self.administrator : Self.notAdministrator
+        }.value
+    }
+}
 
 /// Host-facing work is kept behind small closures so model operation tests can
 /// control completion without launching installers or probing the machine.
@@ -9,6 +30,12 @@ struct ProvisioningModelDependencies {
     typealias HomebrewDownloader = @Sendable (@escaping @Sendable @MainActor () -> Void) async throws -> URL
     typealias InstallationRecorder = @Sendable (String, ProvisioningProcessResult) -> ProvisioningInstallationLog.AppendResult
 
+    let runGitHubLogin: @Sendable (ProvisioningGitHubCLIContext, GitHubHostname, @escaping @Sendable (GitHubDeviceFlowEvent) -> Void) async -> GitHubAuthOperationResult
+    let openLoginURL: @MainActor @Sendable (URL) -> Void
+    let copyLoginCode: @MainActor @Sendable (String) -> Void
+    let inspectGitHubAuth: @Sendable (ProvisioningGitHubCLIContext, String) async -> GitHubAuthStatus
+    let inspectGitHubAuthSummary: @Sendable (ProvisioningGitHubCLIContext) async -> GitHubAuthSummary
+    let adminEligibility: @Sendable () async -> ProvisioningAdminEligibility
     let inspect: @Sendable () async -> ProvisioningInspection
     let inspectTarget: @Sendable (ProvisioningCheck.ID) async -> ProvisioningTargetedInspection
     let requestCommandLineTools: CommandLineToolsRequester
@@ -17,10 +44,17 @@ struct ProvisioningModelDependencies {
     let installFNM: @Sendable () async -> ProvisioningProcessResult
     let installNode: @Sendable (URL, URL?) async -> ProvisioningProcessResult
     let installPnpm: @Sendable (ProvisioningRuntimeContext) async -> ProvisioningProcessResult
+    let installGitHubCLI: @Sendable () async -> ProvisioningProcessResult
     let recordInstallation: InstallationRecorder
 
     @MainActor
     init(
+        runGitHubLogin: @escaping @Sendable (ProvisioningGitHubCLIContext, GitHubHostname, @escaping @Sendable (GitHubDeviceFlowEvent) -> Void) async -> GitHubAuthOperationResult = { _, _, _ in .init(completion: .failed(.unavailable), warnedAboutPlaintextStorage: false) },
+        openLoginURL: @escaping @MainActor @Sendable (URL) -> Void = { _ in },
+        copyLoginCode: @escaping @MainActor @Sendable (String) -> Void = { _ in },
+        inspectGitHubAuth: (@Sendable (ProvisioningGitHubCLIContext, String) async -> GitHubAuthStatus)? = nil,
+        inspectGitHubAuthSummary: @escaping @Sendable (ProvisioningGitHubCLIContext) async -> GitHubAuthSummary = { _ in .unsupported },
+        adminEligibility: @escaping @Sendable () async -> ProvisioningAdminEligibility = { await ProvisioningAdminEligibility.lookup() },
         inspect: @escaping @Sendable () async -> ProvisioningInspection = { await ProvisioningInspector.inspect() },
         inspectTarget: @escaping @Sendable (ProvisioningCheck.ID) async -> ProvisioningTargetedInspection = { await ProvisioningInspector.inspect(target: $0) },
         requestCommandLineTools: CommandLineToolsRequester? = nil,
@@ -29,10 +63,19 @@ struct ProvisioningModelDependencies {
         installFNM: @escaping @Sendable () async -> ProvisioningProcessResult = { await ProvisioningRuntimeInstaller.installFNM() },
         installNode: @escaping @Sendable (URL, URL?) async -> ProvisioningProcessResult = { await ProvisioningRuntimeInstaller.installNode(using: $0, fnmDirectoryURL: $1) },
         installPnpm: @escaping @Sendable (ProvisioningRuntimeContext) async -> ProvisioningProcessResult = { await ProvisioningRuntimeInstaller.installPnpm(using: $0) },
+        installGitHubCLI: @escaping @Sendable () async -> ProvisioningProcessResult = { await ProvisioningGitHubCLIInstaller.install() },
         recordInstallation: @escaping InstallationRecorder = { label, result in
             ProvisioningInstallationLog.append(commandLabel: label, result: result)
         }
     ) {
+        self.runGitHubLogin = runGitHubLogin
+        self.openLoginURL = openLoginURL
+        self.copyLoginCode = copyLoginCode
+        self.inspectGitHubAuth = inspectGitHubAuth ?? { _, host in
+            GitHubAuthStatus(host: host, outcome: .unverified(reason: .unknownState), environmentCredential: nil)
+        }
+        self.inspectGitHubAuthSummary = inspectGitHubAuthSummary
+        self.adminEligibility = adminEligibility
         self.inspect = inspect
         self.inspectTarget = inspectTarget
         self.requestCommandLineTools = requestCommandLineTools ?? Self.defaultCommandLineToolsRequester
@@ -41,6 +84,7 @@ struct ProvisioningModelDependencies {
         self.installFNM = installFNM
         self.installNode = installNode
         self.installPnpm = installPnpm
+        self.installGitHubCLI = installGitHubCLI
         self.recordInstallation = recordInstallation
     }
 
@@ -83,9 +127,36 @@ final class ProvisioningModel: ObservableObject {
         case inspection(token: UUID, target: ProvisioningCheck.ID?)
         case tool(token: UUID, target: ProvisioningCheck.ID, phase: ToolPhase)
         case shell(token: UUID, kind: ShellOperation)
+        case githubLogin(token: UUID)
     }
 
     let dependencies: ProvisioningModelDependencies
+    @Published private(set) var gitHubAuthStatus: GitHubAuthStatus?
+    @Published private(set) var isCheckingGitHubAuth = false
+    @Published private(set) var gitHubAuthSummary: GitHubAuthSummary?
+    private var gitHubAuthSummaryTask: Task<Void, Never>?
+    @Published private(set) var isCheckingGitHubAuthSummary = false
+    private var gitHubAuthSummaryGeneration = UUID()
+    private var gitHubAuthTask: Task<Void, Never>?
+    private var gitHubAuthGeneration = UUID()
+    @Published private(set) var selectedAuthHost = "github.com"
+    @Published var isShowingLogin = false
+    @Published var loginHostInput = "github.com"
+    enum LoginState: Equatable {
+        case entry(error: Bool), preflight, waiting(code: String?, url: URL?), verifying
+        case blocked(String), success(login: String), error(String), cancelled
+        case verifiedAfterAttempt(login: String, source: GitHubCredentialSource, reason: String)
+    }
+    @Published private(set) var loginState: LoginState = .entry(error: false)
+    @Published private(set) var loginCodeCopied = false
+    @Published private(set) var plaintextWarningHosts: Set<String> = []
+    @Published private(set) var nonExpiringWarningHosts: Set<String> = []
+    let loginCoordinator: GitHubLoginCoordinator
+    private var loginCoordinatorSubscription: AnyCancellable?
+    private var loginCode: String?
+    private var loginURL: URL?
+    private var loginOpenedBrowser = false
+
     @Published private(set) var operationState: OperationState?
     @Published private(set) var checks: [ProvisioningCheck] = []
     @Published private(set) var installationLogURL: URL? = ProvisioningInstallationLog.existingLogURL()
@@ -146,7 +217,7 @@ final class ProvisioningModel: ObservableObject {
             case let .preflight(token), let .reinspecting(token): return token
             case .installing, .handoff: return nil
             }
-        case .shell, nil: return nil
+        case .shell, .githubLogin, nil: return nil
         }
     }
 
@@ -158,7 +229,7 @@ final class ProvisioningModel: ObservableObject {
             case .preflight, .reinspecting: return target
             case .installing, .handoff: return nil
             }
-        case .shell, nil: return nil
+        case .shell, .githubLogin, nil: return nil
         }
     }
 
@@ -174,6 +245,10 @@ final class ProvisioningModel: ObservableObject {
     var isInstallingRuntime: Bool {
         guard case let .tool(_, target, _) = operationState else { return false }
         return [.fnm, .node, .pnpm].contains(target)
+    }
+    var isInstallingGitHubCLI: Bool {
+        guard case let .tool(_, target, _) = operationState else { return false }
+        return target == .githubCLI
     }
     var isConfiguringShell: Bool {
         if case .shell(_, kind: .configuring) = operationState { return true }
@@ -191,13 +266,51 @@ final class ProvisioningModel: ObservableObject {
     /// Retained independently of runtimeContext so a missing Node can still be
     /// installed into the exact root selected by read-only fnm inspection.
     private(set) var chosenFNMDirectoryURL: URL?
+    private(set) var githubCLIContext: ProvisioningGitHubCLIContext? = nil
 
     @MainActor
-    init(dependencies: ProvisioningModelDependencies? = nil) {
-        self.dependencies = dependencies ?? ProvisioningModelDependencies()
+    init(dependencies: ProvisioningModelDependencies? = nil, loginCoordinator: GitHubLoginCoordinator? = nil) {
+        self.loginCoordinator = loginCoordinator ?? GitHubLoginCoordinator()
+        self.dependencies = dependencies ?? ProvisioningModelDependencies(runGitHubLogin: { context, host, event in
+            await GitHubAuthOperation.run(using: context, hostname: host, onEvent: event)
+        }, openLoginURL: { _ = NSWorkspace.shared.open($0) }, copyLoginCode: { code in
+            NSPasteboard.general.clearContents()
+            _ = NSPasteboard.general.setString(code, forType: .string)
+        }, inspectGitHubAuth: { context, host in
+            await GitHubAuthService.status(using: context, hostname: host)
+        }, inspectGitHubAuthSummary: { context in
+            await GitHubAuthService.summary(using: context)
+        })
+        loginCoordinatorSubscription = self.loginCoordinator.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
     }
 
-    var supportedEnvironmentIssue: String? { Self.environmentIssue }
+    @Published private var adminEligibility: ProvisioningAdminEligibility = .checking
+    private var adminEligibilityRequest: UUID?
+
+    func refreshAdminEligibilityOnOpen() async {
+        guard !Task.isCancelled else { return }
+        let request = UUID()
+        adminEligibilityRequest = request
+        adminEligibility = .checking
+        let eligibility = await dependencies.adminEligibility()
+        guard !Task.isCancelled, adminEligibilityRequest == request else { return }
+        adminEligibility = eligibility
+    }
+
+    var supportedEnvironmentIssue: String? {
+        var issues: [String] = []
+        if !Self.isAppleSilicon { issues.append("this is not an Apple Silicon process") }
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 15 { issues.append("macOS 15 or later is required") }
+        switch adminEligibility {
+        case .checking: issues.append("administrator membership is being checked")
+        case .administrator: break
+        case .notAdministrator: issues.append("the app’s user account is not an administrator")
+        case .unverified: issues.append("administrator membership could not be verified")
+        }
+        return issues.isEmpty ? nil : issues.joined(separator: "; ")
+    }
 
     private func showProgress(_ text: String) { messagePresentation = .progress(text) }
     private func showError(_ text: String) { messagePresentation = .error(text) }
@@ -205,7 +318,7 @@ final class ProvisioningModel: ObservableObject {
 
     var isSupportedEnvironment: Bool { supportedEnvironmentIssue == nil }
     var isBusy: Bool {
-        let hasActiveOperation = operationState != nil ||
+        let hasActiveOperation = operationState != nil || isShowingLogin ||
             isShowingToolConsent || isShowingShellConfigurationConsent || isShowingShellRestoreConsent
 #if DEBUG
         return hasActiveOperation || isShowingFixtureConsent
@@ -317,6 +430,7 @@ final class ProvisioningModel: ObservableObject {
         case .fnm: return "Installing fnm…"
         case .node: return "Installing Node…"
         case .pnpm: return "Installing pnpm…"
+        case .githubCLI: return "Installing GitHub CLI…"
         }
     }
 
@@ -325,6 +439,7 @@ final class ProvisioningModel: ObservableObject {
         case .developerTools: return state(for: id)?.isMissing == true && !commandLineToolsRequestNeedsCheck
         case .homebrew: return state(for: id)?.isMissing == true && !homebrewHandoffNeedsCheck && developerToolsReady
         case .fnm, .node, .pnpm: return state(for: id)?.isMissing == true
+        case .githubCLI: return state(for: id)?.isMissing == true
         }
     }
 
@@ -343,6 +458,10 @@ final class ProvisioningModel: ObservableObject {
                   state(for: .node)?.isReady == true,
                   runtimeContext?.isManagedByFNM == true else {
                 return "Install and verify Apple developer tools, Homebrew, fnm, and a managed Node first."
+            }
+        case .githubCLI:
+            guard developerToolsReady, state(for: .homebrew)?.isReady == true else {
+                return "Install and verify Apple developer tools and Homebrew first. Node, fnm, and pnpm are not required."
             }
         case .developerTools, .homebrew, .fnm:
             let dependencyOrder: [ProvisioningCheck.ID] = [.developerTools, .homebrew, .fnm]
@@ -368,6 +487,11 @@ final class ProvisioningModel: ObservableObject {
     func canInstallRuntimeTool(_ id: ProvisioningCheck.ID) -> Bool {
         hasCompletedCheck && isSupportedEnvironment && !isBusy &&
             prerequisiteReason(for: id) == nil && isInstallableMissing(id)
+    }
+
+    var canInstallGitHubCLI: Bool {
+        hasCompletedCheck && isSupportedEnvironment && !isBusy &&
+            prerequisiteReason(for: .githubCLI) == nil && isInstallableMissing(.githubCLI)
     }
 
 #if DEBUG
@@ -407,7 +531,7 @@ final class ProvisioningModel: ObservableObject {
     func checkAgain() async {
         // A tool's own preflight/post-install refresh is represented inside its
         // tool state. Public inspections never replace an operation they do not own.
-        guard operationState == nil else { return }
+        guard !isBusy else { return }
 
         let operationID = UUID()
         let isInitialInspection = !hasLoadedInitialInspection
@@ -419,9 +543,8 @@ final class ProvisioningModel: ObservableObject {
         }
         showProgress("Inspecting installed tools…")
 
-        // Cancellation does not release ownership: the inspector is not
-        // cancellation-aware and must drain before another inspection starts.
-        let inspection = await dependencies.inspect()
+        // Cancellation does not release ownership until the inspection drains.
+        guard let inspection = await loginCoordinator.discover(operation: dependencies.inspect, cleanupFailed: { $0.githubCLICleanupUnconfirmed }) else { return }
         guard !Task.isCancelled, ownsInspection(operationID, target: nil) else { return }
 
         // Apply checks and their concrete context together so a failed refresh
@@ -429,17 +552,15 @@ final class ProvisioningModel: ObservableObject {
         fnmExecutableURL = inspection.fnmExecutableURL
         chosenFNMDirectoryURL = inspection.chosenFNMDirectoryURL
         runtimeContext = inspection.runtimeContext
-        checks = [inspection.developerTools, inspection.homebrew, inspection.fnm, inspection.node, inspection.pnpm]
+        checks = [inspection.developerTools, inspection.homebrew, inspection.fnm, inspection.node, inspection.pnpm, inspection.githubCLI]
+        githubCLIContext = inspection.githubCLIContext
+        refreshGitHubAuthStatus()
         hasCompletedCheck = true
         if isInitialInspection { hasLoadedInitialInspection = true }
         commandLineToolsRequestNeedsCheck = false
         homebrewHandoffNeedsCheck = false
         refreshShellInspection()
-        if let supportedEnvironmentIssue {
-            showError("Machine-changing setup is disabled: \(supportedEnvironmentIssue)")
-        } else {
-            clearMessage()
-        }
+        clearMessage()
     }
 
     func checkTool(_ id: ProvisioningCheck.ID) async {
@@ -450,15 +571,254 @@ final class ProvisioningModel: ObservableObject {
         defer { finishInspection(operationID) }
         showProgress("Checking \(id.title)…")
 
-        // Cancellation does not release ownership: the inspector is not
-        // cancellation-aware and must drain before another inspection starts.
-        let inspection = await dependencies.inspectTarget(id)
+        // Cancellation does not release ownership until the inspection drains.
+        guard let inspection = await inspectToolSnapshot(id) else { return }
         guard !Task.isCancelled, ownsInspection(operationID, target: id) else { return }
         apply(inspection, for: id)
         if id == .developerTools { commandLineToolsRequestNeedsCheck = false }
         if id == .homebrew { homebrewHandoffNeedsCheck = false }
         refreshShellInspection()
         clearMessage()
+    }
+
+    var canRefreshGitHubAuth: Bool {
+        hasLoadedInitialInspection && !isBusy && loginCoordinator.rejectionMessage == nil
+    }
+
+    func rediscoverGitHubCLIAndRefreshAuth() async {
+        guard canRefreshGitHubAuth else { return }
+        await checkTool(.githubCLI)
+    }
+
+    private func inspectToolSnapshot(_ id: ProvisioningCheck.ID) async -> ProvisioningTargetedInspection? {
+        let inspect = dependencies.inspectTarget
+        guard id == .githubCLI else { return await inspect(id) }
+        return await loginCoordinator.discover(operation: { await inspect(id) }, cleanupFailed: { $0.githubCLICleanupUnconfirmed })
+    }
+
+    /// Account inspection is independent of local readiness and installer ownership.
+    func refreshGitHubAuthStatus() {
+        if githubCLIContext == nil || state(for: .githubCLI)?.isReady != true {
+            invalidateGitHubAuthSummary()
+            gitHubAuthTask?.cancel()
+            gitHubAuthGeneration = UUID()
+            gitHubAuthStatus = nil
+            isCheckingGitHubAuth = false
+        }
+        guard !isShowingLogin, operationState.map({ if case .githubLogin = $0 { return true }; return false }) != true else { return }
+        invalidateGitHubAuthSummary()
+        gitHubAuthTask?.cancel()
+        let generation = UUID()
+        gitHubAuthGeneration = generation
+        guard let context = githubCLIContext, state(for: .githubCLI)?.isReady == true else {
+            gitHubAuthStatus = nil
+            isCheckingGitHubAuth = false
+            return
+        }
+        let host = selectedAuthHost
+        let inspect = dependencies.inspectGitHubAuth
+        gitHubAuthStatus = GitHubAuthStatus(host: host, outcome: .checking, environmentCredential: nil)
+        isCheckingGitHubAuth = true
+        gitHubAuthTask = loginCoordinator.startRead(operation: { await inspect(context, host) }, cleanupFailed: { $0.outcome == .unavailable(reason: .cleanupUnconfirmed) }, update: { [weak self] status in
+            guard let self,
+                  self.gitHubAuthGeneration == generation,
+                  self.githubCLIContext == context, self.selectedAuthHost == host, status.host == host else { return }
+            self.gitHubAuthStatus = status
+            self.isCheckingGitHubAuth = false
+            self.gitHubAuthTask = nil
+            self.startGitHubAuthSummary(context: context, host: host)
+        }, cancelled: { [weak self] in
+            guard let self, self.gitHubAuthGeneration == generation else { return }
+            if self.selectedAuthHost == host, self.gitHubAuthStatus?.host == host,
+               self.gitHubAuthStatus?.outcome == .checking {
+                self.gitHubAuthStatus = GitHubAuthStatus(host: host, outcome: .unverified(reason: .unknownState), environmentCredential: nil)
+            }
+            self.isCheckingGitHubAuth = false
+            self.gitHubAuthTask = nil
+        })
+        if gitHubAuthTask == nil {
+            if gitHubAuthGeneration == generation, selectedAuthHost == host,
+               gitHubAuthStatus?.host == host, gitHubAuthStatus?.outcome == .checking {
+                gitHubAuthStatus = GitHubAuthStatus(host: host, outcome: .unverified(reason: .unknownState), environmentCredential: nil)
+            }
+            isCheckingGitHubAuth = false
+        }
+    }
+
+    private func invalidateGitHubAuthSummary() {
+        gitHubAuthSummaryTask?.cancel()
+        gitHubAuthSummaryTask = nil
+        isCheckingGitHubAuthSummary = false
+        gitHubAuthSummaryGeneration = UUID()
+        gitHubAuthSummary = nil
+    }
+
+    private func startGitHubAuthSummary(context: ProvisioningGitHubCLIContext, host: String) {
+        invalidateGitHubAuthSummary()
+        let generation = gitHubAuthSummaryGeneration
+        let inspect = dependencies.inspectGitHubAuthSummary
+        isCheckingGitHubAuthSummary = true
+        gitHubAuthSummaryTask = loginCoordinator.startRead(operation: { await inspect(context) }, cleanupFailed: { $0 == .cleanupUnconfirmed }, update: { [weak self] summary in
+            guard let self, self.gitHubAuthSummaryGeneration == generation,
+                  self.githubCLIContext == context, self.selectedAuthHost == host,
+                  self.state(for: .githubCLI)?.isReady == true else { return }
+            self.gitHubAuthSummary = summary
+            self.isCheckingGitHubAuthSummary = false
+            self.gitHubAuthSummaryTask = nil
+        }, cancelled: { [weak self] in
+            guard let self, self.gitHubAuthSummaryGeneration == generation else { return }
+            self.isCheckingGitHubAuthSummary = false
+            self.gitHubAuthSummaryTask = nil
+        })
+        if gitHubAuthSummaryTask == nil { isCheckingGitHubAuthSummary = false }
+    }
+
+    var canPresentLogin: Bool {
+        guard !isBusy, loginCoordinator.rejectionMessage == nil, let context = githubCLIContext,
+              state(for: .githubCLI)?.isReady == true else { return false }
+        return GitHubAuthService.versionCapability(context.version) != .unsupported
+    }
+
+    func presentLogin() {
+        guard canPresentLogin else { return }
+        loginHostInput = "github.com"
+        loginState = .entry(error: false)
+        isShowingLogin = true
+    }
+
+    func chooseLoginHost() {
+        guard operationState == nil else { return }
+        loginState = .entry(error: false)
+    }
+
+    func dismissLogin() {
+        isShowingLogin = false
+        loginState = .cancelled
+        loginCodeCopied = false
+        loginCode = nil
+        loginURL = nil
+        if case let .githubLogin(token) = operationState { loginCoordinator.cancelForOwnerToken(token) }
+    }
+
+    func continueLogin() {
+        guard isShowingLogin, operationState == nil, let context = githubCLIContext,
+              state(for: .githubCLI)?.isReady == true else { return }
+        guard let host = try? GitHubHostname(loginHostInput) else {
+            loginState = .entry(error: true); return
+        }
+        guard let token = loginCoordinator.tryStart(context: context, host: host,
+            inspect: dependencies.inspectGitHubAuth, run: dependencies.runGitHubLogin,
+            update: { [weak self] token, update in
+                self?.handleLoginUpdate(update, token: token, context: context, host: host)
+            }) else {
+            if isShowingLogin { loginState = .blocked(loginCoordinator.rejectionMessage ?? "Sign-in could not be started. Try again.") }
+            return
+        }
+        invalidateGitHubAuthSummary()
+        selectedAuthHost = host.value
+        loginHostInput = host.value
+        gitHubAuthTask?.cancel()
+        gitHubAuthTask = nil
+        gitHubAuthGeneration = UUID()
+        isCheckingGitHubAuth = false
+        gitHubAuthStatus = nil
+        loginCode = nil; loginURL = nil; loginCodeCopied = false; loginOpenedBrowser = false
+        operationState = .githubLogin(token: token)
+        if isShowingLogin { loginState = .preflight }
+        else { loginCoordinator.cancelForOwnerToken(token) }
+    }
+
+    private func handleLoginUpdate(_ update: GitHubLoginCoordinator.Update, token: UUID,
+                                   context: ProvisioningGitHubCLIContext, host: GitHubHostname) {
+        guard ownsLogin(token, context: context, host: host) else { return }
+        switch update {
+        case let .preflight(status): gitHubAuthStatus = status
+        case let .blocked(message):
+            if isShowingLogin { loginState = .blocked(message) }
+        case .waiting:
+            if isShowingLogin { loginState = .waiting(code: nil, url: nil) }
+        case let .event(event): receiveLoginEvent(event, token: token, context: context, host: host)
+        case .verifying:
+            loginCodeCopied = false
+            if isShowingLogin { loginState = .verifying }
+        case let .reportedWarnings(plaintext, nonExpiring):
+            if plaintext { plaintextWarningHosts.insert(host.value) }
+            if nonExpiring { nonExpiringWarningHosts.insert(host.value) }
+        case let .completed(post, result, cancelled):
+            let reason: String?
+            if cancelled { reason = GitHubLoginFailure.cancelled.localizedDescription }
+            else {
+                switch result.completion {
+                case let .failed(failure): reason = failure.localizedDescription
+                case .exited(0): reason = nil
+                case .exited: reason = GitHubLoginFailure.processFailed.localizedDescription
+                case .cleanupUnconfirmed: reason = GitHubLoginCoordinator.cleanupMessage
+                case .cancelled: reason = GitHubLoginFailure.cancelled.localizedDescription
+                }
+            }
+            if post.host == host.value { gitHubAuthStatus = post }
+            guard isShowingLogin else { return }
+            if post.host == host.value, case let .authenticated(login, source) = post.outcome {
+                if let reason {
+                    loginState = .verifiedAfterAttempt(login: login, source: source, reason: reason)
+                } else if case .environment = source {
+                    loginState = .verifiedAfterAttempt(login: login, source: source, reason: "The GitHub CLI sign-in command exited successfully.")
+                } else {
+                    loginState = .success(login: login)
+                }
+            } else if cancelled {
+                loginState = .cancelled
+            } else {
+                loginState = .error([reason, "Authentication was not verified."].compactMap { $0 }.joined(separator: " "))
+            }
+        case .finished:
+            if isShowingLogin {
+                switch loginState {
+                case .preflight, .waiting, .verifying:
+                    loginState = .error(loginCoordinator.cleanupUnconfirmed
+                        ? GitHubLoginCoordinator.cleanupMessage
+                        : "Sign-in was interrupted. Retry to check current credentials or close this window.")
+                default: break
+                }
+            }
+            operationState = nil
+            loginCode = nil; loginURL = nil; loginCodeCopied = false
+            if !loginCoordinator.terminating, state(for: .githubCLI)?.isReady == true {
+                startGitHubAuthSummary(context: context, host: host.value)
+            }
+        }
+    }
+
+    private func ownsLogin(_ token: UUID, context: ProvisioningGitHubCLIContext, host: GitHubHostname) -> Bool {
+        operationState == .githubLogin(token: token) && githubCLIContext == context && selectedAuthHost == host.value
+    }
+
+    private func receiveLoginEvent(_ event: GitHubDeviceFlowEvent, token: UUID, context: ProvisioningGitHubCLIContext, host: GitHubHostname) {
+        guard ownsLogin(token, context: context, host: host), isShowingLogin,
+              case .waiting = loginState else { return }
+        switch event {
+        case let .deviceCode(code): loginCode = code
+        case .clipboardCopied: loginCodeCopied = true
+        case let .verificationURL(url):
+            guard host.validatesDeviceURL(url) else { return }
+            loginURL = url
+        case .authenticationComplete, .plaintextStorageWarning, .nonExpiringTokenWarning: return
+        }
+        loginState = .waiting(code: loginCode, url: loginURL)
+        if loginCode != nil, let url = loginURL, !loginOpenedBrowser {
+            loginOpenedBrowser = true
+            dependencies.openLoginURL(url)
+        }
+    }
+
+    func openLoginBrowser() {
+        guard isShowingLogin, case .waiting = loginState, let loginURL else { return }
+        loginOpenedBrowser = true
+        dependencies.openLoginURL(loginURL)
+    }
+    func copyLoginDeviceCode() {
+        guard isShowingLogin, case .waiting = loginState, let loginCode else { return }
+        dependencies.copyLoginCode(loginCode)
     }
 
     private func refreshShellInspection() {
@@ -469,7 +829,10 @@ final class ProvisioningModel: ObservableObject {
     private func apply(_ inspection: ProvisioningTargetedInspection, for target: ProvisioningCheck.ID) {
         let returned = Dictionary(uniqueKeysWithValues: inspection.checks.map { ($0.id, $0) })
         checks = checks.map { returned[$0.id] ?? $0 }
-        if [.fnm, .node, .pnpm].contains(target) {
+        if target == .githubCLI {
+            githubCLIContext = inspection.githubCLIContext
+            refreshGitHubAuthStatus()
+        } else if [.fnm, .node, .pnpm].contains(target) {
             // A failed runtime context must not leave an old URL/context eligible
             // for writes. The fnm executable itself remains available for a
             // missing Node install, while shell actions require context.
@@ -573,6 +936,8 @@ final class ProvisioningModel: ObservableObject {
             await downloadAndOpenHomebrewPackage()
         case .fnm, .node, .pnpm:
             await installRuntimeTool(id)
+        case .githubCLI:
+            await installGitHubCLI()
         }
     }
 
@@ -622,7 +987,7 @@ final class ProvisioningModel: ObservableObject {
             guard let context = runtimeContext else { return }
             showProgress("Installing pnpm \(Self.pnpmVersion) inside Node \(context.node.version)…")
             result = await dependencies.installPnpm(context)
-        case .developerTools, .homebrew:
+        case .developerTools, .homebrew, .githubCLI:
             return
         }
         guard !Task.isCancelled, ownsTool(id, operationID: operationID) else { return }
@@ -640,6 +1005,41 @@ final class ProvisioningModel: ObservableObject {
             var message = "\(id.title) installation failed: \(result.failureDescription(for: label, timeout: ProvisioningConfiguration.installTimeout)). Dependent tools were not started; review the installation log and Check again."
             if let installationLogWarning { message += " \(installationLogWarning)" }
             showError(message)
+        }
+    }
+
+    func installGitHubCLI() async {
+        guard canInstallGitHubCLI else { return }
+        let operationID = UUID()
+        operationState = .tool(token: operationID, target: .githubCLI, phase: .preflight(UUID()))
+        installationFailureLogURL = nil
+        defer { finishToolOperation(.githubCLI, operationID: operationID) }
+
+        guard await inspectTarget(.githubCLI, operationID: operationID, phase: .preflight),
+              ownsTool(.githubCLI, operationID: operationID),
+              let targetState = state(for: .githubCLI) else { return }
+        if targetState.isReady {
+            showProgress("GitHub CLI is already installed; no change was made.")
+            return
+        }
+        guard targetState.isMissing, runtimePrerequisitesReady(for: .githubCLI) else {
+            showError("GitHub CLI needs attention or Apple developer tools and Homebrew are not ready. No change was made.")
+            return
+        }
+
+        operationState = .tool(token: operationID, target: .githubCLI, phase: .installing)
+        showProgress("Installing GitHub CLI through /opt/homebrew/bin/brew…")
+        let result = await dependencies.installGitHubCLI()
+        guard !Task.isCancelled, ownsTool(.githubCLI, operationID: operationID) else { return }
+        recordInstallationResult(result, label: installationLabel(for: .githubCLI))
+        guard await inspectTarget(.githubCLI, operationID: operationID, phase: .reinspecting),
+              ownsTool(.githubCLI, operationID: operationID) else { return }
+        if result.succeeded, state(for: .githubCLI)?.isReady == true {
+            clearMessage()
+        } else if result.succeeded {
+            showError("GitHub CLI did not become usable after installation. No further action was taken.")
+        } else {
+            showError("GitHub CLI installation failed: \(result.failureDescription(for: installationLabel(for: .githubCLI), timeout: ProvisioningConfiguration.installTimeout)). Review the installation log and Check again.")
         }
     }
 
@@ -664,6 +1064,7 @@ final class ProvisioningModel: ObservableObject {
         switch id {
         case .fnm, .node, .pnpm: return prerequisiteReason(for: id) == nil
         case .developerTools, .homebrew: return false
+        case .githubCLI: return prerequisiteReason(for: id) == nil
         }
     }
 
@@ -673,6 +1074,7 @@ final class ProvisioningModel: ObservableObject {
         case .node: return "fnm install \(Self.nodeVersion)"
         case .pnpm: return "npm install --global pnpm@\(Self.pnpmVersion)"
         case .developerTools, .homebrew: return id.title
+        case .githubCLI: return "brew install gh"
         }
     }
 
@@ -814,9 +1216,8 @@ final class ProvisioningModel: ObservableObject {
             operationState = .tool(token: operationID, target: id, phase: .reinspecting(inspectionToken))
         }
         showProgress("Checking \(id.title)…")
-        // Keep the parent tool operation while this non-cancellation-aware
-        // inspection drains; the owning tool orchestration performs cleanup.
-        let inspection = await dependencies.inspectTarget(id)
+        // Keep the parent tool operation while this inspection drains.
+        guard let inspection = await inspectToolSnapshot(id) else { return false }
         guard !Task.isCancelled, ownsToolInspection(id, operationID: operationID, inspectionToken: inspectionToken) else { return false }
         apply(inspection, for: id)
         operationState = .tool(token: operationID, target: id, phase: .installing)
@@ -873,29 +1274,11 @@ final class ProvisioningModel: ObservableObject {
         checks = checks.map { $0.id == .developerTools ? ProvisioningCheck(id: .developerTools, state: state) : $0 }
     }
 
-    private static var environmentIssue: String? {
-        var issues: [String] = []
-        if !isAppleSilicon { issues.append("this is not an Apple Silicon process") }
-        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 15 { issues.append("macOS 15 or later is required") }
-        if !isLoggedInAdministrator { issues.append("the logged-in user is not an administrator") }
-        return issues.isEmpty ? nil : issues.joined(separator: "; ")
-    }
-
     private static var isAppleSilicon: Bool {
         var systemInfo = utsname()
         uname(&systemInfo)
         return withUnsafeBytes(of: &systemInfo.machine) { bytes in
             String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\0")) == "arm64"
         }
-    }
-
-    private static var isLoggedInAdministrator: Bool {
-        guard let adminGroup = getgrnam("admin") else { return false }
-        let adminGID = adminGroup.pointee.gr_gid
-        let count = getgroups(0, nil)
-        guard count >= 0 else { return false }
-        var groups = [gid_t](repeating: 0, count: Int(count))
-        if count > 0 && getgroups(count, &groups) < 0 { return false }
-        return getgid() == adminGID || groups.contains(adminGID)
     }
 }

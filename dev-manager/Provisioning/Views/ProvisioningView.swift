@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct ProvisioningView: View {
-    @StateObject private var model = ProvisioningModel()
+    @StateObject private var model: ProvisioningModel
     @Environment(\.dismiss) private var dismiss
     @State private var isShowingAdvancedSheet = false
     @State private var pendingConsent: ProvisioningConsent?
@@ -9,11 +9,14 @@ struct ProvisioningView: View {
     @State private var pendingFixtureHandoff: FixtureHandoff?
     let onFixtureReady: (URL, String) -> Void
 
-    init(onFixtureReady: @escaping (URL, String) -> Void = { _, _ in }) {
+    init(loginCoordinator: GitHubLoginCoordinator, onFixtureReady: @escaping (URL, String) -> Void = { _, _ in }) {
+        _model = StateObject(wrappedValue: ProvisioningModel(loginCoordinator: loginCoordinator))
         self.onFixtureReady = onFixtureReady
     }
 #else
-    init() {}
+    init(loginCoordinator: GitHubLoginCoordinator) {
+        _model = StateObject(wrappedValue: ProvisioningModel(loginCoordinator: loginCoordinator))
+    }
 #endif
 
     var body: some View {
@@ -62,10 +65,15 @@ struct ProvisioningView: View {
         }
         .padding(20)
         .frame(minWidth: 560, idealWidth: 650, maxWidth: 760, minHeight: 420, idealHeight: 510, maxHeight: 760)
+        .task { await model.refreshAdminEligibilityOnOpen() }
         .task {
             if model.checks.isEmpty {
                 await model.checkAgain()
             }
+        }
+        .onDisappear { model.dismissLogin() }
+        .sheet(isPresented: $model.isShowingLogin, onDismiss: { model.dismissLogin() }) {
+            GitHubLoginView(model: model)
         }
         .sheet(isPresented: $isShowingAdvancedSheet, onDismiss: handleAdvancedSheetDismissal) {
 #if DEBUG
@@ -179,6 +187,7 @@ struct ProvisioningView: View {
         switch id {
         case .developerTools: return "Request Apple installer"
         case .homebrew: return "Download and open Homebrew.pkg"
+        case .githubCLI: return "Install GitHub CLI"
         default: return "Install \(id.title)"
         }
     }
@@ -196,6 +205,8 @@ struct ProvisioningView: View {
         case .pnpm:
             let selectedNode = model.runtimeContext?.node.version ?? "the selected Node context"
             return "Dev Manager will install the recommended pnpm \(ProvisioningRuntimePolicy.recommendedPnpmVersion) inside the selected Node \(selectedNode) context only because pnpm is missing. It will not replace an existing usable pnpm."
+        case .githubCLI:
+            return "Dev Manager will ask for consent, recheck Apple developer tools and Homebrew, then run only `brew install gh`. It will reuse a working existing GitHub CLI without upgrading or repairing it. Node, fnm, pnpm, authentication, and Git configuration are not involved."
         }
     }
 

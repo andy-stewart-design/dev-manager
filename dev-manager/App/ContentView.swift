@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @ObservedObject var store: ProjectStore
     @ObservedObject var runner: ProjectRunner
+    var loginCoordinator: GitHubLoginCoordinator = GitHubLoginCoordinator()
     @State private var selectedProjectID: UUID?
     @State private var isShowingFolderPicker = false
     @State private var isShowingProvisioning = false
@@ -54,11 +55,11 @@ struct ContentView: View {
         }
         .sheet(isPresented: $isShowingProvisioning) {
 #if DEBUG
-            ProvisioningView { folderURL, command in
+            ProvisioningView(loginCoordinator: loginCoordinator) { folderURL, command in
                 handleFixtureHandoff(folderURL: folderURL, command: command)
             }
 #else
-            ProvisioningView()
+            ProvisioningView(loginCoordinator: loginCoordinator)
 #endif
         }
         .onChange(of: store.projects) { _, projects in
