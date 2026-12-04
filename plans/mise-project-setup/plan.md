@@ -1,0 +1,272 @@
+# Mise and Guided Project Setup Implementation Plan
+
+## Build sequence
+
+Verify the existing Custom and Development Setup paths, then build and prove private mise provisioning and exact tool invocation before adding any automatic project detection or setup. Build the Guided flow on those verified paths, keeping Custom available throughout. Remove the old provisioning paths only after checking their replacements and remaining consumers.
+
+1. [Establish the baseline](#phase-1--establish-the-baseline)
+2. [Provision and prove private tools](#phase-2--provision-and-prove-private-tools)
+3. [Recognize projects and connect Guided Run](#phase-3--recognize-projects-and-connect-guided-run)
+4. [Add dependency approval and operation ownership](#phase-4--add-dependency-approval-and-operation-ownership)
+5. [Replace legacy setup and verify the app](#phase-5--replace-legacy-setup-and-verify-the-app)
+
+Delivery boundary: one SOW and one user-facing rollout after final acceptance. Intermediate builds are private review increments, not launches. No deployment or publication is part of this plan.
+Governing spec: [spec.md](spec.md). The neighboring overview summarizes it; repo-aware-execution is historical, not a dependency.
+
+## Execution constraints
+
+- Work from the repository root and preserve unrelated work. During execution only check boxes unless the user explicitly agrees to a plan change; record the change, rationale and actual agreement in [evidence/changes.md](evidence/changes.md). Escalate material conflicts before affected work; do not relax exact pins, consent or isolation to pass a gate.
+- Record check/action, outcome and material caveat in each step's linked evidence; no empty notes or routine transcripts. Check verification only when required checks pass and evidence is recorded. Leave failed, blocked, skipped or waived checks unchecked; record why, who can unblock where known, and next action. Keep actual manual approvals in supervised workflow state where applicable; a box is not approval, acceptance or release.
+- Deterministic checks use fakes, temp trees, isolated homes and benign local processes. No real downloads or machine changes by default. Separately obtain supported-machine/disposable-host access and explicit approval for each live gate's downloads, installs, interruption, network toggles and any credential/installer handoffs. This plan does not grant them. No skipped or zero-test result counts as proof.
+- Use the checked-in `dev-manager` shared scheme and hosted `dev-managerTests` test target. `xb` below is a proposed execution-shell helper, not a repo command or new file. Confirm installed Xcode, destination and a disposable derived-data path in Step 1.1. Unsigned builds do not prove installed-app behavior.
+
+```sh
+xb() {
+  /usr/bin/xcodebuild -project dev-manager.xcodeproj -scheme dev-manager \
+    -configuration "${CONFIGURATION:-Debug}" -destination 'platform=macOS,arch=arm64' \
+    -derivedDataPath "${DEV_MANAGER_DERIVED_DATA:?set an isolated derived-data path}" \
+    CODE_SIGNING_ALLOWED=NO "$@"
+}
+```
+
+For named suites below use `xb test -only-testing:dev-managerTests/<Suite>` (repeat the flag for combined suites) and check that intended cases actually execute. Suites marked proposed are added and named in their owning steps. Existing `ProjectStoreTests.swift` uses free functions; use the whole target for those regressions, not a filename selector. The live gates are separately supervised manual workflows, not default-suite tests.
+
+## Phase 1 — Establish the baseline
+
+**Do:** Establish the current contract and test environment without changing source, settings or the machine's provisioning state.
+
+**Don't:** Fix baseline failures or invoke real setup actions.
+
+**Done when:** Step 1.1 records the baseline and a reviewer can distinguish known failures from regressions; unresolved blockers stop affected phases.
+
+### Step 1.1 — Record supported targets, behavior and consumers
+
+Requirements / acceptance: R5, R8, R10, R11 (comparison inputs only).
+
+**Do**
+
+- [ ] Read the README, project/scheme, `App/ContentView.swift`, `Projects/ProjectStore.swift`, `Runs/` and `Provisioning/` (paths under `dev-manager/`), and their tests. Inventory setup actions, fnm/optional shell/debug fixture producers and consumers, schema and saved defaults, Custom environment and run/quit ownership. Confirm documented Apple Silicon/macOS 15+ scope and current CLT and Homebrew GUI handoffs, prerequisites and optional gh/auth; do not extend support.
+**Done when**
+
+- [ ] Record Xcode/destination and run `xb build` and `xb test` on the existing checkout before edits, using isolated build/test outputs. Capture intended test execution and failures without inferring a green baseline. Identify Terminal/profile, tool and app-state comparison points for approved live checks without invoking setup or editing the user's files.
+
+Evidence location: [evidence/step-1.1.md](evidence/step-1.1.md)
+
+## Phase 2 — Provision and prove private tools
+
+**Do:** Implement real private mise acquisition, verified managed storage and exact tool invocation; prove all of them on the supported target before project workflow work.
+
+**Don't:** Add repo inspection or auto-setup, expose an incomplete default project flow, or fetch mise from a project action. Keep current Custom and existing setup consumers working; exercise the new setup view privately through injection/test composition before the final replacement.
+
+**Done when:** Steps 2.1–2.4 pass; run their deterministic suites together with `ProvisioningCommandRunnerTests`, `ProjectRunnerTests` and `xb build`. Record the combined gate and approved live proof in Step 2.4 evidence before Phase 3.
+
+### Step 2.1 — Acquire and reconcile a verified private mise
+
+Requirements / acceptance: R10/R11; AC18, AC19, AC20 (provider/backend portions; final UI and comparison in Step 5.2).
+
+**Do**
+
+- [ ] Propose a private provider service under `Provisioning/` with injectable download, integrity and process seams; use `ProvisioningCommandRunner`/`ProvisioningOwnedProcess` where their ownership and controlled environment suffice. Validate A1: select a pinned upstream prebuilt artifact for each supported target; record official source, immutable identity, provenance, expected integrity anchored to trusted reference material, and version verification before approving real acquisition. Verify no installer script/hooks/shims, Homebrew or CLT dependency; no user/global fallback or platform expansion.
+- [ ] Stage only after explicit Development Setup authorization, verify before atomic promotion, and reuse verified copies. Persist transaction ownership and reconcile on launch/reopen and quit, including cancellation during acquisition, interruption near promotion and unconfirmed cleanup. Never mark partial/unverified state Ready or automatically repair/refetch; isolate staging and require fresh consent for missing work. Set explicit app-private cwd, environment, storage and config; exclude user/repo config, shell startup and discovered binaries.
+**Done when**
+
+- [ ] Proposed `PrivateMiseProvisioningTests` cover no fetch on inspection/decline, integrity and version rejection, cancellation/quit, interrupted staging and promotion across restart, unresolved ownership blocking retry, and verified reuse without new writes/downloads. Check attempted paths and command environment with spies and hostile-config markers.
+
+Evidence location: [evidence/step-2.1.md](evidence/step-2.1.md)
+
+### Step 2.2 — Resolve and invoke exact managed tools without network fallback
+
+Requirements / acceptance: R2/R4/R11; AC4, AC5 (inventory/policy inputs), AC8, AC20 (backend portions; Steps 3.1, 2.4 and 5.2 complete the checks).
+
+**Do**
+
+- [ ] Add a proposed managed tool service under `Provisioning/`: share one verified store, keep exact Node and npm/pnpm versions side by side, separate offline query from authorized install, and select explicit canonical paths/entry points. Validate trusted project artifact sources and integrity/version checks, concrete supported defaults, finite provisionable candidate inventory and Node/manager compatibility (A1/A2). Lookup and version resolution must work offline without loading user/repo mise config or running install/remote lookup; stale or unavailable facts produce attention rather than substitution. Verify installed version in the actual invocation context, including bundled versus nonbundled npm.
+- [ ] Add the minimum proposed structured invocation primitive at `Runs/ProcessLauncher.swift` (or a narrowly shared helper with the owned provisioning runner). Use absolute executable, argv, registered cwd for workload, controlled child selection and noninteractive stdin. JS entry points use selected Node. Disable provider/shim auto-install and manager switching/runtime downloads, including native pnpm behavior even with conflicting repo configuration; fail closed where controls cannot be verified. Leave the shell launch path and package-script semantics intact.
+**Done when**
+
+- [ ] Proposed `ManagedToolchainTests` and `ManagedInvocationTests` prove verified containment, offline inventory/candidate selection without install calls, exact npm/no fallback, different managers on one Node, literal arguments, child selection, cwd/stdin, and owned exit/cleanup with fakes and local helpers. Check `ProjectRunnerTests` for unchanged Custom behavior. These do not establish real provider compatibility.
+
+Evidence location: [evidence/step-2.2.md](evidence/step-2.2.md)
+
+### Step 2.3 — Bind consent and own shared store transactions
+
+Requirements / acceptance: R3/R7/R9/R10; AC7, AC14, AC15, AC17–AC19 (private provider, queue and setup portions; project workflow in Steps 3.3, 4.2 and 5.2).
+
+**Do**
+
+- [ ] Add proposed shared-store transaction coordination under `Provisioning/` and privately wire the real provider into `ProvisioningModel`, `ProvisioningView`/`ProvisioningStatusView` and quit ownership (`App/DevManagerApp.swift`, `App/AppLifecycle.swift`). Compose the replacement Project tools section for private checks without deleting old consumers or adding repo actions. Preserve independent Apple developer tools, Homebrew and optional gh/auth routes.
+- [ ] Accept only the authorized exact artifact set and bound target/inputs; support revalidation before starting (including after waiting) and before publishing completion. Serialize mutations including provider preparation, retain unresolved ownership across restart, cancel waiting work without starting it and never replace verified in-use versions. Treat partial success as inventory to reverify, not rollback; fresh inspection and approval for retry. Expose progress, verified readiness, failed/cancelled and unresolved states.
+**Done when**
+
+- [ ] Proposed `ManagedStoreOperationTests` compose real coordination with fake services: decline/no fetch, approve exact mise only, reopen/verified reuse, two setups with cancellable waiting, stale authorization, partial failure, uncertain cleanup/restart and independent read/use of unrelated verified versions. Run existing `ProvisioningModelOperationTests`, `GitHubGroupPresentationTests` and `GitHubLoginCoordinatorTests` for unaffected routes and quit coordination.
+
+Evidence location: [evidence/step-2.3.md](evidence/step-2.3.md)
+
+### Step 2.4 — Prove provider supply and exact invocation on the supported machine
+
+Requirements / acceptance: R4/R9/R10/R11; AC8 (mandatory feasibility, not composed acceptance), AC15/AC18–AC20 (early live portions; Step 5.2 owns composed proof).
+
+**Do**
+
+- [ ] With separate opt-in approval, on a supported disposable host with network control, use the privately composed setup view and a proposed opt-in provider/structured-launch driver using the production services (not repo detection, not hand-install substitutions). Agree exact reference artifacts from Steps 2.1–2.2 before downloads. Begin clean without private mise, Homebrew or CLT: decline then approve only mise, observe verified reuse and no tools or installer/shell hooks. Interrupt/cancel including quit and relaunch, exercise an integrity failure safely, and verify reconciliation without repair or a falsely Ready copy. Use detectable user/repo config, shell hooks and competing tools; compare relevant files and resolutions before/after.
+- [ ] Prove AC8 feasibility with one Node and two supported exact pnpm pins in one store: launch A → B, restart the process and launch A offline. Capture absolute Node/manager paths, effective versions and child Node with registered cwds. Try a missing exact pin online and offline: attention, neither fetch nor fallback. Exercise bundled npm and a working supported nonbundled exact npm pin with the selected Node, then an unavailable npm pin with no substitution. Exercise pnpm configs that would request switches and runtime downloads; prove controls against both, including with network available. Use observable request/process/store traces, not just successful exit or PATH printouts.
+**Done when**
+
+- [ ] Record artifacts/targets, approvals, restart/offline and effective tool observations, unchanged legacy environment and absence of hidden fetch/switch. A failed case, absent approval/host or inability to prove controls blocks Phase 3; no mock or skipped check substitutes for this gate.
+
+Evidence location: [evidence/step-2.4.md](evidence/step-2.4.md)
+
+## Phase 3 — Recognize projects and connect Guided Run
+
+**Do:** Add bounded detection, explicit Guided adoption, tool approval and managed Run on the verified backend.
+
+**Don't:** Offer dependency installation yet or expose an intermediate default flow outside private review. No detection-time process, network or project writes; no project-side mise acquisition.
+
+**Done when:** Run this phase's suites together with the managed store/launch suites and `xb build`. Compose add → missing → Run blocked → approve exact tools → reinspection → Guided launch and second-project reuse, alongside an independently usable Custom project. Verify no dependency action or implicit setup and record in Step 3.3 evidence.
+
+### Step 3.1 — Read bounded metadata and explain a concrete resolution
+
+Requirements / acceptance: R1/R2; AC1–AC6, AC16 (core portions; actions, cwd and visible provenance in Steps 3.2–3.3 and 5.2).
+
+**Do**
+
+- [ ] Add proposed read-only metadata/resolution code under `Projects/`. Bound parsed files to 1 MiB and validate finite ancestor, declaration and pattern limits against representative A2 fixtures before fixing the grammar. Inspect lockfile presence only; enforce file containment including symlink/alias escapes, stop at enclosing Git boundary if present, require membership in nearest applicable declared workspace, never scan descendants. Diagnose unsupported/ambiguous or unsafe inputs without interpreting shell or mise config.
+- [ ] Keep detection purely declarative; resolve separately using already available verified inventory and bounded candidate facts from Step 2.2 (no network or execution during detection/resolution). Apply package/workspace selector and engine rules, supported exact pins first, highest compatible installed then provisionable stable for constraints, app defaults when unconstrained. Explain manager selection, warnings, default/ancestral sources and blocked states; offer real scripts only, with `dev` suggested where valid and unusual names treated literally or diagnosed.
+**Done when**
+
+- [ ] Proposed `ProjectMetadataTests` and `ProjectResolutionTests` cover the AC1–AC6 and AC16 fixture cases: non-Git/missing/malformed, true vs unrelated workspace, selector and engine conflicts, lockfile authority and Yarn/Bun, unavailable pin, installed and provisionable ranges/defaults, oversized and shell-like data, and an escaping symlink with no open of the target. Assert no network/process/write calls, no descendant scans and unchanged registered cwd.
+
+Evidence location: [evidence/step-3.1.md](evidence/step-3.1.md)
+
+### Step 3.2 — Keep Custom settings and lease run scope while adding Guided dispatch
+
+Requirements / acceptance: R4/R5/R7–R9; AC6/AC8 (dispatch), AC9, AC10, AC14/AC15 (run/storage portions; full composition in Steps 4.2 and 5.2).
+
+**Do**
+
+- [ ] Update `Project.swift`, `ProjectStore.swift` and consumers atomically: read schema-1 projects as Custom with unchanged IDs, paths and saved commands/default; persist explicit Guided selection without replacing the Custom command. Keep unsupported/unreadable files protected and atomic writes; discovery alone never saves. Review format choice and downgrade behavior against these guarantees before implementation.
+- [ ] Wire `ProjectRunner`, `ProcessSupervisor`, `ProcessLauncher` and `RunJournal` as needed to select the structured path only for Guided. Keep normal Custom zsh/`ShellEnvironment` and stdin/log/Stop behavior; use existing process identity and recovery discipline, not just PID, and do not use shell readiness signaling to infer managed startup. Revalidate Guided inputs before start; snapshot running command so edits apply next start. Introduce proposed project/workspace lease registry, with both modes claiming conservative identity/scope before pending start and retaining ownership until confirmed cleanup. Admit no conflicting mutation; ambiguous overlaps block with explanation.
+**Done when**
+
+- [ ] Whole test target covers `ProjectStoreTests.swift` regressions and new schema/adoption/write-failure cases; `ProjectRunnerTests` plus proposed `GuidedRunTests` and `WorkspaceLeaseTests` exercise structured and Custom launch from registered cwd, output, stop/quit cleanup, double-start, changed inputs, independent Custom with missing mise, path aliases and ambiguous scope. No provider installation on Run or script failure.
+
+Evidence location: [evidence/step-3.2.md](evidence/step-3.2.md)
+
+### Step 3.3 — Present suggestions and approve project tools from the project
+
+Requirements / acceptance: R1–R3/R5/R7–R9; AC1–AC7, AC9/AC10, AC14/AC15/AC17 (workflow portions; composed live checks in Step 5.2).
+
+**Do**
+
+- [ ] Wire `ContentView`, project detail/settings views and a proposed workflow model to inspect on add/relevant refresh, offer Guided or Custom, and never silently adopt existing rows. Preserve retained Custom command; choosing an arbitrary command visibly selects Custom. Guided banner separates tools from dependency status and shows versions, sources, command, missing tools and inspection/wait/progress/outcome states. Route missing mise to Development Setup without fetch.
+- [ ] Bind **Set up requirements** consent once to the displayed missing exact versions and target identity/workspace scope. Reinspect metadata and verified availability before setup/Run and after mutations/failure; revalidate on dequeue and before completing to reject stale approval/result. Compose with the shared store queue and project/workspace ownership; no dependency install or repo scripts in setup. Reuse verified shared tools.
+**Done when**
+
+- [ ] Proposed `ProjectWorkflowTests` drive add and project actions with fake services and temp fixtures: show useful suggestions and diagnostics without side effects, guard missing provider/tools, approve once, show visible waiting/cancel/reinspection and reuse, invalidate declarations or replaced target before/while waiting/during work, and preserve Custom behavior/adoption. Check partial failure and fresh retry rather than readiness from stale completion.
+
+Evidence location: [evidence/step-3.3.md](evidence/step-3.3.md)
+
+## Phase 4 — Add dependency approval and operation ownership
+
+**Do:** Add separately approved dependency installation and complete conflict/quit handling across operation types.
+
+**Don't:** Gate Run on dependency history, install on Run, retry unlocked, or claim rollback of manager side effects.
+
+**Done when:** Run Phase 4 suites with `ProjectWorkflowTests`, `WorkspaceLeaseTests`, `ProjectRunnerTests` and `xb build`. Compose an approved fake/local install and subsequent Run, plus stale approval, Custom alias conflict, queued tool setup cancellation and quit during owned work. Record in Step 4.2 evidence.
+
+### Step 4.1 — Run the approved dependency command on the selected toolchain
+
+Requirements / acceptance: R4/R6/R7; AC11–AC14 (backend portions; integrated approval in Step 4.2 and live proof in Step 5.2).
+
+**Do**
+
+- [ ] Add a proposed dependency operation in `Projects/` using the managed invocation/owned process seams. Implement the install policy in [R6](spec.md#r6--separate-dependency-approval): resolve the operation for approval and pass that same command, exact toolchain, registered cwd and workspace scope to execution after revalidation. Stream bounded output with a finite install deadline independent of dev-server readiness and no interactive stdin.
+**Done when**
+
+- [ ] Proposed `DependencyInstallTests` capture argv, manager, exact tool version and cwd at the launch seam for npm and pnpm with and without applicable lockfiles, and compare them with R6 and the approved operation. Inject a locked failure and verify the launch trace contains no unlocked retry; benign local processes exercise output, long-running timeout, nonzero, EOF/input-required failure and cancellation with owned cleanup or explicit uncertainty. No implicit install on Run.
+
+Evidence location: [evidence/step-4.1.md](evidence/step-4.1.md)
+
+### Step 4.2 — Connect install approval to leases and quit
+
+Requirements / acceptance: R5–R9; AC10–AC15/AC17 (composed deterministic portions; final live in Step 5.2).
+
+**Do**
+
+- [ ] Connect **Install dependencies** in project detail/workflow only for adopted Guided with verified tools. Disclose exact command/version/cwd, shared-workspace impact and lifecycle script execution before separate approval. Use the same scope leases for both run modes and mutations, conflict in either direction including pending work, revalidate stale approval/identity and re-inspect after failure or mutation without restarting live runs.
+- [ ] Compose ProjectRunner and operation termination in `AppLifecycle`/`DevManagerApp` with provider and gh/auth cleanup. Cancel queued work, prevent racing starts/removals from losing ownership, keep unresolved provider transactions blocked until safely reconciled, report cleanup failures and detached/external limitations. Show bounded install output and result separately from tool readiness and dev-server status.
+**Done when**
+
+- [ ] Proposed `ProjectOperationLifecycleTests` exercise duplicate operations, Custom workspace alias vs install and inverse, ambiguous overlap, independent ready run during serial store work, waiting cancellation, declarations/identity changing before/dequeued/during work, partial setup and fresh approval, output/cancel/quit and unresolved ownership across relaunch; assert no overlapping work, false ready or fabricated rollback. Compare disclosure to executed operation and confirm no unapproved launch.
+
+Evidence location: [evidence/step-4.2.md](evidence/step-4.2.md)
+
+## Phase 5 — Replace legacy setup and verify the app
+
+**Do:** Put the proved path into the normal app flow, remove obsolete setup implementation and verify the single rollout candidate.
+
+**Don't:** Remove user files, installed tools, legacy profile blocks or historical docs; do not publish or deploy.
+
+**Done when:** Step 5.1 parity/build checks and Step 5.2 composed live proof pass; review each AC against its linked evidence before rollout. Missing live proof blocks rollout even with passing deterministic checks.
+
+### Step 5.1 — Switch setup consumers and remove superseded wiring
+
+Requirements / acceptance: R5/R8/R10/R11; AC9/AC10/AC18–AC20 (source and deterministic parity; Step 5.2 is live).
+
+**Do**
+
+- [ ] Confirm the new production consumers route to private provider and Guided actions verified above, that Custom remains independent, and that Apple developer tools, Homebrew and optional gh/auth presentation and actions have parity. Check references across both app configurations, tests, previews and README before deleting any old paths.
+- [ ] In one replacement unit, wire **Project tools** / **Install mise** into normal Development Setup. Remove fnm/Node/pnpm rows, obsolete runtime installer/policy/context, optional shell configuration UI and profile mutation code, and obsolete `ProvisioningFixture`/debug handoff wiring in `Provisioning` views/model and `ContentView`, retiring only tests tied to removed contracts. Keep shared runners/inspectors and `ShellEnvironment` behavior for surviving consumers. Update README to distinguish Guided, Custom and separate approvals.
+**Done when**
+
+- [ ] Source reference audit accounts for surviving consumers and no legacy mutator/actions/fixtures remain reachable. `xb test`, `xb build`, `CONFIGURATION=Release xb build` pass with intended deterministic coverage; repeat setup presentation/operation and Custom regression checks against normal app composition. Confirm tool readiness is not dependency status and no legacy file migration or removal is invoked.
+
+Evidence location: [evidence/step-5.1.md](evidence/step-5.1.md)
+
+### Step 5.2 — Exercise the rollout candidate through the normal app UI
+
+Requirements / acceptance: R1–R11; composed live acceptance, not a substitute for earlier gates.
+
+**Do**
+
+- [ ] Obtain separate supported disposable-host approval/access for running the production-composed Release app, clean and populated state fixtures, approved downloads/installs, quit/interruption, network control and any required installer/auth access. Use normal app entry points rather than injected services; record app revision, artifact identity and host. Compare Development Setup decline/approve/reopen, integrity/interruption/relaunch and preserved other setup flows against Steps 1.1 and 2.4; check Project tools alone becomes Ready and no shell action remains.
+- [ ] Through the UI repeat the full Step 2.4 AC8 matrix with real registered projects (A → B → quit/relaunch offline → A, child paths/versions, online/offline missing, bundled and actually working exact nonbundled npm, unavailable npm and pnpm switch/runtime-request configs). Compare Terminal/profile, legacy tools and Custom before/after; confirm provider/tool setup ignores competing configs/hooks and touches only app state. No skipped AC8 case qualifies.
+- [ ] Walk add/detection and Guided vs Custom fixtures from Phase 3, including metadata diagnostics, visible resolution sources, workspace vs unrelated ancestors, schema-1/adoption and protected settings. Exercise exact tool approval, reuse, stale/partial/cancel recovery and workspace alias conflicts including a running Custom member. Walk Run without dependencies, Run/Stop/quit/logs and changed command on next run, then separate dependency consent for the four commands, locked failure, finite lifecycle and cleanup from Phase 4. Use disposable projects and observed process/request/file results; distinguish app actions from approved script effects.
+**Done when**
+
+- [ ] Actual observations cover the AC index below, including no unexpected fetch, execution, profile or project mutation and no false cleanup/readiness claims. Report missing access, inability to prove no hidden work or any failed criterion as a rollout blocker, not a deterministic substitute.
+
+Evidence location: [evidence/step-5.2.md](evidence/step-5.2.md)
+
+## Final acceptance
+
+Each row names the focused owner evidence; [Step 5.2](evidence/step-5.2.md) adds normal-app acceptance for every row. Earlier proof is partial wherever it uses fakes, local stand-ins, private composition or provider-level live invocation.
+
+| Acceptance | Requirement | Focused owner evidence |
+| --- | --- | --- |
+| AC1 | R1 | [3.1 read-only inspection](evidence/step-3.1.md), [3.3 add action](evidence/step-3.3.md) |
+| AC2 | R1 | [3.1 diagnostics and non-Git](evidence/step-3.1.md), [3.3 Custom add route](evidence/step-3.3.md) |
+| AC3 | R2 | [3.1 declared scripts](evidence/step-3.1.md), [3.2 literal launch](evidence/step-3.2.md), [3.3 suggestions](evidence/step-3.3.md) |
+| AC4 | R2 | [2.2 inventory and policy inputs](evidence/step-2.2.md), [3.1 resolution](evidence/step-3.1.md), [3.3 visible sources](evidence/step-3.3.md) |
+| AC5 | R2 | [3.1 conflicts and unsupported inputs](evidence/step-3.1.md), [3.3 attention/warnings](evidence/step-3.3.md) |
+| AC6 | R2 | [3.1 membership/provenance](evidence/step-3.1.md), [3.2 registered cwd](evidence/step-3.2.md) |
+| AC7 | R3 | [2.3 authorization and shared store](evidence/step-2.3.md), [3.3 missing tools, routing and reuse](evidence/step-3.3.md) |
+| AC8 | R4 | [2.2 offline and structured seams](evidence/step-2.2.md), [2.4 mandatory live feasibility](evidence/step-2.4.md), [3.2 managed dispatch](evidence/step-3.2.md) |
+| AC9 | R8 | [3.2 schema and protected files](evidence/step-3.2.md), [3.3 explicit adoption and retained command](evidence/step-3.3.md) |
+| AC10 | R5 | [3.2 Guided/Custom run lifecycle](evidence/step-3.2.md), [4.2 composed quit](evidence/step-4.2.md) |
+| AC11 | R6 | [3.2 Run without installs](evidence/step-3.2.md), [4.1 separate operation](evidence/step-4.1.md) |
+| AC12 | R6 | [4.1 command matrix](evidence/step-4.1.md), [4.2 disclosure and approval](evidence/step-4.2.md) |
+| AC13 | R6 | [4.1 finite lifecycle](evidence/step-4.1.md), [4.2 output and outcome](evidence/step-4.2.md) |
+| AC14 | R7 | [3.3 stale tool approval/completion](evidence/step-3.3.md), [4.2 stale install and run interactions](evidence/step-4.2.md) |
+| AC15 | R9 | [2.3 store ownership](evidence/step-2.3.md), [3.2 run leases](evidence/step-3.2.md), [4.2 composed conflicts and quit](evidence/step-4.2.md) |
+| AC16 | R1 | [3.1 bounded read and symlink fixtures](evidence/step-3.1.md) |
+| AC17 | R7 | [2.3 partial transactions](evidence/step-2.3.md), [3.3 reinspection and renewed approval](evidence/step-3.3.md) |
+| AC18 | R10 | [2.3 consent/presentation](evidence/step-2.3.md), [2.4 clean-host supply](evidence/step-2.4.md), [5.1 replacement parity](evidence/step-5.1.md) |
+| AC19 | R10 | [2.1 integrity and reconciliation](evidence/step-2.1.md), [2.4 supported-target interruption](evidence/step-2.4.md) |
+| AC20 | R11 | [2.4 trusted context and before/after](evidence/step-2.4.md), [5.1 shell-action removal and parity](evidence/step-5.1.md) |
+
+## Rollback and recovery
+
+- Revert the private provider and its consumers as a unit if the supply/isolation gate fails. On partial provider/tool acquisition, reconcile recorded ownership and actual verified inventory first. Keep verified usable copies; isolate unverified staging and block conflicting work while ownership is uncertain. No automatic repair, uninstall or legacy shell changes; retry only under fresh approval.
+- Keep the project schema, readers, writers and consumers together. Confirm downgrade compatibility or a separately reviewed data recovery path before rollout; do not overwrite protected settings or discard Guided selection by blindly reverting a reader/writer. Switching back to Custom retains the saved command.
+- Cancel dependency work through owned cleanup, report residual workspace state and reinspect before another approved attempt. Lifecycle scripts and shared dependency changes are not reversible by the app. Revert the final setup replacement with its wiring/tests/docs together if needed; do not use rollback as a reason to delete the user's tools, profiles, legacy blocks or fixture directories.
