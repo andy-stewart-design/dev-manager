@@ -2,21 +2,21 @@ import Darwin
 import Foundation
 
 nonisolated enum ProvisioningInspector {
-    nonisolated static func inspect() async -> ProvisioningInspection {
+    nonisolated static func inspect(includeLegacyRuntime: Bool = true) async -> ProvisioningInspection {
         let developerTools = await checkDeveloperTools()
         let homebrew = await checkHomebrew()
-        let fnm = await checkFNM()
-        let runtime = await checkRuntime(
-            using: fnm.executableURL,
-            fnmInspectionFailed: fnm.check.state.isAttention
-        )
-        let fnmCheck = makeFNMCheck(for: fnm)
+        let fnm = if includeLegacyRuntime {
+            await checkFNM()
+        } else {
+            (check: ProvisioningCheck(id: .fnm, state: .unverified("Legacy runtime inspection is not part of Development Setup.")), executableURL: nil as URL?)
+        }
+        let runtime = await checkRuntime(using: fnm.executableURL, fnmInspectionFailed: fnm.check.state.isAttention)
         let githubCLI = await ProvisioningGitHubCLIInspector.inspect()
         return ProvisioningInspection(
             developerTools: developerTools.check,
             developerToolsExecutableURL: developerTools.executableURL,
             homebrew: homebrew.check,
-            fnm: fnmCheck,
+            fnm: makeFNMCheck(for: fnm),
             fnmExecutableURL: fnm.executableURL,
             chosenFNMDirectoryURL: runtime.chosenFNMDirectoryURL,
             node: runtime.node,

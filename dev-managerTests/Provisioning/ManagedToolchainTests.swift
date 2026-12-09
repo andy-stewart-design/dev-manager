@@ -6,7 +6,7 @@ import Testing
 @Suite(.timeLimit(.minutes(1)))
 struct ManagedToolchainTests {
     private typealias Tool = ManagedToolchain.Tool
-    private typealias Pin = ManagedToolchain.Pin
+    typealias Pin = ManagedToolchain.Pin
     private typealias Attention = ManagedToolchain.Attention
     private let node = Pin(tool: .node, version: "24.2.0")!
     private let npm = Pin(tool: .npm, version: "11.9.0")!
@@ -246,7 +246,7 @@ struct ManagedToolchainTests {
         return URL(fileURLWithPath: String(cString: physical), isDirectory: true)
     }
 
-    private actor Fixture {
+    actor Fixture {
         nonisolated let base: URL
         private let mise: URL
         private var data: URL?
@@ -264,13 +264,27 @@ struct ManagedToolchainTests {
         }
 
         nonisolated func remove() { try? FileManager.default.removeItem(at: base) }
-        nonisolated func store() -> ManagedToolchain {
+        nonisolated func store(boot: @escaping @Sendable () throws -> UUID = { try PrivateMiseProvisioning.bootSession() },
+                               beforeInstall: @escaping @Sendable (String) async -> ProvisioningProcessResult? = { _ in nil }) -> ManagedToolchain {
             ManagedToolchain(root: base.appendingPathComponent("private store"), verifiedProvider: { self.mise },
-                             run: { invocation, _ in await self.respond(invocation) })
+                             run: { invocation, _ in
+                                 if invocation.arguments.dropFirst(2).first == "install",
+                                    let result = await beforeInstall(invocation.arguments[3]) {
+                                     await self.record(invocation)
+                                     return result
+                                 }
+                                 return await self.respond(invocation)
+                             }, boot: boot)
         }
+        private func record(_ call: StructuredInvocation) { calls.append(call) }
         func remoteUnavailable() { remoteWorks = false }
         func interruptNextInstall() { interrupt = true }
         func addInstalled(_ pin: Pin) throws { try create(backend(pin.tool) + "@" + pin.version) }
+        func removeInstalled(_ pin: Pin) throws {
+            if let prefix = installed.removeValue(forKey: backend(pin.tool) + "@" + pin.version) {
+                try FileManager.default.removeItem(at: prefix)
+            }
+        }
         func overridePath(for pin: Pin, to path: String?) { overrides[backend(pin.tool) + "@" + pin.version] = path }
         func overrideVersion(for path: String, to version: String) { versions[path] = version }
 

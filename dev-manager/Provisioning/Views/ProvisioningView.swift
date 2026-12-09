@@ -9,13 +9,13 @@ struct ProvisioningView: View {
     @State private var pendingFixtureHandoff: FixtureHandoff?
     let onFixtureReady: (URL, String) -> Void
 
-    init(loginCoordinator: GitHubLoginCoordinator, onFixtureReady: @escaping (URL, String) -> Void = { _, _ in }) {
-        _model = StateObject(wrappedValue: ProvisioningModel(loginCoordinator: loginCoordinator))
+    init(loginCoordinator: GitHubLoginCoordinator, managedStore: ManagedStoreOperations? = nil, managedStoreIssue: String? = nil, onFixtureReady: @escaping (URL, String) -> Void = { _, _ in }) {
+        _model = StateObject(wrappedValue: ProvisioningModel(loginCoordinator: loginCoordinator, managedStore: managedStore, managedStoreIssue: managedStoreIssue))
         self.onFixtureReady = onFixtureReady
     }
 #else
-    init(loginCoordinator: GitHubLoginCoordinator) {
-        _model = StateObject(wrappedValue: ProvisioningModel(loginCoordinator: loginCoordinator))
+    init(loginCoordinator: GitHubLoginCoordinator, managedStore: ManagedStoreOperations? = nil, managedStoreIssue: String? = nil) {
+        _model = StateObject(wrappedValue: ProvisioningModel(loginCoordinator: loginCoordinator, managedStore: managedStore, managedStoreIssue: managedStoreIssue))
     }
 #endif
 

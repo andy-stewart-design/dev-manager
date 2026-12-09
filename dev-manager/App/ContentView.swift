@@ -5,6 +5,8 @@ struct ContentView: View {
     @ObservedObject var store: ProjectStore
     @ObservedObject var runner: ProjectRunner
     var loginCoordinator: GitHubLoginCoordinator = GitHubLoginCoordinator()
+    var managedStore: ManagedStoreOperations? = nil
+    var managedStoreIssue: String? = nil
     @State private var selectedProjectID: UUID?
     @State private var isShowingFolderPicker = false
     @State private var isShowingProvisioning = false
@@ -55,11 +57,11 @@ struct ContentView: View {
         }
         .sheet(isPresented: $isShowingProvisioning) {
 #if DEBUG
-            ProvisioningView(loginCoordinator: loginCoordinator) { folderURL, command in
+            ProvisioningView(loginCoordinator: loginCoordinator, managedStore: managedStore, managedStoreIssue: managedStoreIssue) { folderURL, command in
                 handleFixtureHandoff(folderURL: folderURL, command: command)
             }
 #else
-            ProvisioningView(loginCoordinator: loginCoordinator)
+            ProvisioningView(loginCoordinator: loginCoordinator, managedStore: managedStore, managedStoreIssue: managedStoreIssue)
 #endif
         }
         .onChange(of: store.projects) { _, projects in

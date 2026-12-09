@@ -3,7 +3,7 @@ import Foundation
 
 /// Private seam; neither recognition nor a missing Run pin can acquire tools.
 actor ManagedToolchain {
-    nonisolated enum Tool: String, Sendable {
+    nonisolated enum Tool: String, Codable, Sendable {
         case node, npm, pnpm
 
         fileprivate var backend: String {
@@ -15,7 +15,7 @@ actor ManagedToolchain {
         }
     }
 
-    nonisolated struct Pin: Hashable, Sendable {
+    nonisolated struct Pin: Hashable, Codable, Sendable {
         let tool: Tool
         let version: String
         fileprivate let components: [UInt64]
@@ -31,12 +31,22 @@ actor ManagedToolchain {
             self.components = components
         }
 
+        private enum CodingKeys: String, CodingKey { case tool, version }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            let tool = try values.decode(Tool.self, forKey: .tool)
+            let version = try values.decode(String.self, forKey: .version)
+            guard let pin = Self(tool: tool, version: version) else { throw ManagedStoreError.invalid }
+            self = pin
+        }
+
         var name: String { "\(tool.rawValue)@\(version)" }
         fileprivate var request: String { "\(tool.backend)@\(version)" }
         fileprivate var supported: Bool { tool != .pnpm || components[0] == 11 || components[0] == 12 }
     }
 
-    nonisolated struct ExactApproval: Sendable {
+    nonisolated struct ExactApproval: Hashable, Codable, Sendable {
         let pin: Pin
         let node: Pin  // Bind a manager installation to the Node used to verify it.
     }
@@ -99,24 +109,44 @@ actor ManagedToolchain {
     private let verifiedProvider: @Sendable () async -> URL?
     private let run: Run
     private var facts = Snapshot()
+    private var activeRequests: [ExactApproval]?
 
-    static func production() throws -> ManagedToolchain {
-        let parent = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                                 appropriateFor: nil, create: false)
-        let privateMise = try PrivateMiseProvisioning.production()
-        return ManagedToolchain(root: parent.appendingPathComponent("Dev Manager Tools"), verifiedProvider: {
-            if case .ready(let executable) = await privateMise.inspect() { return executable }
-            return nil
-        })
-    }
+    private let boot: @Sendable () throws -> UUID
+    private var journal: ManagedStoreJournal { .init(root: root, boot: boot) }
 
     init(root: URL, verifiedProvider: @escaping @Sendable () async -> URL? = { nil },
-         run: @escaping Run = { await $0.run(timeout: $1) }) {
+         run: @escaping Run = { await $0.run(timeout: $1) },
+         boot: @escaping @Sendable () throws -> UUID = PrivateMiseProvisioning.bootSession) {
         let parent = root.deletingLastPathComponent()
         let canonicalParent = Self.canonicalPath(parent.path).map { URL(fileURLWithPath: $0, isDirectory: true) } ?? parent
         self.root = canonicalParent.appendingPathComponent(root.lastPathComponent)
         self.verifiedProvider = verifiedProvider
         self.run = run
+        self.boot = boot
+    }
+
+    func hasOutstandingMutation() -> Bool {
+        do { return try journal.read() != nil } catch { return true }
+    }
+
+    private func requireReadable(node: Pin, manager: Manager) throws {
+        if try isBlocked(node: node, manager: manager) { throw ManagedStoreError.unresolved }
+    }
+
+    private func blockedPins() throws -> Set<Pin> {
+        Set(try journal.read()?.requests.map(\.pin) ?? [])
+    }
+
+    private func isBlocked(node: Pin, manager: Manager) throws -> Bool {
+        let pins = try blockedPins()
+        if pins.contains(node) { return true }
+        if case .exact(let pin) = manager { return pins.contains(pin) }
+        return false
+    }
+
+    private func forgetBlocked(_ pins: Set<Pin>) {
+        for pin in pins where pin.tool == .node { forgetNode(pin) }
+        facts.selections.removeAll { !$0.bundledNpm && pins.contains($0.manager) }
     }
 
     func snapshot() -> Snapshot { facts }
@@ -138,9 +168,11 @@ actor ManagedToolchain {
     /// Refresh a specific choice through offline inventory and effective version probes.
     func preflight(node: Pin, manager: Manager = .bundledNpm) async throws -> Selection {
         try validate(node: node, manager: manager)
+        try requireReadable(node: node, manager: manager)
         forget(node: node, manager: manager)
         let (mise, context) = try await provider(create: false, validating: node)
         let selection = try await resolve(node: node, manager: manager, mise: mise, context: context)
+        try requireReadable(node: node, manager: manager)
         facts.selections.append(selection)
         return selection
     }
@@ -155,20 +187,28 @@ actor ManagedToolchain {
             guard node?.tool == .node else { throw Attention.unsupported(tool.rawValue) }
             facts.selections.removeAll { $0.node == node && !$0.bundledNpm && $0.manager.tool == tool }
         }
+        forgetBlocked(try blockedPins())
         let (mise, context) = try await provider(create: false, validating: node)
+        if let node, tool != .node { try requireReadable(node: node, manager: .bundledNpm) }
         let executable: URL?
         if let node, tool != .node {
-            executable = try await verifyNode(node, mise: mise, context: context).executable
+            executable = try await verifyNode(node, mise: mise, context: context, credit: false).executable
         } else {
             executable = nil
         }
         let rows = try await inventory(tool, mise: mise, context: context)
         let pins = Set(rows.filter(\.installed).compactMap { Pin(tool: tool, version: $0.version) }.filter(\.supported))
+        var verified = Set<Pin>()
+        var selections: [Selection] = []
         if let node, let executable {
+            verified.insert(node)
             for pin in pins {
                 do {
-                    facts.selections.append(try await resolveManager(node: node, executable: executable, pin: pin,
-                                                                     rows: rows, mise: mise, context: context))
+                    guard try !isBlocked(node: node, manager: .exact(pin)) else { continue }
+                    let selection = try await resolveManager(node: node, executable: executable, pin: pin,
+                                                             rows: rows, mise: mise, context: context)
+                    guard try !isBlocked(node: node, manager: .exact(pin)) else { continue }
+                    selections.append(selection)
                 } catch let failure as Attention {
                     if case .cleanupUnconfirmed = failure { throw failure }
                 }
@@ -176,18 +216,27 @@ actor ManagedToolchain {
         } else {
             for pin in pins {
                 do {
+                    guard try !isBlocked(node: pin, manager: .bundledNpm) else { continue }
                     _ = try await resolveNode(pin, rows: rows, mise: mise, context: context)
-                    facts.nodes.insert(pin)
+                    guard try !isBlocked(node: pin, manager: .bundledNpm) else { continue }
+                    verified.insert(pin)
                 } catch let failure as Attention {
                     if case .cleanupUnconfirmed = failure { throw failure }
                 }
             }
         }
+        // An owner may have reserved a pin while an unrelated probe was running.
+        let blocked = try blockedPins()
+        forgetBlocked(blocked)
+        facts.nodes.formUnion(verified.subtracting(blocked))
+        facts.selections.append(contentsOf: selections.filter { !blocked.contains($0.node) && !blocked.contains($0.manager) })
     }
 
-    /// Only the displayed exact request can mutate the store. A failed/uncertain install does
-    /// not publish ready facts or remove anything; Step 2.3 must coordinate reconciliation.
-    func installAfterApproval(_ approval: ExactApproval) async throws {
+    /// Low-level exact install. Production mutation enters through perform, which
+    /// owns the durable reservation around the entire approved set.
+    func installAfterApproval(_ approval: ExactApproval,
+                              beforeInstall: (Pin) async throws -> Void = { _ in },
+                              onDispatch: () -> Void = {}) async throws {
         let (pin, node) = (approval.pin, approval.node)
         let manager: Manager = pin.tool == .node ? .bundledNpm : .exact(pin)
         try validate(node: node, manager: manager)
@@ -201,7 +250,9 @@ actor ManagedToolchain {
         }
         let rows = try await inventory(pin.tool, mise: mise, context: context)
         if !rows.contains(where: { $0.version == pin.version && $0.installed }) {
-            _ = try await cli(mise, ["install", pin.request], context: context, offline: false, timeout: 300)
+            try await beforeInstall(pin)
+            _ = try await cli(mise, ["install", pin.request], context: context, offline: false, timeout: 300,
+                              onDispatch: onDispatch)
         }
         if pin.tool == .node {
             _ = try await verifyNode(node, mise: mise, context: context)
@@ -209,6 +260,128 @@ actor ManagedToolchain {
             let selection = try await resolve(node: node, manager: manager, mise: mise, context: context)
             facts.selections.append(selection)
         }
+    }
+
+    nonisolated static func validateRequests(_ requests: [ExactApproval]) throws {
+        guard (1...16).contains(requests.count), Set(requests.map(\.pin)).count == requests.count,
+              requests.allSatisfy({ $0.node.tool == .node && $0.pin.supported && ($0.pin.tool != .node || $0.pin == $0.node) })
+        else { throw ManagedStoreError.invalid }
+    }
+
+    enum Observation: Equatable, Sendable { case verified, missing, unverified }
+
+    func review(_ requests: [ExactApproval]) async throws -> [Pin: Observation] {
+        try Self.validateRequests(requests)
+        guard let mise = await verifiedProvider() else { throw Attention.supplyBlocked }
+        let context: Context
+        do { context = try privateContext(create: false) }
+        catch Attention.missing {
+            guard !hasOutstandingMutation() else { throw ManagedStoreError.unresolved }
+            return Dictionary(uniqueKeysWithValues: requests.map { ($0.pin, .missing) })
+        }
+        if let outstanding = try journal.read(), outstanding.boot != (try boot()) {
+            try await journal.recover { record in
+                _ = try await self.inspectRequests(record.requests, mise: mise, context: context)
+            }
+        }
+        // Same-boot unresolved ownership blocks even a fresh approval. During an
+        // owned transaction the UI can still read and use unrelated exact pins.
+        try requireReviewable(requests)
+        let observed = try await inspectRequests(requests, mise: mise, context: context)
+        try requireReviewable(requests)
+        return observed
+    }
+
+    private func requireReviewable(_ requests: [ExactApproval]) throws {
+        guard let outstanding = try journal.read() else { return }
+        guard activeRequests == outstanding.requests else { throw ManagedStoreError.unresolved }
+        for request in requests {
+            try requireReadable(node: request.node, manager: request.pin.tool == .node ? .bundledNpm : .exact(request.pin))
+        }
+    }
+
+    private func inspectRequests(_ requests: [ExactApproval], mise: URL, context: Context) async throws -> [Pin: Observation] {
+        var observations: [Pin: Observation] = [:]
+        for request in requests {
+            let (pin, node) = (request.pin, request.node)
+            // Inventory errors are not evidence of absence. Inspect even managers
+            // whose Node was not successfully installed.
+            let rows = try await inventory(pin.tool, mise: mise, context: context)
+            guard rows.contains(where: { $0.installed && $0.version == pin.version }) else {
+                observations[pin] = .missing
+                continue
+            }
+            do {
+                if pin.tool == .node { _ = try await resolveNode(pin, rows: rows, mise: mise, context: context) }
+                else { _ = try await resolve(node: node, manager: .exact(pin), mise: mise, context: context) }
+                observations[pin] = .verified
+            } catch let error as Attention {
+                if case .cleanupUnconfirmed = error { throw error }
+                observations[pin] = .unverified
+            }
+        }
+        return observations
+    }
+
+    /// The owner supplies the fresh consent check; only this path is composed in the app.
+    func perform(_ requests: [ExactApproval], approvedMissing: Set<Pin>,
+                 revalidate: @Sendable () async throws -> Void) async
+        -> (observations: [Pin: Observation], problem: (any Error)?, owned: Bool) {
+        do {
+            try Self.validateRequests(requests)
+            try await revalidate()
+            let (mise, context) = try await provider(create: true)
+            let reservation = try journal.reserve(requests)
+            activeRequests = requests
+            defer { activeRequests = nil }
+            let mustRemainInstalled = Set(requests.map(\.pin)).subtracting(approvedMissing)
+            func checkInventory(requiring node: Pin? = nil) async throws {
+                var required = mustRemainInstalled
+                if let node { required.insert(node) }
+                for tool in Set(required.map(\.tool)) {
+                    let rows = try await inventory(tool, mise: mise, context: context)
+                    guard required.filter({ $0.tool == tool }).allSatisfy({ pin in
+                        rows.contains { $0.installed && $0.version == pin.version }
+                    }) else { throw ManagedStoreError.stale }
+                }
+            }
+            var dispatched = false
+            var problem: (any Error)?
+            do {
+                try await checkInventory()
+                for request in requests.sorted(by: { $0.pin.tool == .node && $1.pin.tool != .node }) {
+                    try await revalidate()
+                    try await installAfterApproval(request, beforeInstall: { pin in
+                        guard approvedMissing.contains(pin) else { throw ManagedStoreError.stale }
+                        try await checkInventory(requiring: pin.tool == .node ? nil : request.node)
+                        try await revalidate()
+                    }, onDispatch: { dispatched = true })
+                }
+            } catch Attention.cleanupUnconfirmed {
+                return ([:], ManagedStoreError.cleanupUnconfirmed, true)
+            } catch { problem = error }
+
+            if !dispatched, let problem,
+               Task.isCancelled || problem is CancellationError || (problem as? ManagedStoreError) == .stale {
+                try journal.finish(reservation)
+                return ([:], problem, false)
+            }
+
+            // The operation still owns the store while reinspecting. A cancelled
+            // install must not cancel the bounded offline reconciliation too.
+            var observed: [Pin: Observation] = [:]
+            do {
+                if dispatched {
+                    let inspection = Task { try await self.inspectRequests(requests, mise: mise, context: context) }
+                    observed = try await inspection.value
+                } else {
+                    observed = try await inspectRequests(requests, mise: mise, context: context)
+                }
+            } catch Attention.cleanupUnconfirmed { return ([:], ManagedStoreError.cleanupUnconfirmed, true) }
+            catch { if problem == nil { problem = error } }
+            try journal.finish(reservation)
+            return (observed, problem, dispatched)
+        } catch { return ([:], error, false) }
     }
 
     private func forgetNode(_ node: Pin) {
@@ -254,11 +427,11 @@ actor ManagedToolchain {
         return node
     }
 
-    private func verifyNode(_ node: Pin, mise: URL, context: Context) async throws -> (executable: URL, rows: [Installed]) {
+    private func verifyNode(_ node: Pin, mise: URL, context: Context, credit: Bool = true) async throws -> (executable: URL, rows: [Installed]) {
         do {
             let rows = try await inventory(.node, mise: mise, context: context)
             let executable = try await resolveNode(node, rows: rows, mise: mise, context: context)
-            facts.nodes.insert(node)
+            if credit { facts.nodes.insert(node) }
             return (executable, rows)
         } catch {
             forgetNode(node)
@@ -365,12 +538,14 @@ actor ManagedToolchain {
     }
 
     private func cli(_ mise: URL, _ arguments: [String], context: Context, offline: Bool = true,
-                     timeout: TimeInterval = ProvisioningConfiguration.commandTimeout) async throws -> String {
+                     timeout: TimeInterval = ProvisioningConfiguration.commandTimeout,
+                     onDispatch: () -> Void = {}) async throws -> String {
         var env = context.environment
         env["MISE_OFFLINE"] = offline ? "1" : "0"
         let stdoutCapture: ProvisioningStdoutCapture = arguments.contains("--json") ? .managedJSON : .diagnosticTail
         let result = try await invoke(mise, ["--no-config", "--no-hooks"] + arguments,
-                                      context: (context.cwd, env), timeout: timeout, stdoutCapture: stdoutCapture)
+                                      context: (context.cwd, env), timeout: timeout, stdoutCapture: stdoutCapture,
+                                      onDispatch: onDispatch)
         guard result.succeeded, result.terminationStatus == 0, !result.timedOut,
               arguments.first == "install" || !result.stdoutTruncated else {
             throw Attention.cliFailed(arguments.joined(separator: " "))
@@ -389,8 +564,11 @@ actor ManagedToolchain {
 
     private func invoke(_ executable: URL, _ arguments: [String], context: Context,
                         timeout: TimeInterval = ProvisioningConfiguration.commandTimeout,
-                        stdoutCapture: ProvisioningStdoutCapture = .diagnosticTail) async throws -> ProvisioningProcessResult {
+                        stdoutCapture: ProvisioningStdoutCapture = .diagnosticTail,
+                        onDispatch: () -> Void = {}) async throws -> ProvisioningProcessResult {
         try Task.checkCancellation()
+        // From this point the runner may start a process; treat it as dispatched.
+        onDispatch()
         let result = await run(.init(executable: executable, arguments: arguments, folder: context.cwd,
                                      environment: context.environment, stdoutCapture: stdoutCapture), timeout)
         if result.cleanupUnconfirmed { throw Attention.cleanupUnconfirmed(executable.lastPathComponent) }
@@ -411,6 +589,7 @@ actor ManagedToolchain {
               info.st_mode & S_IFMT == S_IFDIR else { throw Attention.workloadBlocked }
         let folder = URL(fileURLWithPath: path, isDirectory: true)
         try validate(node: node, manager: manager)
+        try requireReadable(node: node, manager: manager)
         forget(node: node, manager: manager)
         let (mise, context) = try await provider(create: false, validating: node)
         let selection = try await resolve(node: node, manager: manager, mise: mise, context: context)
@@ -439,6 +618,7 @@ actor ManagedToolchain {
         guard try await resolve(node: node, manager: manager, mise: mise, context: context) == selection else {
             throw Attention.unverified(pin.name)
         }
+        try requireReadable(node: node, manager: manager)
         facts.selections.append(selection)
         try Task.checkCancellation()
         let result = await run(.init(executable: executable, arguments: controls + [npm ? "run-script" : "run", "--", script],

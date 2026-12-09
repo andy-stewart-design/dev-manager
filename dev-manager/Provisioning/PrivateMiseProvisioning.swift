@@ -23,6 +23,19 @@ actor PrivateMiseProvisioning {
         case unresolved(String)
     }
 
+    nonisolated enum AcquisitionOutcome: Sendable {
+        case state(State)
+        // Only a probe dispatched by this acquisition can report owned cleanup uncertainty.
+        case ownedCleanupUnconfirmed(String)
+
+        var state: State {
+            switch self {
+            case .state(let state): state
+            case .ownedCleanupUnconfirmed(let detail): .unresolved(detail)
+            }
+        }
+    }
+
     typealias Download = @Sendable (URL, URL) async throws -> Void
     typealias Integrity = @Sendable (FileHandle, String) throws -> Bool
     typealias Probe = @Sendable (URL, URL, [String: String]) async -> ProvisioningProcessResult
@@ -32,7 +45,7 @@ actor PrivateMiseProvisioning {
     private let download: Download
     private let integrity: Integrity
     private let probe: Probe
-    private var operation: Task<State, Never>?
+    private var operation: Task<AcquisitionOutcome, Never>?
     private var progress: State = .downloading
     private var stopping = false
 
@@ -76,9 +89,9 @@ actor PrivateMiseProvisioning {
 
     /// Call once for a fresh explicit approval of the pinned mise release. No approval is retained
     /// or queued, and other entry points cannot start acquisition.
-    func installAfterApproval() async -> State {
-        guard !stopping, operation == nil else { return .unresolved("Mise preparation is already owned or stopping.") }
-        guard !Task.isCancelled else { return .cancelled }
+    func installAfterApproval() async -> AcquisitionOutcome {
+        guard !stopping, operation == nil else { return .state(.unresolved("Mise preparation is already owned or stopping.")) }
+        guard !Task.isCancelled else { return .state(.cancelled) }
         progress = .downloading
         let work = Task { await self.acquire() }
         operation = work
@@ -96,7 +109,7 @@ actor PrivateMiseProvisioning {
         stopping = true
         if let operation {
             operation.cancel()
-            return await operation.value
+            return await operation.value.state
         }
         return inspect()
     }
@@ -105,13 +118,13 @@ actor PrivateMiseProvisioning {
     private var installed: URL { root.appendingPathComponent("mise") }
     private var journal: URL { root.appendingPathComponent("transaction") }
 
-    private func acquire() async -> State {
+    private func acquire() async -> AcquisitionOutcome {
         do {
             try Task.checkCancellation()
             let lock = try lockStore(create: true)
             defer { close(lock) }
             let before = try reconcile()
-            guard before == .missing else { return before }
+            guard before == .missing else { return .state(before) }
             try Task.checkCancellation()
             try record("reserved")
             do {
@@ -136,7 +149,7 @@ actor PrivateMiseProvisioning {
                 // infer cleanup from an unlocked store. A different boot confirms it is gone.
                 try record("probing \(boot) \(identity)")
                 let result = await probe(staged, cwd, environment)
-                guard !result.cleanupUnconfirmed else { return .unresolved("Mise version probe cleanup is unconfirmed.") }
+                guard !result.cleanupUnconfirmed else { return .ownedCleanupUnconfirmed("Mise version probe cleanup is unconfirmed.") }
                 try record("staging \(identity)")
                 try Task.checkCancellation()
                 guard result.succeeded, !result.stdoutTruncated,
@@ -150,17 +163,17 @@ actor PrivateMiseProvisioning {
                 guard renamex_np(staged.path, installed.path, UInt32(RENAME_EXCL)) == 0 else { throw Problem.unsafeState }
                 // Commit won the race with cancellation. The journal and final pathname together
                 // certify that this artifact passed the probe; inspection still checks the pin.
-                return .ready(installed)
+                return .state(.ready(installed))
             } catch {
                 do {
                     let actual = try reconcile()
-                    guard actual == .missing else { return actual }
-                } catch { return .unresolved(error.localizedDescription) }
-                if Task.isCancelled || error is CancellationError { return .cancelled }
-                return .failed(error.localizedDescription)
+                    guard actual == .missing else { return .state(actual) }
+                } catch { return .state(.unresolved(error.localizedDescription)) }
+                if Task.isCancelled || error is CancellationError { return .state(.cancelled) }
+                return .state(.failed(error.localizedDescription))
             }
-        } catch is CancellationError { return .cancelled }
-        catch { return .unresolved(error.localizedDescription) }
+        } catch is CancellationError { return .state(.cancelled) }
+        catch { return .state(.unresolved(error.localizedDescription)) }
     }
 
     private func reconcile() throws -> State {
@@ -313,7 +326,7 @@ actor PrivateMiseProvisioning {
               current.st_ino == opened.st_ino else { throw Problem.unsafeState }
     }
 
-    private nonisolated static func bootSession() throws -> UUID {
+    nonisolated static func bootSession() throws -> UUID {
         var bytes = [CChar](repeating: 0, count: 64)
         var size = bytes.count
         guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0,

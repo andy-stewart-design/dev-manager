@@ -98,7 +98,7 @@ enum GitHubGroupPresentation: Equatable {
 }
 
 struct ProvisioningStatusView: View {
-    private enum Layout {
+    fileprivate enum Layout {
         static let rowMinimumHeight: CGFloat = 32
         static let rowVerticalPadding: CGFloat = 10
         static let groupHeadingBottomPadding: CGFloat = 0
@@ -127,7 +127,7 @@ struct ProvisioningStatusView: View {
                 noticeView(presentation)
             }
             if let issue = model.supportedEnvironmentIssue {
-                noticeView(.error("Machine-changing setup is disabled: \(issue)"))
+                noticeView(.error("Apple developer tools, Homebrew, and GitHub CLI installation actions are disabled: \(issue)."))
             }
 
             VStack(alignment: .leading, spacing: 0) {
@@ -137,11 +137,12 @@ struct ProvisioningStatusView: View {
                 fullWidthDivider
                 gitHubEnvironment
                 fullWidthDivider
-                nodeEnvironment
-
-                if model.allRuntimeToolsReady {
-                    fullWidthDivider
-                    optionalShellRow
+                if let managedStore = model.managedStore {
+                    ProjectToolsSection(store: managedStore)
+                } else {
+                    let detail = "Private mise is unavailable. \(model.managedStoreIssue ?? "The app’s private store could not be opened.")"
+                    Self.statusRow(title: "Project tools", state: .attention(detail), detail: detail,
+                                   showDetails: false, subtitle: "Unavailable") { EmptyView() }
                 }
             }
         }
@@ -154,7 +155,7 @@ struct ProvisioningStatusView: View {
             auth: model.gitHubAuthStatus, host: model.selectedAuthHost
         )
         return VStack(alignment: .leading, spacing: 0) {
-            rowLayout(
+            Self.rowLayout(
                 leadingStatus: {
                     Image(systemName: presentation.icon)
                         .foregroundStyle(presentation.color)
@@ -183,7 +184,7 @@ struct ProvisioningStatusView: View {
         let isAuthenticated: Bool
         if case .authenticated = status?.outcome { isAuthenticated = true } else { isAuthenticated = false }
         let host = model.selectedAuthHost
-        return rowLayout(
+        return Self.rowLayout(
             leadingStatus: {
                 Image(systemName: presentation.icon)
                     .foregroundStyle(presentation.color)
@@ -237,14 +238,14 @@ struct ProvisioningStatusView: View {
 
     private var nodeEnvironment: some View {
         VStack(alignment: .leading, spacing: 0) {
-            statusRow(
+            Self.statusRow(
                 title: "Node environment",
                 state: runtimeEnvironmentState,
                 detail: runtimeEnvironmentDetail,
                 showInfo: false,
                 showDetails: false,
                 bottomPadding: Layout.groupHeadingBottomPadding
-            )
+            ) { EmptyView() }
             VStack(alignment: .leading, spacing: 0) {
                 statusRow(for: .fnm, indented: true)
                 nodeChildDivider
@@ -271,7 +272,7 @@ struct ProvisioningStatusView: View {
     private var optionalShellRow: some View {
         let inspection = model.shellInspection
         let presentation = shellPresentation(inspection)
-        return rowLayout(
+        return Self.rowLayout(
             leadingStatus: {
                 Image(systemName: presentation.icon)
                     .foregroundStyle(presentation.color)
@@ -329,31 +330,31 @@ struct ProvisioningStatusView: View {
     @ViewBuilder
     private func statusRow(for id: ProvisioningCheck.ID, indented: Bool = false) -> some View {
         if let check = model.checks.first(where: { $0.id == id }) {
-            statusRow(
+            Self.statusRow(
                 title: id.title,
                 state: check.state,
                 detail: detail(for: check.state),
-                id: id,
                 indented: indented,
-                version: version(for: id, state: check.state)
-            )
+                subtitle: version(for: id, state: check.state)
+            ) {
+                rowAction(model.rowAction(for: id), for: id)
+            }
         }
     }
 
     @ViewBuilder
-    private func statusRow(
+    fileprivate static func statusRow<TrailingAction: View>(
         title: String,
         state: ProvisioningCheck.State,
         detail: String,
-        id: ProvisioningCheck.ID? = nil,
         indented: Bool = false,
         showInfo: Bool = true,
         showDetails: Bool = true,
         bottomPadding: CGFloat? = nil,
-        version: String? = nil
+        subtitle: String? = nil,
+        @ViewBuilder trailingAction: () -> TrailingAction
     ) -> some View {
-        let action = id.map { model.rowAction(for: $0) }
-        rowLayout(
+        Self.rowLayout(
             leadingStatus: {
                 statusIcon(for: state)
                     .foregroundStyle(color(for: state))
@@ -364,8 +365,8 @@ struct ProvisioningStatusView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text(title)
                         .fontWeight(.medium)
-                    if let version {
-                        Text(version)
+                    if let subtitle {
+                        Text(subtitle)
                             .font(.callout)
                             .fontWeight(.regular)
                             .foregroundStyle(.secondary)
@@ -383,11 +384,7 @@ struct ProvisioningStatusView: View {
                         .textSelection(.enabled)
                 }
             },
-            trailingAction: {
-                if let id, let action {
-                    rowAction(action, for: id)
-                }
-            },
+            trailingAction: trailingAction,
             leadingInset: indented ? Layout.nodeIndent : 0,
             bottomPadding: bottomPadding
         )
@@ -414,7 +411,7 @@ struct ProvisioningStatusView: View {
     }
 
     @ViewBuilder
-    private func rowLayout<LeadingStatus: View, TitleInfo: View, Details: View, TrailingAction: View>(
+    private static func rowLayout<LeadingStatus: View, TitleInfo: View, Details: View, TrailingAction: View>(
         @ViewBuilder leadingStatus: () -> LeadingStatus,
         @ViewBuilder titleInfo: () -> TitleInfo,
         @ViewBuilder details: () -> Details,
@@ -482,7 +479,7 @@ struct ProvisioningStatusView: View {
         if states.allSatisfy(\.isSatisfied) {
             return .ready("All managed runtime components are ready.")
         }
-        if states.contains(where: isActionable) { return .attention("One or more components needs attention.") }
+        if states.contains(where: Self.isActionable) { return .attention("One or more components needs attention.") }
         if states.contains(where: isStateChecking) { return .checking }
         if states.contains(where: isStateWaiting) { return .waiting("Waiting for a prerequisite check.") }
         if states.contains(where: isStateMissing) { return .missing("Install each missing component after its prerequisite is ready.") }
@@ -518,7 +515,7 @@ struct ProvisioningStatusView: View {
     }
 
 
-    private func isActionable(_ state: ProvisioningCheck.State) -> Bool {
+    private static func isActionable(_ state: ProvisioningCheck.State) -> Bool {
         if case .attention = state { return true }
         return false
     }
@@ -539,7 +536,7 @@ struct ProvisioningStatusView: View {
     }
 
      @ViewBuilder
-    private func statusIcon(for state: ProvisioningCheck.State) -> some View {
+    private static func statusIcon(for state: ProvisioningCheck.State) -> some View {
         switch state {
         case .waiting:
             Image(systemName: "hourglass")
@@ -556,7 +553,7 @@ struct ProvisioningStatusView: View {
         }
     }
 
-    private func accessibilityLabel(for state: ProvisioningCheck.State) -> String {
+    private static func accessibilityLabel(for state: ProvisioningCheck.State) -> String {
         switch state {
         case .checking: return "Checking"
         case .waiting: return "Waiting for external installer"
@@ -567,7 +564,7 @@ struct ProvisioningStatusView: View {
         }
     }
 
-    private func color(for state: ProvisioningCheck.State) -> Color {
+    private static func color(for state: ProvisioningCheck.State) -> Color {
         switch state {
         case .checking, .waiting, .unverified, .missing: return .secondary
         case .ready: return .green
@@ -602,9 +599,106 @@ struct ProvisioningInfoButton: View {
                     .font(.headline)
                 Text(detail)
                     .textSelection(.enabled)
-                    .frame(maxWidth: 380, alignment: .leading)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .frame(width: 380, alignment: .leading)
             .padding(12)
+        }
+    }
+}
+
+struct ProjectToolsSection: View {
+    @ObservedObject var store: ManagedStoreOperations
+    @State private var approval: ManagedStoreOperations.Approval?
+    @State private var confirming = false
+    @State private var isRefreshing = false
+
+    private var job: ManagedStoreOperations.State? { store.providerJob.flatMap { store.states[$0] } }
+
+    var body: some View {
+        let status = presentation
+        ProvisioningStatusView.statusRow(title: "Project tools", state: status.state, detail: status.detail,
+                                         showDetails: false, subtitle: status.subtitle) {
+            HStack {
+                if job == .waiting || job == .working {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    Button("Cancel") { if let id = store.providerJob { store.cancel(id) } }
+                        .buttonStyle(.bordered)
+                        .accessibilityLabel("Cancel mise preparation")
+                } else {
+                    Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                        .help("Check private mise installation")
+                        .accessibilityLabel("Check private mise installation")
+                        .disabled(isRefreshing)
+                    if store.canReviewProvider {
+                        Button("Install mise") {
+                            approval = store.reviewProvider()
+                            confirming = approval != nil
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isRefreshing)
+                    }
+                }
+            }
+            .frame(minWidth: ProvisioningStatusView.Layout.actionColumnMinimumWidth, alignment: .trailing)
+        }
+        .task { await refresh() }
+        .confirmationDialog("Install private mise?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Install mise") {
+                if let approval { store.approve(approval) }
+                approval = nil
+            }
+            Button("Cancel", role: .cancel) { approval = nil }
+        } message: {
+            Text("Download and verify only mise \(PrivateMiseProvisioning.Release.arm64.version) in the app’s private store. No administrator access, Apple developer tools, or Homebrew is needed. No project tools or dependencies will be installed, and shell files will not change.")
+        }
+    }
+
+    private func refresh() async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+        await store.refreshProvider()
+    }
+
+    var detail: String { presentation.detail }
+
+    private var presentation: (state: ProvisioningCheck.State, subtitle: String, detail: String) {
+        if job == .waiting {
+            return (.checking, "Waiting…", "Waiting for private store access…")
+        }
+        if job == .working {
+            if store.provider == .downloading {
+                return (.checking, "Preparing mise…", "Preparing and verifying private mise…")
+            }
+            return (.checking, "Checking…", "Checking private mise…")
+        }
+        if isRefreshing || !store.hasInspectedProvider {
+            return (.checking, "Checking…", "Checking private mise…")
+        }
+        if case .unresolved(let detail) = job { return (.attention(detail), "Unresolved", detail) }
+        if case .unresolved(let detail) = store.provider { return (.attention(detail), "Unresolved", detail) }
+        let cancelled = "Mise preparation cancelled."
+        if case .cancelled = job { return (.attention(cancelled), "Cancelled", cancelled) }
+        if case .failed(let detail, _) = job { return (.attention(detail), "Failed", detail) }
+        switch store.provider {
+        case .ready:
+            let detail = "Ready — private mise verified. This does not install project tools or dependencies."
+            return (.ready(detail), "mise \(PrivateMiseProvisioning.Release.arm64.version)", detail)
+        case .missing:
+            let detail = "Private mise is not installed. No administrator access, Apple developer tools, or Homebrew is needed."
+            return (.missing(detail), "Not installed", detail)
+        case .downloading:
+            return (.checking, "Preparing mise…", "Preparing and verifying private mise…")
+        case .verifying:
+            return (.checking, "Verifying…", "Verifying private mise…")
+        case .cancelled:
+            return (.attention(cancelled), "Cancelled", cancelled)
+        case .failed(let detail):
+            return (.attention(detail), "Failed", detail)
+        case .unresolved(let detail):
+            return (.attention(detail), "Unresolved", detail)
         }
     }
 }

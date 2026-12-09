@@ -268,8 +268,14 @@ final class ProvisioningModel: ObservableObject {
     private(set) var chosenFNMDirectoryURL: URL?
     private(set) var githubCLIContext: ProvisioningGitHubCLIContext? = nil
 
+    let managedStore: ManagedStoreOperations?
+    let managedStoreIssue: String?
+
     @MainActor
-    init(dependencies: ProvisioningModelDependencies? = nil, loginCoordinator: GitHubLoginCoordinator? = nil) {
+    init(dependencies: ProvisioningModelDependencies? = nil, loginCoordinator: GitHubLoginCoordinator? = nil,
+         managedStore: ManagedStoreOperations? = nil, managedStoreIssue: String? = nil) {
+        self.managedStore = managedStore
+        self.managedStoreIssue = managedStoreIssue
         self.loginCoordinator = loginCoordinator ?? GitHubLoginCoordinator()
         self.dependencies = dependencies ?? ProvisioningModelDependencies(runGitHubLogin: { context, host, event in
             await GitHubAuthOperation.run(using: context, hostname: host, onEvent: event)
@@ -280,7 +286,7 @@ final class ProvisioningModel: ObservableObject {
             await GitHubAuthService.status(using: context, hostname: host)
         }, inspectGitHubAuthSummary: { context in
             await GitHubAuthService.summary(using: context)
-        })
+        }, inspect: { await ProvisioningInspector.inspect(includeLegacyRuntime: false) })
         loginCoordinatorSubscription = self.loginCoordinator.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
@@ -444,7 +450,7 @@ final class ProvisioningModel: ObservableObject {
     }
 
     private func prerequisiteReason(for id: ProvisioningCheck.ID) -> String? {
-        guard isSupportedEnvironment else { return supportedEnvironmentIssue.map { "Setup is unavailable: \($0)." } }
+        guard isSupportedEnvironment else { return supportedEnvironmentIssue.map { "This action is unavailable: \($0)." } }
         guard hasCompletedCheck else { return "Check installation before installing a tool." }
         switch id {
         case .node:

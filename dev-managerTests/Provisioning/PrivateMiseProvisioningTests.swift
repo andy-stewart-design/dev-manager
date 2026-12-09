@@ -28,7 +28,7 @@ struct PrivateMiseProvisioningTests {
             Issue.record("An integrity failure must never reach the version probe")
             return .init(succeeded: false, stdout: "", stderr: "", terminationStatus: 1, timedOut: false)
         })
-        guard case .failed(let detail) = await service.installAfterApproval() else {
+        guard case .failed(let detail) = await service.installAfterApproval().state else {
             Issue.record("Expected a confirmed integrity failure")
             return
         }

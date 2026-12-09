@@ -40,55 +40,6 @@ struct AdvancedProvisioningSheet: View {
                     }
                     .disabled(model.isBusy)
 
-#if DEBUG
-                    Button {
-                        onRequestConsent(.prepareFixture)
-                    } label: {
-                        Label("Prepare fixture project", systemImage: "shippingbox")
-                    }
-                    .disabled(!model.canPrepareFixture)
-                    .help("Prepare the owned fixture only after fnm, Node, and pnpm are ready. No tools are installed by this action.")
-
-                    if model.fixtureURL != nil, model.fixtureCommand != nil {
-                        Button("Show fixture project", systemImage: "folder") {
-                            onShowFixture()
-                        }
-                        .disabled(model.isBusy)
-                    }
-#endif
-                    GroupBox("Optional future interactive Zsh sessions") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("You may add one marked block to ~/.zshrc. It makes fnm-managed Node and pnpm available in future interactive Zsh sessions; it is optional for this app. ~/.zprofile is never edited.")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                            Text(model.shellConfigurationStatus)
-                                .font(.callout)
-                                .textSelection(.enabled)
-                            HStack {
-                                Button("Configure ~/.zshrc", systemImage: "pencil") {
-                                    onRequestConsent(.configureShell)
-                                }
-                                .disabled(!model.canConfigureShell)
-                                .help("Available only when no shell setup is found; Dev Manager will not overwrite recognized or ambiguous external fnm setup.")
-                                Button("Check fresh Zsh", systemImage: "terminal") {
-                                    Task { await model.verifyFreshShell() }
-                                }
-                                .disabled(!model.canVerifyShell)
-                                .help("Explicitly verify a fresh interactive Zsh. A recognized external initializer is not proof that every shell runs it.")
-                                Button("Restore", systemImage: "arrow.uturn.backward") {
-                                    onRequestConsent(.restoreShell)
-                                }
-                                .disabled(!model.canRestoreShell)
-                                .help("Restore only an unchanged app-owned block or acknowledge a recoverable app-owned receipt; external setup is never adopted.")
-                            }
-                            if !model.shellVerificationOutput.isEmpty {
-                                outputView(model.shellVerificationOutput)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
                     if let warning = model.installationLogWarning {
                         Label {
                             Text(warning)
@@ -117,6 +68,59 @@ struct AdvancedProvisioningSheet: View {
         }
         .padding(20)
         .frame(minWidth: 560, idealWidth: 650, minHeight: 400, idealHeight: 500)
+    }
+
+    // Retained for the Step 2.5 consumer audit; not part of Advanced setup.
+    @ViewBuilder
+    private var legacySetupActions: some View {
+#if DEBUG
+        Button {
+            onRequestConsent(.prepareFixture)
+        } label: {
+            Label("Prepare fixture project", systemImage: "shippingbox")
+        }
+        .disabled(!model.canPrepareFixture)
+        .help("Prepare the owned fixture only after fnm, Node, and pnpm are ready. No tools are installed by this action.")
+
+        if model.fixtureURL != nil, model.fixtureCommand != nil {
+            Button("Show fixture project", systemImage: "folder") {
+                onShowFixture()
+            }
+            .disabled(model.isBusy)
+        }
+#endif
+        GroupBox("Optional future interactive Zsh sessions") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("You may add one marked block to ~/.zshrc. It makes fnm-managed Node and pnpm available in future interactive Zsh sessions; it is optional for this app. ~/.zprofile is never edited.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                Text(model.shellConfigurationStatus)
+                    .font(.callout)
+                    .textSelection(.enabled)
+                HStack {
+                    Button("Configure ~/.zshrc", systemImage: "pencil") {
+                        onRequestConsent(.configureShell)
+                    }
+                    .disabled(!model.canConfigureShell)
+                    .help("Available only when no shell setup is found; Dev Manager will not overwrite recognized or ambiguous external fnm setup.")
+                    Button("Check fresh Zsh", systemImage: "terminal") {
+                        Task { await model.verifyFreshShell() }
+                    }
+                    .disabled(!model.canVerifyShell)
+                    .help("Explicitly verify a fresh interactive Zsh. A recognized external initializer is not proof that every shell runs it.")
+                    Button("Restore", systemImage: "arrow.uturn.backward") {
+                        onRequestConsent(.restoreShell)
+                    }
+                    .disabled(!model.canRestoreShell)
+                    .help("Restore only an unchanged app-owned block or acknowledge a recoverable app-owned receipt; external setup is never adopted.")
+                }
+                if !model.shellVerificationOutput.isEmpty {
+                    outputView(model.shellVerificationOutput)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 
     private func revealLog(_ url: URL) {
