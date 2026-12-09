@@ -132,16 +132,20 @@ nonisolated enum ProvisioningCommandRunner {
 
     nonisolated static func runCancellable(
         _ executableURL: URL, arguments: [String], environment: [String: String] = [:],
-        timeout: TimeInterval = ProvisioningConfiguration.commandTimeout
+        timeout: TimeInterval = ProvisioningConfiguration.commandTimeout,
+        isolatedWorkingDirectory: URL? = nil
     ) async -> ProvisioningProcessResult {
         let state = ProvisioningDrainCancellation()
-        let mergedEnvironment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+        let childEnvironment = isolatedWorkingDirectory == nil
+            ? ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+            : environment
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
                     continuation.resume(returning: runSynchronously(
-                        executableURL: executableURL, arguments: arguments, environment: mergedEnvironment,
-                        label: nil, timeout: timeout, commandCancellation: state))
+                        executableURL: executableURL, arguments: arguments, environment: childEnvironment,
+                        label: nil, timeout: timeout, commandCancellation: state,
+                        workingDirectory: isolatedWorkingDirectory))
                 }
             }
         } onCancel: { state.cancel() }
@@ -174,7 +178,8 @@ nonisolated enum ProvisioningCommandRunner {
         label: String?,
         timeout: TimeInterval,
         streaming: ProvisioningStreamingState? = nil,
-        commandCancellation: ProvisioningDrainCancellation? = nil
+        commandCancellation: ProvisioningDrainCancellation? = nil,
+        workingDirectory: URL? = nil
     ) -> ProvisioningProcessResult {
         if commandCancellation?.isCancelled == true {
             return .init(succeeded: false, stdout: "", stderr: "", terminationStatus: -1, timedOut: false, cancelled: true)
@@ -184,7 +189,8 @@ nonisolated enum ProvisioningCommandRunner {
             spawned = try spawnProcess(
                 executableURL: executableURL,
                 arguments: arguments,
-                environment: environment
+                environment: environment,
+                workingDirectory: workingDirectory
             )
         } catch {
             return ProvisioningProcessResult(
@@ -268,6 +274,10 @@ nonisolated enum ProvisioningCommandRunner {
             )
         }
 
+        // A clean owned group is not enough for an isolated probe if we had to
+        // abandon its drains. A detached writer may still be using the private context.
+        // outputCollected stays false even if the drain workers exit after cancellation.
+        let cleanupUnconfirmed = !groupWasClean || (workingDirectory != nil && !outputCollected)
         let terminationStatus = exitCode(status)
         let output = collector.snapshot
         return ProvisioningProcessResult(
@@ -275,7 +285,7 @@ nonisolated enum ProvisioningCommandRunner {
             stdout: output.stdout,
             stderr: output.stderr,
             terminationStatus: terminationStatus,
-            timedOut: timedOut, stdoutTruncated: output.stdoutTruncated, stderrTruncated: output.stderrTruncated, cancelled: commandCancellation?.isCancelled == true, cleanupUnconfirmed: !groupWasClean
+            timedOut: timedOut, stdoutTruncated: output.stdoutTruncated, stderrTruncated: output.stderrTruncated, cancelled: commandCancellation?.isCancelled == true, cleanupUnconfirmed: cleanupUnconfirmed
         )
     }
 
@@ -312,7 +322,8 @@ nonisolated enum ProvisioningCommandRunner {
     private nonisolated static func spawnProcess(
         executableURL: URL,
         arguments: [String],
-        environment: [String: String]
+        environment: [String: String],
+        workingDirectory: URL?
     ) throws -> ProvisioningSpawn {
         let stdoutPipe = try makePipe()
         let stderrPipe: (read: Int32, write: Int32)
@@ -381,6 +392,11 @@ nonisolated enum ProvisioningCommandRunner {
               posix_spawn_file_actions_addclose(&actions, stderrPipe.write) == 0 else {
             closeParentDescriptors()
             throw ProvisioningProcessError.spawnFailed("could not configure the provisioning process group or output streams")
+        }
+
+        if let workingDirectory, posix_spawn_file_actions_addchdir_np(&actions, workingDirectory.path) != 0 {
+            closeParentDescriptors()
+            throw ProvisioningProcessError.spawnFailed("could not set the provisioning working directory")
         }
 
         let commandArguments = [executableURL.path] + arguments
