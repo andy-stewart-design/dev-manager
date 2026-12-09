@@ -43,7 +43,7 @@ actor ManagedToolchain {
 
         var name: String { "\(tool.rawValue)@\(version)" }
         fileprivate var request: String { "\(tool.backend)@\(version)" }
-        fileprivate var supported: Bool { tool != .pnpm || components[0] == 11 || components[0] == 12 }
+        var supported: Bool { tool != .pnpm || ManagedToolchain.supportedPnpmMajors.contains(components[0]) }
     }
 
     nonisolated struct ExactApproval: Hashable, Codable, Sendable {
@@ -69,6 +69,12 @@ actor ManagedToolchain {
         fileprivate(set) var selections: [Selection] = []
         fileprivate(set) var candidates: [Tool: [Pin]] = [:]
 
+        init(nodes: Set<Pin> = [], selections: [Selection] = [], candidates: [Tool: [Pin]] = [:]) {
+            self.nodes = nodes
+            self.selections = selections
+            self.candidates = candidates
+        }
+
         /// For managers, only credit a verified pairing with the selected Node.
         func proposal(for tool: Tool, on node: Pin? = nil, retainingDefault retained: Pin? = nil,
                       matching: (Pin) -> Bool) -> Pin? {
@@ -80,9 +86,15 @@ actor ManagedToolchain {
                     $0.components.lexicographicallyPrecedes($1.components)
                 }
             }
-            if let retained, retained.tool == tool, verified.contains(retained), matching(retained) { return retained }
+            if let retained, retained.tool == tool, retained.supported, verified.contains(retained), matching(retained) { return retained }
             return best(verified) ?? best(candidates[tool] ?? [])
         }
+    }
+
+    nonisolated static let supportedPnpmMajors: Set<UInt64> = [11, 12]
+
+    nonisolated static func supportsScriptName(_ name: String) -> Bool {
+        name.utf8.count <= 128 && name.range(of: #"\A[A-Za-z0-9_][A-Za-z0-9_.:@/-]{0,127}\z"#, options: .regularExpression) != nil
     }
 
     nonisolated enum Attention: LocalizedError {
@@ -581,7 +593,7 @@ actor ManagedToolchain {
     func runVerificationFixture(node: Pin, manager: Manager, registeredFolder: URL, script: String,
                                 timeout: TimeInterval) async throws -> ProvisioningProcessResult {
         guard timeout.isFinite, timeout > 0, registeredFolder.isFileURL, registeredFolder.path.hasPrefix("/"), !registeredFolder.path.contains("\0"),
-              script.range(of: #"\A[A-Za-z0-9_][A-Za-z0-9_.:@/-]{0,127}\z"#, options: .regularExpression) != nil else {
+              Self.supportsScriptName(script) else {
             throw Attention.workloadBlocked
         }
         var info = stat()
