@@ -6,7 +6,7 @@ Verify the existing Custom and Development Setup paths, then build and prove pri
 
 1. [Establish the baseline](#phase-1--establish-the-baseline)
 2. [Provision and prove private tools](#phase-2--provision-and-prove-private-tools)
-3. [Recognize projects and connect Guided Run](#phase-3--recognize-projects-and-connect-guided-run)
+3. [Suggest a run command when you add a project](#phase-3--suggest-a-run-command-when-you-add-a-project)
 4. [Add dependency approval and operation ownership](#phase-4--add-dependency-approval-and-operation-ownership)
 5. [Replace legacy setup and verify the app](#phase-5--replace-legacy-setup-and-verify-the-app)
 
@@ -116,7 +116,7 @@ Requirements / acceptance: R4/R9/R10/R11; AC8 (mandatory feasibility, not compos
 
 Evidence location: [evidence/step-2.4.md](evidence/step-2.4.md)
 
-## Phase 3 — Recognize projects and connect Guided Run
+## Phase 3 — Suggest a run command when you add a project
 
 **Do:** Add bounded detection, explicit Guided adoption, tool approval and managed Run on the verified backend.
 
