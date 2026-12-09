@@ -7,34 +7,69 @@ final class ProjectRunner: ObservableObject {
     @Published private(set) var states: [UUID: RunState] = [:]
     @Published private(set) var isTerminating = false
     @Published private(set) var isRecovering = true
+    private let journal: RunJournal
     private var supervisor: ProcessSupervisor!
     private var recoveryTask: Task<Void, Never>?
+    private var recoveredLeaseIDs: [UUID] = []
+    private var unresolvedEntries: [RunJournalEntry] = []
+    private var recoveredProjectIDs: Set<UUID> = []
+    @Published private(set) var recoveryIssue: String?
+    private var recoveryReadFailed = false
+    private var recoveryBlocked: Bool { recoveryReadFailed || unresolvedEntries.contains { $0.scope == nil } }
 
-    init(shellEnvironment: ShellEnvironment? = nil) {
-        self.supervisor = ProcessSupervisor(shellEnvironment: shellEnvironment) { [weak self] projectID, state in
+    init(shellEnvironment: ShellEnvironment? = nil, journal: RunJournal = .init(), prepareGuided: ProcessSupervisor.GuidedPreparation? = nil,
+         currentProject: (@MainActor (UUID) -> Project?)? = nil) {
+        self.journal = journal
+        self.supervisor = ProcessSupervisor(shellEnvironment: shellEnvironment, journal: journal, prepareGuided: prepareGuided, currentProject: currentProject) { [weak self] projectID, state in
             self?.states[projectID] = state
         }
     }
 
     func state(for projectID: UUID) -> RunState? { states[projectID] }
     var activeProjectIDs: Set<UUID> { supervisor.activeProjectIDs }
-    func canStart(projectID: UUID) -> Bool { !isTerminating && !isRecovering && supervisor.canStart(projectID: projectID) }
+    func canStart(projectID: UUID) -> Bool { !isTerminating && !isRecovering && !recoveryBlocked && !recoveredProjectIDs.contains(projectID) && supervisor.canStart(projectID: projectID) }
     func canStop(projectID: UUID) -> Bool { supervisor.canStop(projectID: projectID) }
-    func canRemove(projectID: UUID) -> Bool { !isTerminating && supervisor.canRemove(projectID: projectID) }
+    func canRemove(projectID: UUID) -> Bool { !isTerminating && !isRecovering && !recoveryBlocked && !recoveredProjectIDs.contains(projectID) && supervisor.canRemove(projectID: projectID) }
 
     func recoverStaleRuns() async {
-        guard isRecovering else { return }
         if let recoveryTask {
             await recoveryTask.value
             return
         }
-        let task = Task.detached(priority: .utility) {
-            RunJournal.recover()
+        // Recovery and live runs share the same journal. Never inspect or
+        // rewrite it from recovery while a supervised run can update it.
+        guard isRecovering || recoveryIssue != nil, supervisor.activeProjectIDs.isEmpty else { return }
+        isRecovering = true
+        let journal = self.journal
+        let retained = unresolvedEntries
+        let requireJournal = recoveryReadFailed
+        let task = Task {
+            let unresolved = await Task.detached(priority: .utility) {
+                journal.recover(retaining: retained, requireJournal: requireJournal)
+            }.value
+            recoveryReadFailed = unresolved == nil
+            if let unresolved {
+                for owner in recoveredLeaseIDs { supervisor.leases.release(owner: owner) }
+                recoveredLeaseIDs.removeAll()
+                recoveredProjectIDs.removeAll()
+                unresolvedEntries = unresolved
+                for entry in unresolved {
+                    if let scope = entry.scope {
+                        let owner = UUID()
+                        supervisor.leases.retainRecovered(scope, owner: owner)
+                        recoveredLeaseIDs.append(owner)
+                        if let id = UUID(uuidString: entry.projectID) { recoveredProjectIDs.insert(id) }
+                    }
+                }
+            }
+            recoveryIssue = recoveryBlocked || !unresolvedEntries.isEmpty
+                ? "A previous run could not be verified as stopped. Conflicting starts are blocked. Verify cleanup and retry Quit; do not discard the run record while any process may remain."
+                : nil
+            isRecovering = false
+            recoveryTask = nil
         }
         recoveryTask = task
         await task.value
-        recoveryTask = nil
-        isRecovering = false
     }
 
     func beginTermination() -> Bool {
@@ -47,7 +82,7 @@ final class ProjectRunner: ObservableObject {
 
     @discardableResult
     func start(project: Project) -> UUID? {
-        guard !isTerminating else { return nil }
+        guard !isTerminating, !isRecovering, !recoveryBlocked, !recoveredProjectIDs.contains(project.id) else { return nil }
         return supervisor.start(project: project)
     }
 
@@ -85,7 +120,11 @@ final class ProjectRunner: ObservableObject {
         )
     }
 
-    func stopAll() async -> Bool { await supervisor.stopAll() }
+    func stopAll() async -> Bool {
+        guard await supervisor.stopAll() else { return false }
+        await recoverStaleRuns()
+        return supervisor.activeProjectIDs.isEmpty && recoveryIssue == nil
+    }
 }
 
 enum ProjectRunnerError: LocalizedError, Sendable {

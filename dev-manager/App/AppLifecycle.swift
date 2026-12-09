@@ -30,16 +30,16 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
         managedStore?.beginTermination()
         Task { @MainActor [weak self, weak runner, weak loginCoordinator, managedStore] in
             let succeeded = await prepareForApplicationTermination(loginCoordinator: loginCoordinator, managedStore: managedStore) {
-                await runner?.recoverStaleRuns()
                 return await runner?.stopAll() ?? true
             }
             runner?.finishTermination(success: succeeded)
             self?.terminationRequested = false
             sender.reply(toApplicationShouldTerminate: succeeded)
-            if !succeeded, loginCoordinator?.cleanupUnconfirmed == true || managedStore?.hasUnconfirmedCleanup == true {
+            if !succeeded, loginCoordinator?.cleanupUnconfirmed == true || managedStore?.hasUnconfirmedCleanup == true || runner?.recoveryIssue != nil {
                 let alert = NSAlert()
                 alert.messageText = "Quit cancelled"
                 alert.informativeText = [
+                    runner?.recoveryIssue,
                     loginCoordinator?.cleanupUnconfirmed == true ? GitHubLoginCoordinator.cleanupMessage : nil,
                     managedStore?.hasUnconfirmedCleanup == true ? ManagedStoreError.unresolved.localizedDescription : nil,
                 ].compactMap { $0 }.joined(separator: "\n")

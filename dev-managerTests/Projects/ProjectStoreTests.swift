@@ -200,3 +200,54 @@ private func makeTemporaryDirectory() throws -> URL {
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
     return url
 }
+
+@Test("schema 1 stays Custom; Guided keeps the saved command and does not downgrade")
+@MainActor
+func guidedSettingsKeepCustomCommand() throws {
+    let root = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appendingPathComponent("settings.json")
+    let original = ProjectStore(settingsURL: url)
+    let first = try original.addProject(folderURL: root, command: "my custom command")
+    let second = try original.addProject(folderURL: root)
+    let v1 = try Data(contentsOf: url)
+    #expect(String(decoding: v1, as: UTF8.self).contains("\"schemaVersion\" : 1"))
+    let store = ProjectStore(settingsURL: url)
+    #expect(store.projects == [first, second])
+    #expect(try Data(contentsOf: url) == v1)
+
+    try store.selectGuidedScript("dev", for: first.id)
+    let guided = ProjectStore(settingsURL: url)
+    #expect(guided.projects.first?.guidedScript == "dev")
+    #expect(guided.projects.first?.command == first.command)
+    #expect(guided.projects.first?.id == first.id)
+    #expect(guided.projects.first?.folderPath == first.folderPath)
+    #expect(guided.projects.last == second)
+
+    let untouched = try Data(contentsOf: url)
+    #expect(throws: ProjectStoreError.self) { try original.updateCommand(for: first.id, command: "stale write") }
+    #expect(original.projects == [first, second])
+    #expect(try Data(contentsOf: url) == untouched)
+    try guided.updateCommand(for: first.id, command: first.command)
+    #expect(ProjectStore(settingsURL: url).projects == [first, second])
+    #expect(String(decoding: try Data(contentsOf: url), as: UTF8.self).contains("\"schemaVersion\" : 2"))
+}
+
+@Test("unsupported or ambiguous settings cannot be overwritten", arguments: [
+    "{\"schemaVersion\":3,\"projects\":[]}",
+    "{\"schemaVersion\":2,\"schemaVersion\":1,\"projects\":[]}",
+    #"{"schemaVersion":1,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":"pnpm dev","guidedScript":"dev"}]}"#,
+    #"{"schemaVersion":2,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":"pnpm dev","guidedScript":null}]}"#,
+])
+@MainActor
+func invalidGuidedSettingsAreProtected(json: String) throws {
+    let root = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appendingPathComponent("settings.json")
+    let bytes = Data(json.utf8)
+    try bytes.write(to: url)
+    let store = ProjectStore(settingsURL: url)
+    #expect(store.isReadOnly)
+    #expect(throws: ProjectStoreError.readOnly) { try store.addProject(folderURL: root) }
+    #expect(try Data(contentsOf: url) == bytes)
+}

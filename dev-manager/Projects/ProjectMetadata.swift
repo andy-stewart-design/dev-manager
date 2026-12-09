@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// Declarative inspection only. The selected URL is never replaced by a physical or workspace path.
-nonisolated struct ProjectMetadata: Sendable {
+nonisolated struct ProjectMetadata: Equatable, Sendable {
     struct Diagnostic: Error, Equatable, Sendable {
         enum Level: Equatable, Sendable { case warning, attention }
         let level: Level
@@ -14,7 +14,7 @@ nonisolated struct ProjectMetadata: Sendable {
         let source: String
     }
 
-    struct Scope: Sendable {
+    struct Scope: Equatable, Sendable {
         let folder: String
         let selectors: [Declaration]
         let engines: [ManagedToolchain.Tool: Declaration]
@@ -28,6 +28,8 @@ nonisolated struct ProjectMetadata: Sendable {
     let workspace: Scope?
     let membershipSources: [String]
     let scripts: [String]
+    let scriptBodies: [String: String]
+    let uncertainWorkspace: String?
     let diagnostics: [Diagnostic]
 }
 
@@ -43,21 +45,34 @@ nonisolated enum ProjectMetadataReader {
         var package: ProjectMetadata.Scope?
         var inherited: (scope: ProjectMetadata.Scope, sources: [String])?
         var names: [String] = []
+        var bodies: [String: String] = [:]
+        var uncertainWorkspace: String? = "/"
         do {
             let (paths, components) = try directories(for: folder)
+            do {
+                inherited = try workspace(in: paths, components: components)
+                uncertainWorkspace = nil
+            } catch {
+                // A broken nearer declaration doesn't rule out a common higher
+                // workspace. Take the whole nearest established repo boundary.
+                uncertainWorkspace = paths.first { directory in
+                    (try? directory.entry(".git", directoryAllowed: true)) != nil
+                }?.path ?? "/"
+                diagnostics.append(error as? ProjectMetadata.Diagnostic ?? problem("Workspace scope is unavailable."))
+            }
             let selected = paths[0]
             guard let manifest = try selected.manifest() else {
                 throw problem("No package.json in the selected folder; use Custom if this is not a Node package.")
             }
             recognized = true
             names = try scripts(in: manifest, source: selected.path + "/package.json", diagnostics: &diagnostics)
+            bodies = (manifest["scripts"] as? [String: Any] ?? [:]).compactMapValues { $0 as? String }
             package = try scope(selected, manifest: manifest)
-            inherited = try workspace(in: paths, components: components)
         } catch {
             diagnostics.append(error as? ProjectMetadata.Diagnostic ?? problem("Project metadata is unavailable."))
         }
         return .init(registeredFolder: folder, recognized: recognized, package: package, workspace: inherited?.scope,
-                     membershipSources: inherited?.sources ?? [], scripts: names, diagnostics: diagnostics)
+                     membershipSources: inherited?.sources ?? [], scripts: names, scriptBodies: bodies, uncertainWorkspace: uncertainWorkspace, diagnostics: diagnostics)
     }
 
     private static func problem(_ message: String) -> ProjectMetadata.Diagnostic { .init(level: .attention, message: message) }
@@ -170,7 +185,7 @@ nonisolated enum ProjectMetadataReader {
 
     // Foundation validates syntax first. Scan the size-limited bytes once, tracking
     // keys per open object. Only string tokens followed by a colon can be keys.
-    private static func rejectDuplicateKeys(in data: Data, source: String) throws {
+    static func rejectDuplicateKeys(in data: Data, source: String) throws {
         let bytes = Array(data)
         var objects: [Set<String>] = []
         var i = 0

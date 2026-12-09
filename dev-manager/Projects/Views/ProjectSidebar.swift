@@ -38,7 +38,7 @@ private struct ProjectRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(project.name)
                     .lineLimit(1)
-                Text(project.command)
+                Text(project.commandSummary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

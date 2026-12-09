@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import OSLog
 
-/// A deliberately small, warning-only journal for the one supported app instance.
+/// A deliberately small recovery journal for the one supported app instance.
 /// Concurrent app instances are unsupported; this is not a lock or an ownership marker.
 nonisolated struct RunJournalEntry: Codable, Sendable, Equatable {
     nonisolated struct ProcessStartTime: Codable, Sendable, Equatable {
@@ -14,9 +14,15 @@ nonisolated struct RunJournalEntry: Codable, Sendable, Equatable {
     let pid: Int32
     let pgid: Int32
     let OSprocessStartTime: ProcessStartTime
+    var scope: WorkspaceScope? = nil
+    var observedDescendantGroups: [Int32]? = nil
 }
 
-nonisolated enum RunJournal {
+nonisolated struct RunJournal: Sendable {
+    let url: URL
+
+    init(url: URL = Self.journalURL()) { self.url = url }
+
     private static let logger = Logger(subsystem: "design.andystew.dev-manager", category: "RunJournal")
 
     nonisolated static func journalURL(fileManager: FileManager = .default) -> URL {
@@ -25,20 +31,29 @@ nonisolated enum RunJournal {
             .appendingPathComponent("runs.json", isDirectory: false)
     }
 
-    nonisolated static func record(projectID: UUID, identity: ProcessIdentity) {
+    @discardableResult
+    func record(projectID: UUID, identity: ProcessIdentity, scope: WorkspaceScope? = nil) -> Bool {
         let entry = RunJournalEntry(
             projectID: projectID.uuidString,
             pid: identity.processID,
             pgid: identity.processGroupID,
-            OSprocessStartTime: identity.startTime
+            OSprocessStartTime: identity.startTime, scope: scope
         )
-        update { entries in
+        return update { entries in
             entries.removeAll { $0 == entry }
             entries.append(entry)
         }
     }
 
-    nonisolated static func remove(projectID: UUID, identity: ProcessIdentity) {
+    func recordUnconfirmed(projectID: UUID, scope: WorkspaceScope) -> Bool {
+        update { entries in
+            entries.append(.init(projectID: projectID.uuidString, pid: 0, pgid: 0,
+                                 OSprocessStartTime: .init(seconds: 0, microseconds: 0), scope: scope))
+        }
+    }
+
+    @discardableResult
+    func remove(projectID: UUID, identity: ProcessIdentity) -> Bool {
         update { entries in
             entries.removeAll {
                 $0.projectID == projectID.uuidString &&
@@ -49,217 +64,222 @@ nonisolated enum RunJournal {
     }
 
     /// Performs all recovery inspection and bounded signaling away from the main actor.
-    nonisolated static func recover() {
-        guard var entries = load() else { return }
-        var changed = false
-        var removedEntries: [RunJournalEntry] = []
-        for entry in entries {
-            switch inspect(entry) {
-            case .drop:
-                removedEntries.append(entry)
-                changed = true
-            case .leave:
-                continue
-            case .recover:
-                switch recover(entry) {
-                case .removed:
-                    removedEntries.append(entry)
-                    changed = true
-                case .leave:
-                    continue
+    func recover(retaining retained: [RunJournalEntry] = [], requireJournal: Bool = false) -> [RunJournalEntry]? {
+        guard var entries = load(requireJournal: requireJournal) else { return nil }
+        // A missing record is not evidence that a previously unresolved group
+        // disappeared. Recheck its recorded identity and every known group.
+        let loaded = entries
+        for entry in retained {
+            if let index = entries.firstIndex(where: {
+                $0.projectID == entry.projectID && $0.pid == entry.pid && $0.pgid == entry.pgid &&
+                    $0.OSprocessStartTime == entry.OSprocessStartTime && $0.scope == entry.scope
+            }) {
+                if let groups = entry.observedDescendantGroups {
+                    entries[index].observedDescendantGroups = Set(entries[index].observedDescendantGroups ?? [])
+                        .union(groups).sorted()
                 }
+            } else {
+                entries.append(entry)
             }
         }
-        if changed {
-            entries.removeAll { removedEntries.contains($0) }
-            save(entries)
+        if entries != loaded, !save(entries) { return nil }
+        for index in entries.indices.reversed() {
+            let entry = entries[index]
+            guard entry.pid > 0, entry.pid == entry.pgid else { continue }
+            switch identityMatches(entry) {
+            case .stale:
+                guard groupsGone(entry) else { continue }
+            case .ambiguous:
+                continue
+            case .match:
+                guard case let .groups(discovered) = discoverDescendantGroups(root: entry) else { continue }
+                let oldGroups = Set(entry.observedDescendantGroups ?? [])
+                let groups = oldGroups.union(discovered.map(\.pgid))
+                if groups != oldGroups {
+                    // Preserve observed groups if the root disappears during recovery.
+                    // These numbers are used only to block, never as signal authority.
+                    entries[index].observedDescendantGroups = groups.sorted()
+                    guard save(entries) else { return nil }
+                }
+                guard recover(entries[index], childGroups: discovered) else { continue }
+            }
+            entries.remove(at: index)
+            guard save(entries) else { return nil }
         }
-    }
-
-    private enum Inspection { case drop, leave, recover }
-    private enum RecoveryResult { case removed, leave }
-
-    private nonisolated static func inspect(_ entry: RunJournalEntry) -> Inspection {
-        guard entry.pid > 0, entry.pgid > 0 else { return .drop }
-        switch identityMatches(entry) {
-        case .match: return .recover
-        case .stale: return .drop
-        case .ambiguous: return .leave
-        }
+        return entries
     }
 
     private enum IdentityResult { case match, stale, ambiguous }
 
-    private nonisolated static func identityMatches(_ entry: RunJournalEntry) -> IdentityResult {
+    private func identityMatches(_ entry: RunJournalEntry) -> IdentityResult {
         var currentGroup: pid_t = 0
         var seconds: UInt64 = 0
         var micros: UInt32 = 0
         let result = dm_process_identity(entry.pid, &currentGroup, &seconds, &micros)
         guard result >= 0 else {
-            logger.warning("Could not inspect journal PID \(entry.pid): errno \(-result); leaving process alone")
+            Self.logger.warning("Could not inspect journal PID \(entry.pid): errno \(-result); leaving process alone")
             return .ambiguous
         }
         guard result == 1 else { return .stale }
         guard seconds == entry.OSprocessStartTime.seconds,
               micros == entry.OSprocessStartTime.microseconds else { return .stale }
         guard entry.pid == entry.pgid, currentGroup == entry.pgid else {
-            logger.warning("Journal PID \(entry.pid) is not leader of recorded PGID \(entry.pgid); leaving process alone")
+            Self.logger.warning("Journal PID \(entry.pid) is not leader of recorded PGID \(entry.pgid); leaving process alone")
             return .ambiguous
         }
         return .match
     }
 
-    private struct RecoveryGroup {
+    private struct RecoveryProcess {
         let pid: Int32
         let pgid: Int32
         let startTime: RunJournalEntry.ProcessStartTime
     }
 
-    private enum GroupDiscovery { case groups([RecoveryGroup]), failed }
+    private enum GroupDiscovery { case groups([RecoveryProcess]), failed }
 
-    private nonisolated static func recover(_ entry: RunJournalEntry) -> RecoveryResult {
-        // This orphan is not our direct child and intentionally never enters
-        // ProcessLauncher.stop()/waitpid cleanup. Discover its current descendant
-        // tree while the verified launcher root still preserves the ancestry.
-        let initialRoot = identityMatches(entry)
-        guard initialRoot == .match else {
-            return initialRoot == .ambiguous ? .leave : .removed
-        }
-        guard case let .groups(childGroups) = discoverDescendantGroups(rootPID: entry.pid, rootPGID: entry.pgid) else {
-            return .leave
-        }
+    private func recover(_ entry: RunJournalEntry, childGroups: [RecoveryProcess]) -> Bool {
+        // This orphan is not a direct child. Only a fresh full identity match
+        // permits signaling; disappearance of a leader alone is not cleanup.
         let beforeChildren = identityMatches(entry)
-        guard beforeChildren == .match else {
-            return beforeChildren == .ambiguous ? .leave : .removed
-        }
+        guard beforeChildren == .match else { return beforeChildren == .stale && groupsGone(entry) }
 
         // Recheck the root before child groups, then recheck every captured group
         // leader immediately before each signal. A failed child check is left alone.
         for group in childGroups {
-            guard groupIdentityMatches(group) else { continue }
+            guard processIdentityMatches(group) else { continue }
             guard kill(-group.pgid, SIGTERM) == 0 else {
                 if errno == ESRCH { continue }
-                logger.warning("Could not SIGTERM verified descendant group \(group.pgid): errno \(errno); leaving recovery incomplete")
-                return .leave
+                Self.logger.warning("Could not SIGTERM verified descendant group \(group.pgid): errno \(errno); leaving recovery incomplete")
+                return false
             }
         }
         let beforeRootTerm = identityMatches(entry)
         guard beforeRootTerm == .match else {
-            return beforeRootTerm == .ambiguous ? .leave : .removed
+            return beforeRootTerm == .stale && groupsGone(entry)
         }
         guard kill(-entry.pgid, SIGTERM) == 0 else {
-            if errno == ESRCH { return .removed }
-            logger.warning("Could not SIGTERM journal process group \(entry.pgid): errno \(errno); leaving it alone")
-            return .leave
+            if errno == ESRCH { return groupsGone(entry) }
+            Self.logger.warning("Could not SIGTERM journal process group \(entry.pgid): errno \(errno); leaving it alone")
+            return false
         }
 
         // Preserve the existing finite TERM(2s)/KILL(1s) recovery phases. The
         // launcher root remains the authoritative stale-record identity.
         sleep(2)
         for group in childGroups {
-            guard groupIdentityMatches(group) else { continue }
+            guard processIdentityMatches(group) else { continue }
             guard kill(-group.pgid, SIGKILL) == 0 else {
                 if errno == ESRCH { continue }
-                logger.warning("Could not SIGKILL verified descendant group \(group.pgid): errno \(errno); leaving recovery incomplete")
-                return .leave
+                Self.logger.warning("Could not SIGKILL verified descendant group \(group.pgid): errno \(errno); leaving recovery incomplete")
+                return false
             }
         }
         let beforeRootKill = identityMatches(entry)
         guard beforeRootKill == .match else {
-            return beforeRootKill == .ambiguous ? .leave : .removed
+            return beforeRootKill == .stale && groupsGone(entry)
         }
         guard kill(-entry.pgid, SIGKILL) == 0 else {
-            if errno == ESRCH { return .removed }
-            logger.warning("Could not SIGKILL journal process group \(entry.pgid): errno \(errno); leaving it alone")
-            return .leave
+            if errno == ESRCH { return groupsGone(entry) }
+            Self.logger.warning("Could not SIGKILL journal process group \(entry.pgid): errno \(errno); leaving it alone")
+            return false
         }
         sleep(1)
         switch identityMatches(entry) {
-        case .stale: return .removed
+        case .stale: return groupsGone(entry)
         case .match:
-            logger.warning("Journal process group \(entry.pgid) remains after SIGKILL; retaining record")
-            return .leave
-        case .ambiguous: return .leave
+            Self.logger.warning("Journal process group \(entry.pgid) remains after SIGKILL; retaining record")
+            return false
+        case .ambiguous: return false
         }
     }
 
-    private nonisolated static func discoverDescendantGroups(rootPID: Int32, rootPGID: Int32) -> GroupDiscovery {
-        var pending = [rootPID]
+    private func groupsGone(_ entry: RunJournalEntry) -> Bool {
+        ([entry.pgid] + (entry.observedDescendantGroups ?? [])).allSatisfy {
+            $0 > 0 && dm_group_has_non_zombie_members($0, -1) == 0
+        }
+    }
+
+    private func discoverDescendantGroups(root: RunJournalEntry) -> GroupDiscovery {
+        var pending = [RecoveryProcess(pid: root.pid, pgid: root.pgid, startTime: root.OSprocessStartTime)]
         var visited = Set<Int32>()
-        var groups = [Int32: RecoveryGroup]()
+        var groups = [RecoveryProcess]()
         let maximumDescendants = 4096
 
         while let parent = pending.popLast() {
-            guard visited.insert(parent).inserted else { continue }
+            guard visited.insert(parent.pid).inserted else { return .failed }
             if visited.count > maximumDescendants {
-                logger.warning("Journal descendant inspection exceeded its bounded process limit; leaving recovery alone")
+                Self.logger.warning("Journal descendant inspection exceeded its bounded process limit; leaving recovery alone")
                 return .failed
             }
+            // Bracket enumeration AND child identity capture with checks of the
+            // same parent instance; a reused PID cannot authorize the next level.
+            guard processIdentityMatches(parent) else { return .failed }
             var children = [pid_t](repeating: 0, count: 256)
             let result = children.withUnsafeMutableBufferPointer { buffer in
-                dm_process_children(parent, buffer.baseAddress, buffer.count)
+                dm_process_children(parent.pid, buffer.baseAddress, buffer.count)
             }
             guard result >= 0 else {
-                logger.warning("Could not inspect descendants of journal PID \(parent): errno \(-result); leaving recovery alone")
+                Self.logger.warning("Could not inspect descendants of journal PID \(parent.pid): errno \(-result); leaving recovery alone")
                 return .failed
             }
-            for child in children.prefix(Int(result)) where child > 0 {
+            for child in children.prefix(Int(result)) {
                 var currentGroup: pid_t = 0
                 var seconds: UInt64 = 0
                 var micros: UInt32 = 0
-                let identityResult = dm_process_identity(child, &currentGroup, &seconds, &micros)
-                if identityResult < 0 {
-                    logger.warning("Could not inspect journal descendant PID \(child): errno \(-identityResult); leaving recovery alone")
+                let identityResult = dm_child_process_identity(child, parent.pid, &currentGroup, &seconds, &micros)
+                guard identityResult == 1 else {
+                    Self.logger.warning("Could not verify journal descendant PID \(child): inspection result \(identityResult); leaving recovery alone")
                     return .failed
                 }
-                guard identityResult == 1 else { continue }
-                if child == currentGroup, currentGroup != rootPGID {
-                    groups[currentGroup] = RecoveryGroup(
-                        pid: child,
-                        pgid: currentGroup,
-                        startTime: RunJournalEntry.ProcessStartTime(seconds: seconds, microseconds: micros)
-                    )
+                let captured = RecoveryProcess(pid: child, pgid: currentGroup,
+                                               startTime: .init(seconds: seconds, microseconds: micros))
+                if child == currentGroup, currentGroup != root.pgid {
+                    groups.append(captured)
                 }
-                pending.append(child)
+                pending.append(captured)
             }
+            guard processIdentityMatches(parent) else { return .failed }
         }
-        return .groups(Array(groups.values))
+        return .groups(groups)
     }
 
-    private nonisolated static func groupIdentityMatches(_ group: RecoveryGroup) -> Bool {
+    private func processIdentityMatches(_ process: RecoveryProcess) -> Bool {
         var currentGroup: pid_t = 0
         var seconds: UInt64 = 0
         var micros: UInt32 = 0
-        let result = dm_process_identity(group.pid, &currentGroup, &seconds, &micros)
-        return result == 1 && currentGroup == group.pgid &&
-            seconds == group.startTime.seconds && micros == group.startTime.microseconds
+        let result = dm_process_identity(process.pid, &currentGroup, &seconds, &micros)
+        return result == 1 && currentGroup == process.pgid &&
+            seconds == process.startTime.seconds && micros == process.startTime.microseconds
     }
 
-    private nonisolated static func load() -> [RunJournalEntry]? {
-        let url = journalURL()
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+    private func load(requireJournal: Bool = false) -> [RunJournalEntry]? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return errno == ENOENT && !requireJournal ? [] : nil }
+        guard info.st_mode & S_IFMT == S_IFREG else { return nil }
         do {
             return try JSONDecoder().decode([RunJournalEntry].self, from: Data(contentsOf: url))
         } catch {
-            logger.error("Run journal could not be read; leaving it untouched: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Run journal could not be read; leaving it untouched: \(error.localizedDescription, privacy: .public)")
             return nil
         }
     }
 
-    private nonisolated static func update(_ change: (inout [RunJournalEntry]) -> Void) {
-        guard var entries = load() else { return }
+    private func update(_ change: (inout [RunJournalEntry]) -> Void) -> Bool {
+        guard var entries = load() else { return false }
         change(&entries)
-        save(entries)
+        return save(entries)
     }
 
-    private nonisolated static func save(_ entries: [RunJournalEntry]) {
+    private func save(_ entries: [RunJournalEntry]) -> Bool {
         do {
             let data = try JSONEncoder().encode(entries)
-            let url = journalURL()
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
+            return true
         } catch {
-            logger.error("Run journal write failed; project settings and processes were not changed: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Run journal write failed: \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 }

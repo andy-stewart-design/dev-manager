@@ -8,7 +8,7 @@
 
 static int inspect_process(pid_t process_id, pid_t *current_process_group_id,
                            uint64_t *start_seconds, uint32_t *start_microseconds,
-                           int permit_zombie) {
+                           int permit_zombie, pid_t expected_parent_id) {
     if (process_id <= 0 || !current_process_group_id || !start_seconds || !start_microseconds) {
         return -EINVAL;
     }
@@ -23,6 +23,10 @@ static int inspect_process(pid_t process_id, pid_t *current_process_group_id,
         return -inspection_errno;
     }
     if (size != (int)sizeof(info)) return -EIO;
+    if (expected_parent_id > 0 &&
+        (info.pbi_pid != (uint32_t)process_id || info.pbi_ppid != (uint32_t)expected_parent_id)) {
+        return -ESTALE;
+    }
     if (!permit_zombie && info.pbi_status == SZOMB) return 0;
     *current_process_group_id = (pid_t)info.pbi_pgid;
     *start_seconds = (uint64_t)info.pbi_start_tvsec;
@@ -33,13 +37,21 @@ static int inspect_process(pid_t process_id, pid_t *current_process_group_id,
 int dm_process_identity(pid_t process_id, pid_t *current_process_group_id,
                         uint64_t *start_seconds, uint32_t *start_microseconds) {
     return inspect_process(process_id, current_process_group_id, start_seconds,
-                           start_microseconds, 0);
+                           start_microseconds, 0, 0);
 }
 
 int dm_created_process_identity(pid_t process_id, pid_t *current_process_group_id,
                                 uint64_t *start_seconds, uint32_t *start_microseconds) {
     return inspect_process(process_id, current_process_group_id, start_seconds,
-                           start_microseconds, 1);
+                           start_microseconds, 1, 0);
+}
+
+int dm_child_process_identity(pid_t process_id, pid_t expected_parent_id,
+                              pid_t *current_process_group_id, uint64_t *start_seconds,
+                              uint32_t *start_microseconds) {
+    if (expected_parent_id <= 0) return -EINVAL;
+    return inspect_process(process_id, current_process_group_id, start_seconds,
+                           start_microseconds, 0, expected_parent_id);
 }
 
 int dm_process_children(pid_t parent_process_id, pid_t *children, size_t capacity) {

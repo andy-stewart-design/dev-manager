@@ -1,0 +1,170 @@
+import Foundation
+import Testing
+@testable import dev_manager
+
+@MainActor
+@Suite(.serialized)
+struct GuidedRunTests {
+    @Test func streamsLiteralInvocationFromRegisteredFolderAndQuits() async throws {
+        let (folder, project) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let launch = folder.appendingPathComponent("private-launch")
+        try FileManager.default.createDirectory(at: launch, withIntermediateDirectories: false)
+        let argument = "$(not-evaluated); *"
+        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { metadata, script in
+            #expect(script == "dev")
+            return .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/sh"), arguments: [
+                "-c", #"if read -r line; then exit 11; fi; /bin/pwd -P; printf '%s\n' "$1"; printf 'stderr-ok\n' >&2; exec /bin/sleep 30"#,
+                "fixture", argument
+            ], folder: metadata.registeredFolder, environment: [:]), launchDirectory: launch)
+        })
+        #expect(runner.start(project: project) == nil) // Can't bypass startup recovery.
+        await runner.recoverStaleRuns()
+        let run = try #require(runner.start(project: project))
+        #expect(runner.start(project: project) == nil)
+        try await until {
+            runner.state(for: project.id)?.logs.contains { $0.text.contains("stderr-ok") } == true
+        }
+        let live = try #require(runner.state(for: project.id))
+        #expect(live.phase == .running)
+        #expect(live.id == run)
+        #expect(live.logs.allSatisfy { $0.phase == .command })
+        #expect(live.logs.contains { $0.text.contains(argument) })
+        #expect(live.logs.contains { $0.text.contains(folder.resolvingSymlinksInPath().path) })
+        #expect(FileManager.default.fileExists(atPath: launch.path))
+        #expect(runner.beginTermination())
+        runner.stop(projectID: project.id)
+        #expect(await runner.stopAll())
+        #expect(runner.activeProjectIDs.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: launch.path))
+    }
+
+    @Test(arguments: ["script", "target", "cancel"])
+    func pendingRechecksInputsOrWaitsForCancelledPreparation(change: String) async throws {
+        let (folder, project) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let launch = folder.appendingPathComponent("private-launch")
+        try FileManager.default.createDirectory(at: launch, withIntermediateDirectories: false)
+        var resume: CheckedContinuation<Void, Never>?
+        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { metadata, _ in
+            await withCheckedContinuation { resume = $0 }
+            return .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/echo"), arguments: ["must not start"],
+                                           folder: metadata.registeredFolder, environment: [:]), launchDirectory: launch)
+        })
+        await runner.recoverStaleRuns()
+        _ = try #require(runner.start(project: project))
+        try await until { resume != nil }
+        let cancel = change == "cancel"
+        if cancel {
+            runner.stop(projectID: project.id)
+            #expect(runner.activeProjectIDs.contains(project.id))
+            #expect(runner.start(project: project) == nil)
+        } else if change == "target" {
+            // Keep the same declared script bytes but replace the registered directory.
+            let oldFolder = folder.appendingPathExtension("previous")
+            defer { try? FileManager.default.removeItem(at: oldFolder) }
+            try FileManager.default.moveItem(at: folder, to: oldFolder)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            try FileManager.default.copyItem(at: oldFolder.appendingPathComponent("package.json"),
+                                             to: folder.appendingPathComponent("package.json"))
+        } else {
+            // Keep the script name and declarations identical; only its body changed.
+            try Data(#"{"scripts":{"dev":"echo changed"}}"#.utf8).write(to: folder.appendingPathComponent("package.json"))
+        }
+        resume?.resume()
+        try await until { runner.activeProjectIDs.isEmpty }
+        #expect(runner.state(for: project.id)?.phase == (cancel ? .exited : .failed))
+        #expect(runner.state(for: project.id)?.processID == nil)
+        #expect(!FileManager.default.fileExists(atPath: launch.path))
+        #expect(await runner.stopAll())
+    }
+
+    @Test func stopAtSpawnHandoffKeepsOwnershipThroughFinalization() async throws {
+        let (folder, project) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let journal = RunJournal(url: folder.appendingPathComponent("runs.json"))
+        weak var owner: ProcessSupervisor?
+        var stopRequested = false
+        let supervisor = ProcessSupervisor(journal: journal, prepareGuided: { metadata, _ in
+            .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"],
+                                    folder: metadata.registeredFolder, environment: [:]), launchDirectory: nil)
+        }, stateHandler: { id, state in
+            if state.phase == .launching, state.processID != nil, !stopRequested {
+                stopRequested = true
+                owner?.stop(projectID: id)
+                #expect(owner?.canStart(projectID: id) == false)
+            }
+        })
+        owner = supervisor
+        _ = try #require(supervisor.start(project: project))
+        try await until { stopRequested }
+        #expect(await supervisor.stopAll())
+        #expect(supervisor.activeProjectIDs.isEmpty)
+        #expect(journal.recover()?.isEmpty == true)
+    }
+
+    @Test func earlyExitDoesNotUseShellReadinessOrRetry() async throws {
+        let (folder, project) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var preparations = 0
+        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { metadata, _ in
+            preparations += 1
+            return .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/sh"),
+                                           arguments: ["-c", "printf 'early stderr\\n' >&2; exit 7"],
+                                           folder: metadata.registeredFolder, environment: [:]), launchDirectory: nil)
+        })
+        await runner.recoverStaleRuns()
+        _ = try #require(runner.start(project: project))
+        try await until { runner.activeProjectIDs.isEmpty }
+        let state = try #require(runner.state(for: project.id))
+        #expect(state.phase == .failed)
+        #expect(state.message?.contains("status 7") == true)
+        #expect(state.logs.contains { $0.stream == .stderr && $0.phase == .command && $0.text.contains("early stderr") })
+        #expect(preparations == 1)
+    }
+
+    @Test func missingManagedStoreDoesNotInstallOrFallBackAndCustomCanStillRun() async throws {
+        let (folder, project) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let tools = ManagedToolchain(root: folder.appendingPathComponent("missing-tools"), verifiedProvider: { nil }, run: { _, _ in
+            Issue.record("Run must not invoke an unverified provider or a workload")
+            return .init(succeeded: false, stdout: "", stderr: "", terminationStatus: -1, timedOut: false)
+        })
+        let mise = PrivateMiseProvisioning(root: folder.appendingPathComponent("missing-mise"), download: { _, _ in
+            Issue.record("Run must not acquire a provider")
+        })
+        let managed = ManagedStoreOperations(mise: mise, tools: tools)
+        let shell = ShellEnvironment(shellURL: URL(fileURLWithPath: "/bin/zsh"), environment: ["ZDOTDIR": folder.path])
+        let runner = ProjectRunner(shellEnvironment: shell, journal: RunJournal(url: folder.appendingPathComponent("runs.json")),
+                                   prepareGuided: { try await managed.prepareGuided($0, script: $1) })
+        await runner.recoverStaleRuns()
+        _ = try #require(runner.start(project: project))
+        try await until { runner.activeProjectIDs.isEmpty }
+        #expect(runner.state(for: project.id)?.phase == .failed)
+        #expect(runner.state(for: project.id)?.processID == nil)
+        #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("missing-tools").path))
+        // No supported metadata (nor mise) is required for the explicit Custom path.
+        try Data("invalid metadata".utf8).write(to: folder.appendingPathComponent("package.json"))
+        var custom = project
+        custom.guidedScript = nil
+        custom.command = "printf 'custom-ok\\n'"
+        _ = try #require(runner.start(project: custom))
+        try await until { runner.activeProjectIDs.isEmpty }
+        #expect(runner.state(for: project.id)?.logs.contains { $0.text.contains("custom-ok") } == true)
+    }
+
+    private func fixture() throws -> (URL, Project) {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data(#"{"scripts":{"dev":"echo original"}}"#.utf8).write(to: folder.appendingPathComponent("package.json"))
+        var project = try Project(folderURL: folder, command: "/usr/bin/false")
+        project.guidedScript = "dev"
+        return (folder, project)
+    }
+
+    private func until(_ check: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !check(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(check())
+    }
+}

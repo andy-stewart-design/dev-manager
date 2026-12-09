@@ -6,7 +6,7 @@ nonisolated struct SpawnedProcess: Sendable {
     let processGroupID: Int32
     let stdout: FileHandle
     let stderr: FileHandle
-    let ready: FileHandle
+    let ready: FileHandle?
     let startTime: RunJournalEntry.ProcessStartTime
 }
 
@@ -55,180 +55,150 @@ enum ReadyResult: Sendable {
 enum ProcessLauncher {
     private nonisolated static let minimumDescriptor = Int32(3)
 
-    nonisolated static func spawn(
-        shell: ShellEnvironment,
-        folder: URL,
-        command: String
-    ) throws -> SpawnedProcess {
-        let stdoutPipe = try makePipe()
-        var stderrPipe: (read: Int32, write: Int32)?
-        var readyPipe: (read: Int32, write: Int32)?
-        do {
-            stderrPipe = try makePipe()
-            readyPipe = try makePipe()
-        } catch {
-            close(stdoutPipe.read); close(stdoutPipe.write)
-            if let stderrPipe { close(stderrPipe.read); close(stderrPipe.write) }
-            throw error
-        }
-        let stderr = stderrPipe!
-        let ready = readyPipe!
+    nonisolated static func spawn(shell: ShellEnvironment, folder: URL, command: String,
+                                  target: WorkspaceScope.Directory.Identity? = nil) throws -> SpawnedProcess {
+        try spawn(folder: folder, executable: shell.shellURL, environment: shell.environment,
+                  customCommand: command, arguments: [], target: target)
+    }
 
-        let stdinFD: Int32
-        let openedStdin = open("/dev/null", O_RDONLY)
-        if openedStdin >= 0 {
-            do {
-                stdinFD = try normalizeDescriptor(openedStdin)
-            } catch {
-                close(stdoutPipe.read); close(stdoutPipe.write)
-                close(stderr.read); close(stderr.write); close(ready.read); close(ready.write)
-                throw error
-            }
-        } else {
-            close(stdoutPipe.read); close(stdoutPipe.write)
-            close(stderr.read); close(stderr.write); close(ready.read); close(ready.write)
-            throw ProcessLauncherError.pipeFailed("/dev/null: \(String(cString: strerror(errno)))")
-        }
+    nonisolated static func spawn(_ invocation: StructuredInvocation,
+                                  target: WorkspaceScope.Directory.Identity? = nil) throws -> SpawnedProcess {
+        guard invocation.isValid else { throw ProcessLauncherError.spawnFailed("invalid structured invocation") }
+        return try spawn(folder: invocation.folder, executable: invocation.executable,
+                         environment: invocation.environment, customCommand: nil, arguments: invocation.arguments,
+                         target: target)
+    }
 
-        // The pipe ends use CLOEXEC for ordinary descriptor hygiene. Readiness is
-        // deliberately different: give the child an explicit dup2 target above every
-        // source descriptor. This avoids source/stdio aliasing and makes the one
-        // private handshake descriptor inherited only by this spawn action.
-        let maximumSourceDescriptor = max(stdinFD, stdoutPipe.read, stdoutPipe.write, stderr.read, stderr.write, ready.read, ready.write)
-        let handshakeSource = fcntl(ready.write, F_DUPFD_CLOEXEC, maximumSourceDescriptor + 1)
-        guard handshakeSource >= 0 else {
-            close(stdinFD); close(stdoutPipe.read); close(stdoutPipe.write)
-            close(stderr.read); close(stderr.write); close(ready.read); close(ready.write)
-            throw ProcessLauncherError.spawnFailed("could not reserve readiness descriptor: \(String(cString: strerror(errno)))")
+    private nonisolated static func spawn(folder: URL, executable: URL, environment: [String: String],
+                                         customCommand: String?, arguments literalArguments: [String],
+                                         target: WorkspaceScope.Directory.Identity?) throws -> SpawnedProcess {
+        var transferReaders = false
+        let stdout = try makePipe()
+        defer { close(stdout.write); if !transferReaders { close(stdout.read) } }
+        let stderr = try makePipe()
+        defer { close(stderr.write); if !transferReaders { close(stderr.read) } }
+        let ready = try customCommand.map { _ in try makePipe() }
+        defer { if let ready { close(ready.write); if !transferReaders { close(ready.read) } } }
+
+        let openedStdin = open("/dev/null", O_RDONLY | O_CLOEXEC)
+        guard openedStdin >= 0 else { throw ProcessLauncherError.pipeFailed("/dev/null: \(String(cString: strerror(errno)))") }
+        let stdin = try normalizeDescriptor(openedStdin)
+        defer { close(stdin) }
+
+        var folderFD: Int32 = -1
+        defer { if folderFD >= 0 { close(folderFD) } }
+        if let target {
+            let openedFolder = open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard openedFolder >= 0 else { throw WorkspaceLeaseError.changed }
+            folderFD = try normalizeDescriptor(openedFolder)
+            var info = stat()
+            guard fstat(folderFD, &info) == 0,
+                  info.st_dev == target.device, info.st_ino == target.inode else { throw WorkspaceLeaseError.changed }
         }
-        let handshakeFD = handshakeSource + 1
 
         var actions = posix_spawn_file_actions_t(nil as OpaquePointer?)
         var attributes = posix_spawnattr_t(nil as OpaquePointer?)
         guard posix_spawn_file_actions_init(&actions) == 0 else {
-            close(stdinFD); close(stdoutPipe.read); close(stdoutPipe.write)
-            close(stderr.read); close(stderr.write); close(ready.read); close(ready.write); close(handshakeSource)
             throw ProcessLauncherError.spawnFailed("could not initialize file actions")
         }
+        defer { posix_spawn_file_actions_destroy(&actions) }
         guard posix_spawnattr_init(&attributes) == 0 else {
-            posix_spawn_file_actions_destroy(&actions)
-            close(stdinFD); close(stdoutPipe.read); close(stdoutPipe.write)
-            close(stderr.read); close(stderr.write); close(ready.read); close(ready.write); close(handshakeSource)
             throw ProcessLauncherError.spawnFailed("could not initialize spawn attributes")
         }
-        defer {
-            posix_spawn_file_actions_destroy(&actions)
-            posix_spawnattr_destroy(&attributes)
-        }
+        defer { posix_spawnattr_destroy(&attributes) }
 
-        func closeCreatedDescriptors() {
-            close(stdinFD)
-            close(stdoutPipe.read); close(stdoutPipe.write)
-            close(stderr.read); close(stderr.write)
-            close(ready.read); close(ready.write); close(handshakeSource)
-        }
-
-        // Start closed by default: only the explicit dup2 targets below survive.
-        // POSIX dup2 actions clear close-on-exec on stdin/stdout/stderr and the
-        // private readiness target, while every unrelated parent descriptor stays closed.
         let groupFlags = Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK)
         guard posix_spawnattr_setflags(&attributes, groupFlags) == 0,
               posix_spawnattr_setpgroup(&attributes, 0) == 0 else {
-            closeCreatedDescriptors()
             throw ProcessLauncherError.spawnFailed("could not configure process-group ownership")
         }
-
         var defaultSignals = sigset_t()
         sigfillset(&defaultSignals)
         var emptyMask = sigset_t()
         sigemptyset(&emptyMask)
         guard posix_spawnattr_setsigdefault(&attributes, &defaultSignals) == 0,
               posix_spawnattr_setsigmask(&attributes, &emptyMask) == 0 else {
-            closeCreatedDescriptors()
             throw ProcessLauncherError.spawnFailed("could not reset inherited signal state")
         }
 
-        // All source descriptors are normalized above 2. Add dup actions before their
-        // close actions; this remains correct even if the caller itself has sparse fds.
-        guard posix_spawn_file_actions_addchdir_np(&actions, folder.path) == 0,
-              posix_spawn_file_actions_adddup2(&actions, stdinFD, STDIN_FILENO) == 0,
-              posix_spawn_file_actions_adddup2(&actions, stdoutPipe.write, STDOUT_FILENO) == 0,
-              posix_spawn_file_actions_adddup2(&actions, stderr.write, STDERR_FILENO) == 0,
-              posix_spawn_file_actions_adddup2(&actions, handshakeSource, handshakeFD) == 0,
-              posix_spawn_file_actions_addclose(&actions, stdinFD) == 0,
-              posix_spawn_file_actions_addclose(&actions, stdoutPipe.read) == 0,
-              posix_spawn_file_actions_addclose(&actions, stderr.read) == 0,
-              posix_spawn_file_actions_addclose(&actions, ready.read) == 0,
-              posix_spawn_file_actions_addclose(&actions, stdoutPipe.write) == 0,
-              posix_spawn_file_actions_addclose(&actions, stderr.write) == 0,
-              posix_spawn_file_actions_addclose(&actions, handshakeSource) == 0 else {
-            closeCreatedDescriptors()
+        let chdirResult: Int32
+        if folderFD < 0 {
+            chdirResult = posix_spawn_file_actions_addchdir_np(&actions, folder.path)
+        } else if #available(macOS 26, *) {
+            chdirResult = posix_spawn_file_actions_addfchdir(&actions, folderFD)
+        } else {
+            chdirResult = posix_spawn_file_actions_addfchdir_np(&actions, folderFD)
+        }
+        guard chdirResult == 0,
+              posix_spawn_file_actions_adddup2(&actions, stdin, STDIN_FILENO) == 0,
+              posix_spawn_file_actions_adddup2(&actions, stdout.write, STDOUT_FILENO) == 0,
+              posix_spawn_file_actions_adddup2(&actions, stderr.write, STDERR_FILENO) == 0 else {
             throw ProcessLauncherError.spawnFailed("could not configure the project directory or output streams")
         }
 
-        // Readiness is a private inherited pipe, not a line in either user-visible log.
-        // The command itself is positional ($1), so startup files cannot replace an
-        // environment variable and change what this invocation evaluates.
-        // zsh requires parameter-based redirection for multi-digit descriptors.
-        let script = "setopt no_monitor; print -nu \(handshakeFD) -- READY; _dev_manager_ready_fd=\(handshakeFD); exec {_dev_manager_ready_fd}>&-; unset _dev_manager_ready_fd; eval -- \"$1\""
-        let arguments = [shell.shellURL.path, "-l", "-i", "-c", script, "--", command]
+        var handshakeSource: Int32 = -1
+        defer { if handshakeSource >= 0 { close(handshakeSource) } }
+        let arguments: [String]
+        if let customCommand, let ready {
+            // Give only Custom zsh a private inherited readiness descriptor.
+            let maximum = max(stdin, folderFD, stdout.read, stdout.write, stderr.read, stderr.write, ready.read, ready.write)
+            handshakeSource = fcntl(ready.write, F_DUPFD_CLOEXEC, maximum + 1)
+            let fd = handshakeSource + 1
+            guard handshakeSource >= 0, posix_spawn_file_actions_adddup2(&actions, handshakeSource, fd) == 0 else {
+                throw ProcessLauncherError.spawnFailed("could not reserve shell readiness descriptor")
+            }
+            // Keep the command positional: startup files cannot replace it via the environment.
+            let script = "setopt no_monitor; print -nu \(fd) -- READY; _dev_manager_ready_fd=\(fd); exec {_dev_manager_ready_fd}>&-; unset _dev_manager_ready_fd; eval -- \"$1\""
+            arguments = [executable.path, "-l", "-i", "-c", script, "--", customCommand]
+        } else {
+            arguments = [executable.path] + literalArguments
+        }
+        let sources = [stdin, folderFD, stdout.read, stdout.write, stderr.read, stderr.write,
+                       ready?.read ?? -1, ready?.write ?? -1, handshakeSource]
+        for fd in sources where fd >= 0 {
+            guard posix_spawn_file_actions_addclose(&actions, fd) == 0 else {
+                throw ProcessLauncherError.spawnFailed("could not close a private launch descriptor")
+            }
+        }
         var argv = arguments.map { strdup($0) }
+        var envp = environment.map { strdup("\($0.key)=\($0.value)") }
+        defer {
+            argv.compactMap { $0 }.forEach { free($0) }
+            envp.compactMap { $0 }.forEach { free($0) }
+        }
+        guard argv.allSatisfy({ $0 != nil }), envp.allSatisfy({ $0 != nil }) else {
+            throw ProcessLauncherError.spawnFailed("could not allocate launch arguments")
+        }
         argv.append(nil)
-        defer { argv.compactMap { $0 }.forEach { free($0) } }
-
-        let environmentValues = shell.environment
-        var envp = environmentValues.map { strdup("\($0.key)=\($0.value)") }
         envp.append(nil)
-        defer { envp.compactMap { $0 }.forEach { free($0) } }
 
         var child: pid_t = 0
         let result = argv.withUnsafeMutableBufferPointer { argvBuffer in
             envp.withUnsafeMutableBufferPointer { envBuffer in
-                posix_spawn(&child, shell.shellURL.path, &actions, &attributes, argvBuffer.baseAddress, envBuffer.baseAddress)
+                posix_spawn(&child, executable.path, &actions, &attributes, argvBuffer.baseAddress, envBuffer.baseAddress)
             }
         }
-
-        close(stdinFD)
-        close(stdoutPipe.write)
-        close(stderr.write)
-        close(ready.write)
-        close(handshakeSource)
-        guard result == 0 else {
-            close(stdoutPipe.read); close(stderr.read); close(ready.read)
-            throw ProcessLauncherError.spawnFailed(String(cString: strerror(result)))
-        }
-
-        // Never signal a group observed after a failed ownership check. The child PID
-        // is still ours and unreaped here, so direct cleanup cannot target a reused PID.
-        let observedGroup = getpgid(child)
-        guard observedGroup == child else {
-            _ = terminateAndReapCreatedChild(child)
-            close(stdoutPipe.read); close(stderr.read); close(ready.read)
-            if observedGroup > 0 {
-                throw ProcessLauncherError.processGroupUnavailable
-            }
-            throw ProcessLauncherError.ownershipObservationFailed("the created launcher exited before its process group could be verified")
-        }
+        guard result == 0 else { throw ProcessLauncherError.spawnFailed(String(cString: strerror(result))) }
 
         var currentGroup: pid_t = 0
         var startSeconds: UInt64 = 0
         var startMicros: UInt32 = 0
-        // The child remains unreaped until normal supervision observes and reaps it.
-        // Permit SZOMB here so a fast command still returns its pipes and exit status;
-        // all recovery/stop readers continue to reject zombies.
+        // Keep the direct child unreaped through cleanup. Accept a zombie here so
+        // a fast script still hands its output and real exit status to supervision.
         guard dm_created_process_identity(child, &currentGroup, &startSeconds, &startMicros) == 1,
               currentGroup == child else {
+            // Only this unreaped child can be signaled without the full identity.
             _ = terminateAndReapCreatedChild(child)
-            close(stdoutPipe.read); close(stderr.read); close(ready.read)
-            throw ProcessLauncherError.ownershipObservationFailed("the created launcher start identity could not be read")
+            throw ProcessLauncherError.ownershipObservationFailed("the created launcher process-group identity could not be verified")
         }
 
+        transferReaders = true
         return SpawnedProcess(
             processID: child,
             processGroupID: child,
-            stdout: FileHandle(fileDescriptor: stdoutPipe.read, closeOnDealloc: true),
+            stdout: FileHandle(fileDescriptor: stdout.read, closeOnDealloc: true),
             stderr: FileHandle(fileDescriptor: stderr.read, closeOnDealloc: true),
-            ready: FileHandle(fileDescriptor: ready.read, closeOnDealloc: true),
+            ready: ready.map { FileHandle(fileDescriptor: $0.read, closeOnDealloc: true) },
             startTime: RunJournalEntry.ProcessStartTime(seconds: startSeconds, microseconds: startMicros)
         )
     }
@@ -273,7 +243,10 @@ enum ProcessLauncher {
             return StopResult(groupGone: false, exit: nil, error: error)
         }
         let leaderExited = hasObservedExit(processID: identity.processID)
-        guard stopGroup(groupID: groupID, leaderID: leaderExited ? identity.processID : -1) else {
+        guard leaderExited || matches(identity) || hasObservedExit(processID: identity.processID) else {
+            return StopResult(groupGone: false, exit: nil, error: "The owned launcher identity no longer matches; no signal was sent.")
+        }
+        guard stopGroup(identity: identity, leaderID: leaderExited ? identity.processID : -1) else {
             return StopResult(groupGone: false, exit: nil, error: "Owned process group \(groupID) did not disappear after the finite SIGINT/SIGTERM/SIGKILL escalation. Ownership is retained; no unrelated process was signaled.")
         }
         guard let exit = reap(processID: identity.processID) else {
@@ -359,11 +332,12 @@ enum ProcessLauncher {
         dm_group_has_non_zombie_members(groupID, leaderID) != 0
     }
 
-    private nonisolated static func stopGroup(groupID: Int32, leaderID: Int32) -> Bool {
+    private nonisolated static func stopGroup(identity: ProcessIdentity, leaderID: Int32) -> Bool {
+        let groupID = identity.processGroupID
         if hasNonZombieMembers(groupID: groupID, leaderID: leaderID) {
-            if send(signal: SIGINT, to: groupID, leaderID: leaderID), waitUntilGone(groupID: groupID, leaderID: leaderID, timeout: 3.0) == false {
-                if send(signal: SIGTERM, to: groupID, leaderID: leaderID), waitUntilGone(groupID: groupID, leaderID: leaderID, timeout: 2.0) == false {
-                    if send(signal: SIGKILL, to: groupID, leaderID: leaderID), waitUntilGone(groupID: groupID, leaderID: leaderID, timeout: 1.0) == false {
+            if send(signal: SIGINT, to: identity, leaderID: leaderID), waitUntilGone(groupID: groupID, leaderID: leaderID, timeout: 3.0) == false {
+                if send(signal: SIGTERM, to: identity, leaderID: leaderID), waitUntilGone(groupID: groupID, leaderID: leaderID, timeout: 2.0) == false {
+                    if send(signal: SIGKILL, to: identity, leaderID: leaderID), waitUntilGone(groupID: groupID, leaderID: leaderID, timeout: 1.0) == false {
                         return false
                     }
                 }
@@ -372,9 +346,24 @@ enum ProcessLauncher {
         return !hasNonZombieMembers(groupID: groupID, leaderID: leaderID)
     }
 
-    private nonisolated static func send(signal: Int32, to groupID: Int32, leaderID: Int32) -> Bool {
-        guard hasNonZombieMembers(groupID: groupID, leaderID: leaderID) else { return true }
+    private nonisolated static func send(signal: Int32, to identity: ProcessIdentity, leaderID: Int32) -> Bool {
+        let groupID = identity.processGroupID
+        let members = dm_group_has_non_zombie_members(groupID, leaderID)
+        if members == 0 { return true }
+        // macOS can stop exposing a zombie's start time. A WNOWAIT observation
+        // proves this is still our unreaped direct child, reserving its already
+        // verified group ID. A live leader instead needs the full identity match.
+        guard members > 0, matches(identity) || hasObservedExit(processID: identity.processID) else { return false }
         return kill(-groupID, signal) == 0 || errno == ESRCH
+    }
+
+    private nonisolated static func matches(_ identity: ProcessIdentity) -> Bool {
+        var observedGroup: pid_t = 0
+        var seconds: UInt64 = 0
+        var micros: UInt32 = 0
+        return identity.processGroupID == identity.processID &&
+            dm_created_process_identity(identity.processID, &observedGroup, &seconds, &micros) == 1 &&
+            observedGroup == identity.processGroupID && seconds == identity.startTime.seconds && micros == identity.startTime.microseconds
     }
 
     private nonisolated static func waitUntilGone(groupID: Int32, leaderID: Int32, timeout: TimeInterval) -> Bool {

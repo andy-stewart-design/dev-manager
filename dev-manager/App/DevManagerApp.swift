@@ -2,8 +2,8 @@ import SwiftUI
 
 @main
 struct dev_managerApp: App {
-    @StateObject private var projectStore = ProjectStore()
-    @StateObject private var projectRunner = ProjectRunner()
+    @StateObject private var projectStore: ProjectStore
+    @StateObject private var projectRunner: ProjectRunner
     @StateObject private var loginCoordinator = GitHubLoginCoordinator()
     @NSApplicationDelegateAdaptor(AppLifecycleDelegate.self) private var lifecycle
 
@@ -12,6 +12,8 @@ struct dev_managerApp: App {
     private let managedStoreIssue: String?
 
     init() {
+        let projects = ProjectStore()
+        _projectStore = StateObject(wrappedValue: projects)
         do {
             managedStore = try ManagedStoreOperations.production()
             managedStoreIssue = nil
@@ -19,6 +21,11 @@ struct dev_managerApp: App {
             managedStore = nil
             managedStoreIssue = error.localizedDescription
         }
+        let store = managedStore
+        _projectRunner = StateObject(wrappedValue: ProjectRunner(prepareGuided: { metadata, script in
+            guard let store else { throw ManagedStoreError.unresolved }
+            return try await store.prepareGuided(metadata, script: script)
+        }, currentProject: { id in projects.currentProjectForLaunch(id) }))
     }
 
     var body: some Scene {

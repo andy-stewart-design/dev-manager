@@ -22,7 +22,7 @@ struct ProjectSettingsSheet: View {
     }
 
     private var hasCommandChanges: Bool {
-        commandDraft != project.command
+        commandDraft != project.command || project.guidedScript != nil
     }
 
     private var canSave: Bool {
@@ -80,6 +80,12 @@ struct ProjectSettingsSheet: View {
                 }
 
                 Section("Development Command") {
+                    if let script = project.guidedScript {
+                        LabeledContent("Run mode", value: "Guided: \(script)")
+                        Text("Saving this command switches to Custom for the next run.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     LabeledContent {
                         TextField("Command", text: $commandDraft)
                             .labelsHidden()
@@ -143,7 +149,7 @@ struct ProjectSettingsSheet: View {
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
-                Button("Save", action: saveCommand)
+                Button(project.guidedScript == nil ? "Save" : "Switch to Custom", action: saveCommand)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSave)
             }

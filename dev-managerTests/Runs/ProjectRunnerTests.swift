@@ -24,7 +24,8 @@ func realRunCapturesOutputAndBlocksDuplicateStart() async throws {
     #expect(stdout.contains("stdout-ok"))
     #expect(stderr.contains("stderr-ok"))
 
-    let runner = ProjectRunner(shellEnvironment: shell)
+    let runner = ProjectRunner(shellEnvironment: shell, journal: RunJournal(url: root.appendingPathComponent("runs.json")))
+    await runner.recoverStaleRuns()
     _ = runner.start(project: project)
     #expect(runner.start(project: project) == nil)
     _ = await runner.stopAll()
@@ -65,13 +66,80 @@ func concurrentStopRequestsShareOneCleanupBarrier() async throws {
     let root = try makeRunnerTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, command: "sleep 30")
-    let runner = ProjectRunner(shellEnvironment: try makeTestShell(in: root))
+    let runner = ProjectRunner(shellEnvironment: try makeTestShell(in: root), journal: RunJournal(url: root.appendingPathComponent("runs.json")))
 
+    await runner.recoverStaleRuns()
     _ = runner.start(project: project)
     runner.stop(projectID: project.id)
     runner.stop(projectID: project.id)
     #expect(await runner.stopAll())
     #expect(!runner.activeProjectIDs.contains(project.id))
+}
+
+@Test("Custom launch stops rather than retaining an unrecorded process")
+@MainActor
+func customJournalWriteFailureStopsRun() async throws {
+    let root = try makeRunnerTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let project = try makeProject(in: root, command: "sleep 30")
+    let journalFolder = root.appendingPathComponent("journal")
+    let journal = RunJournal(url: journalFolder.appendingPathComponent("runs.json"))
+    let runner = ProjectRunner(shellEnvironment: try makeTestShell(in: root), journal: journal)
+    await runner.recoverStaleRuns()
+    // Journal lookup still sees ENOENT, but saving cannot create the parent
+    // directory over a dangling link. No permissions assumptions are needed.
+    try FileManager.default.createSymbolicLink(at: journalFolder, withDestinationURL: root.appendingPathComponent("absent"))
+    try #require(journal.recover()?.isEmpty == true)
+    #expect(runner.start(project: project) != nil)
+    for _ in 0..<120 where runner.activeProjectIDs.contains(project.id) {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    let state = runner.state(for: project.id)
+    #expect(state?.phase == .failed)
+    #expect(state?.message?.contains("process ownership could not be recorded") == true)
+    #expect(runner.canStart(projectID: project.id))
+    #expect(await runner.stopAll())
+}
+
+@Test("Child identity requires the expected parent")
+func childIdentityRequiresExpectedParent() {
+    let pid = getpid()
+    var group: pid_t = 0
+    var seconds: UInt64 = 0
+    var micros: UInt32 = 0
+    #expect(dm_child_process_identity(pid, getppid(), &group, &seconds, &micros) == 1)
+    #expect(group == getpgrp())
+    #expect(seconds > 0)
+    #expect(dm_child_process_identity(pid, pid, &group, &seconds, &micros) == -ESTALE)
+}
+
+@Test("Quit rechecks startup recovery without trusting a discarded record")
+@MainActor
+func quitRechecksStartupRecovery() async throws {
+    let root = try makeRunnerTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let project = try makeProject(in: root, command: "sleep 30")
+    let shell = try makeTestShell(in: root)
+    let fixture = try ProcessLauncher.spawn(shell: shell, folder: project.folderURL, command: project.command)
+    let identity = ProcessIdentity(processID: fixture.processID, processGroupID: fixture.processGroupID, startTime: fixture.startTime)
+    defer { _ = ProcessLauncher.stop(identity: identity) }
+    let staleIdentity = ProcessIdentity(processID: identity.processID, processGroupID: identity.processGroupID,
+                                        startTime: .init(seconds: 0, microseconds: 0))
+    let journal = RunJournal(url: root.appendingPathComponent("runs.json"))
+    let scope = try WorkspaceScope(folder: project.folderURL, metadata: ProjectMetadataReader.inspect(project.folderURL))
+    try #require(journal.record(projectID: project.id, identity: staleIdentity, scope: scope))
+    let runner = ProjectRunner(shellEnvironment: shell, journal: journal)
+    await runner.recoverStaleRuns()
+    #expect(runner.recoveryIssue != nil)
+    #expect(!runner.canStart(projectID: project.id))
+    try FileManager.default.removeItem(at: journal.url)
+    #expect(!(await runner.stopAll()))
+    #expect(kill(identity.processID, 0) == 0)
+
+    #expect(await Task.detached { ProcessLauncher.stop(identity: identity) }.value.groupGone)
+    #expect(await runner.stopAll())
+    #expect(runner.recoveryIssue == nil)
+    #expect(runner.canStart(projectID: project.id))
 }
 
 @Test("high-rate short lines stay bounded")
@@ -80,8 +148,9 @@ func highRateShortLinesStayBounded() async throws {
     let root = try makeRunnerTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, command: "/usr/bin/yes x | /usr/bin/head -c 500000; sleep 1")
-    let runner = ProjectRunner(shellEnvironment: try makeTestShell(in: root))
+    let runner = ProjectRunner(shellEnvironment: try makeTestShell(in: root), journal: RunJournal(url: root.appendingPathComponent("runs.json")))
 
+    await runner.recoverStaleRuns()
     _ = runner.start(project: project)
     try await waitForInactiveState(runner, projectID: project.id)
     let state = runner.state(for: project.id)
@@ -98,8 +167,9 @@ func unterminatedOutputIsCappedAndMarked() async throws {
     let root = try makeRunnerTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, command: "/usr/bin/head -c 131072 /dev/zero | /usr/bin/tr '\\0' x; sleep 1")
-    let runner = ProjectRunner(shellEnvironment: try makeTestShell(in: root))
+    let runner = ProjectRunner(shellEnvironment: try makeTestShell(in: root), journal: RunJournal(url: root.appendingPathComponent("runs.json")))
 
+    await runner.recoverStaleRuns()
     _ = runner.start(project: project)
     try await waitForInactiveState(runner, projectID: project.id)
     let state = runner.state(for: project.id)
@@ -114,8 +184,9 @@ func missingCommandIsVisible() async throws {
     let root = try makeRunnerTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, command: "dev-manager-command-that-does-not-exist-\(UUID().uuidString)")
-    let runner = ProjectRunner(shellEnvironment: try makeTestShell(in: root))
+    let runner = ProjectRunner(shellEnvironment: try makeTestShell(in: root), journal: RunJournal(url: root.appendingPathComponent("runs.json")))
 
+    await runner.recoverStaleRuns()
     _ = runner.start(project: project)
     try await waitForInactiveState(runner, projectID: project.id)
     let state = runner.state(for: project.id)
@@ -130,7 +201,7 @@ private func waitForInactiveState(_ runner: ProjectRunner, projectID: UUID) asyn
         if let state = runner.state(for: projectID), !state.isActive { return }
         try await Task.sleep(for: .milliseconds(50))
     }
-    Issue.record("Timed out waiting for command exit")
+    Issue.record("Timed out waiting for command exit: \(runner.state(for: projectID)?.message ?? runner.recoveryIssue ?? "no state")")
 }
 
 @MainActor

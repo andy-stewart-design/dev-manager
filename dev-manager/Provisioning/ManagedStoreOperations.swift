@@ -133,6 +133,33 @@ final class ManagedStoreOperations: ObservableObject {
         try await tools.preflight(node: node, manager: manager)
     }
 
+    func prepareGuided(_ metadata: ProjectMetadata, script: String) async throws -> PreparedScript {
+        guard !stopping, !hasUnconfirmedCleanup, active?.0.isProvider != true else {
+            throw ManagedStoreError.unresolved
+        }
+        do {
+            var resolution = ProjectResolution.resolve(metadata, using: await tools.snapshot())
+            if resolution.status != .attention, resolution.node == nil {
+                try await tools.refreshOffline(.node)
+                resolution = ProjectResolution.resolve(metadata, using: await tools.snapshot())
+            }
+            if resolution.status != .attention, let node = resolution.node, resolution.manager == nil,
+               let tool = resolution.managerRequirement?.tool {
+                try await tools.refreshOffline(tool, on: node)
+                resolution = ProjectResolution.resolve(metadata, using: await tools.snapshot())
+            }
+            guard resolution.command(for: script) != nil, let node = resolution.node, let manager = resolution.manager else {
+                throw resolution.diagnostics.first ?? ProjectMetadata.Diagnostic(level: .attention,
+                    message: "The selected script or compatible local tools are unavailable. No installation was attempted.")
+            }
+            return try await tools.prepareScript(node: node, manager: manager, registeredFolder: metadata.registeredFolder,
+                                                 script: script, managerRequirement: resolution.managerRequirement)
+        } catch ManagedToolchain.Attention.cleanupUnconfirmed {
+            blockWaiting(ManagedStoreError.cleanupUnconfirmed.localizedDescription, owned: true)
+            throw ManagedStoreError.cleanupUnconfirmed
+        }
+    }
+
     @discardableResult
     func approve(_ approval: Approval) -> UUID? {
         guard approval.owner === self else { return nil }

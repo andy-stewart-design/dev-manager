@@ -592,51 +592,60 @@ actor ManagedToolchain {
     /// Guided dev servers need a streaming supervisor, not this finite capture runner.
     func runVerificationFixture(node: Pin, manager: Manager, registeredFolder: URL, script: String,
                                 timeout: TimeInterval) async throws -> ProvisioningProcessResult {
-        guard timeout.isFinite, timeout > 0, registeredFolder.isFileURL, registeredFolder.path.hasPrefix("/"), !registeredFolder.path.contains("\0"),
-              Self.supportsScriptName(script) else {
-            throw Attention.workloadBlocked
-        }
+        guard timeout.isFinite, timeout > 0 else { throw Attention.workloadBlocked }
+        let prepared = try await prepareScript(node: node, manager: manager, registeredFolder: registeredFolder, script: script)
+        let result = await run(prepared.invocation, timeout)
+        if !result.cleanupUnconfirmed { try? prepared.removeLaunchDirectory() }
+        return result
+    }
+
+    func prepareScript(node: Pin, manager: Manager, registeredFolder: URL, script: String,
+                       managerRequirement: ProjectResolution.Requirement? = nil) async throws -> PreparedScript {
+        guard registeredFolder.isFileURL, registeredFolder.path.hasPrefix("/"), !registeredFolder.path.contains("\0"),
+              Self.supportsScriptName(script) else { throw Attention.workloadBlocked }
         var info = stat()
         guard let path = Self.canonicalPath(registeredFolder.path), lstat(path, &info) == 0,
               info.st_mode & S_IFMT == S_IFDIR else { throw Attention.workloadBlocked }
-        let folder = URL(fileURLWithPath: path, isDirectory: true)
+        let folder = registeredFolder
         try validate(node: node, manager: manager)
         try requireReadable(node: node, manager: manager)
         forget(node: node, manager: manager)
         let (mise, context) = try await provider(create: false, validating: node)
         let selection = try await resolve(node: node, manager: manager, mise: mise, context: context)
+        if let managerRequirement, !managerRequirement.matches(selection.manager) {
+            throw Attention.unverified(selection.manager.name)
+        }
         let launch = context.cwd.appendingPathComponent(UUID().uuidString)
         guard mkdir(launch.path, 0o700) == 0 else { throw Attention.workloadBlocked }
         var cleanup = true
         defer { if cleanup { try? FileManager.default.removeItem(at: launch) } }
-        let shell = try Self.lifecycleShell(in: launch, node: selection.nodeExecutable)
-        let pin = selection.manager
-        let npm = pin.tool == .npm
-        let executable = npm ? selection.nodeExecutable : selection.managerEntry
-        var env = try managerEnvironment(pin, node: selection.nodeExecutable, context: context)
-        env["PATH"] = launch.appendingPathComponent("bin").path + ":" + Self.systemPath
-        env["npm_config_script_shell"] = shell.path
-        if !npm { env["pnpm_config_script_shell"] = shell.path }
-        var controls = try managerArguments(pin, entry: selection.managerEntry)
-        if npm { controls.append("--script-shell=" + shell.path) }
-        let projectContext = (cwd: folder, environment: env)
         do {
+            let shell = try Self.lifecycleShell(in: launch, node: selection.nodeExecutable)
+            let pin = selection.manager
+            let npm = pin.tool == .npm
+            let executable = npm ? selection.nodeExecutable : selection.managerEntry
+            var env = try managerEnvironment(pin, node: selection.nodeExecutable, context: context)
+            env["PATH"] = launch.appendingPathComponent("bin").path + ":" + Self.systemPath
+            env["npm_config_script_shell"] = shell.path
+            if !npm { env["pnpm_config_script_shell"] = shell.path }
+            var controls = try managerArguments(pin, entry: selection.managerEntry)
+            if npm { controls.append("--script-shell=" + shell.path) }
+            let projectContext = (cwd: folder, environment: env)
             _ = try await version(executable: executable, arguments: controls + ["--version"], expected: pin.version,
-                                  name: pin.name, context: projectContext)
+                                      name: pin.name, context: projectContext)
+            guard try await resolve(node: node, manager: manager, mise: mise, context: context) == selection else {
+                throw Attention.unverified(pin.name)
+            }
+            try requireReadable(node: node, manager: manager)
+            facts.selections.append(selection)
+            try Task.checkCancellation()
+            cleanup = false
+            return .init(invocation: .init(executable: executable, arguments: controls + [npm ? "run-script" : "run", "--", script],
+                                           folder: folder, environment: env), launchDirectory: launch)
         } catch Attention.cleanupUnconfirmed(let phase) {
             cleanup = false
             throw Attention.cleanupUnconfirmed(phase)
         }
-        guard try await resolve(node: node, manager: manager, mise: mise, context: context) == selection else {
-            throw Attention.unverified(pin.name)
-        }
-        try requireReadable(node: node, manager: manager)
-        facts.selections.append(selection)
-        try Task.checkCancellation()
-        let result = await run(.init(executable: executable, arguments: controls + [npm ? "run-script" : "run", "--", script],
-                                     folder: folder, environment: env), timeout)
-        cleanup = !result.cleanupUnconfirmed
-        return result
     }
 
     private func managerArguments(_ pin: Pin?, entry: URL) throws -> [String] {

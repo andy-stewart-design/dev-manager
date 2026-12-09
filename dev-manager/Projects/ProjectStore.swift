@@ -1,9 +1,12 @@
 import Combine
+import Darwin
 import Foundation
 
 @MainActor
 final class ProjectStore: ObservableObject {
-    static let schemaVersion = 1
+    static let schemaVersion = 2
+    private var loadedBytes: Data?
+    private var loadedVersion = 1
 
     @Published private(set) var projects: [Project] = []
     @Published private(set) var errorMessage: String?
@@ -46,17 +49,29 @@ final class ProjectStore: ObservableObject {
         guard !isReadOnly else {
             throw ProjectStoreError.readOnly
         }
-        guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw ProjectValidationError.emptyCommand
-        }
+        try Project.validateCommand(command)
         guard let index = projects.firstIndex(where: { $0.id == projectID }) else {
             throw ProjectStoreError.projectNotFound
         }
 
         var updatedProjects = projects
         updatedProjects[index].command = command
+        updatedProjects[index].guidedScript = nil
         try save(updatedProjects)
         projects = updatedProjects
+        errorMessage = nil
+    }
+
+    func selectGuidedScript(_ script: String, for projectID: UUID) throws {
+        guard !isReadOnly else { throw ProjectStoreError.readOnly }
+        guard let index = projects.firstIndex(where: { $0.id == projectID }) else {
+            throw ProjectStoreError.projectNotFound
+        }
+        guard ManagedToolchain.supportsScriptName(script) else { throw ProjectStoreError.invalidFormat }
+        var updated = projects
+        updated[index].guidedScript = script
+        try save(updated)
+        projects = updated
         errorMessage = nil
     }
 
@@ -75,6 +90,11 @@ final class ProjectStore: ObservableObject {
         errorMessage = nil
     }
 
+    func currentProjectForLaunch(_ id: UUID) -> Project? {
+        guard !isReadOnly, (try? settingsBytes()) == loadedBytes else { return nil }
+        return projects.first { $0.id == id }
+    }
+
     func report(error: Error) {
         errorMessage = error.localizedDescription
     }
@@ -84,16 +104,32 @@ final class ProjectStore: ObservableObject {
     }
 
     private func load() {
-        guard FileManager.default.fileExists(atPath: settingsURL.path) else {
-            return
-        }
-
         do {
-            let data = try Data(contentsOf: settingsURL)
+            guard let data = try settingsBytes() else { return }
+            guard !data.contains(0), String(data: data, encoding: .utf8) != nil else { throw ProjectStoreError.invalidFormat }
             let settings = try JSONDecoder().decode(Settings.self, from: data)
-            guard settings.schemaVersion == Self.schemaVersion else {
+            guard [1, Self.schemaVersion].contains(settings.schemaVersion) else {
                 throw ProjectStoreError.unsupportedSchema(settings.schemaVersion)
             }
+            try ProjectMetadataReader.rejectDuplicateKeys(in: data, source: settingsURL.path)
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  Set(object.keys) == ["schemaVersion", "projects"],
+                  let rows = object["projects"] as? [[String: Any]],
+                  Set(settings.projects.map(\.id)).count == rows.count else { throw ProjectStoreError.invalidFormat }
+            for (row, project) in zip(rows, settings.projects) {
+                var keys: Set<String> = ["id", "folderPath", "command"]
+                if let script = project.guidedScript {
+                    guard settings.schemaVersion == Self.schemaVersion,
+                          ManagedToolchain.supportsScriptName(script) else { throw ProjectStoreError.invalidFormat }
+                    keys.insert("guidedScript")
+                }
+                guard Set(row.keys) == keys, project.folderPath.hasPrefix("/"),
+                      !project.folderPath.contains("\0"), !project.command.contains("\0") else {
+                    throw ProjectStoreError.invalidFormat
+                }
+            }
+            loadedVersion = settings.schemaVersion
+            loadedBytes = data
             projects = settings.projects
         } catch {
             isReadOnly = true
@@ -101,9 +137,20 @@ final class ProjectStore: ObservableObject {
         }
     }
 
+    private func settingsBytes() throws -> Data? {
+        var info = stat()
+        guard lstat(settingsURL.path, &info) == 0 else {
+            if errno == ENOENT || errno == ENOTDIR { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw ProjectStoreError.invalidFormat }
+        return try Data(contentsOf: settingsURL)
+    }
+
     private func save(_ projects: [Project]) throws {
         do {
-            let settings = Settings(schemaVersion: Self.schemaVersion, projects: projects)
+            let version = projects.contains { $0.guidedScript != nil } ? Self.schemaVersion : loadedVersion
+            let settings = Settings(schemaVersion: version, projects: projects)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(settings)
@@ -111,7 +158,13 @@ final class ProjectStore: ObservableObject {
                 at: settingsURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
+            guard try settingsBytes() == loadedBytes else {
+                isReadOnly = true
+                throw ProjectStoreError.changedOnDisk
+            }
             try data.write(to: settingsURL, options: .atomic)
+            loadedVersion = version
+            loadedBytes = data
         } catch {
             let storeError = ProjectStoreError.writeFailed(underlying: error)
             errorMessage = storeError.localizedDescription
@@ -121,6 +174,8 @@ final class ProjectStore: ObservableObject {
 }
 
 enum ProjectStoreError: LocalizedError, Equatable, Sendable {
+    case invalidFormat
+    case changedOnDisk
     case readOnly
     case projectNotFound
     case unsupportedSchema(Int)
@@ -129,6 +184,8 @@ enum ProjectStoreError: LocalizedError, Equatable, Sendable {
 
     var errorDescription: String? {
         switch self {
+        case .invalidFormat: return "Settings contain an invalid or ambiguous project format."
+        case .changedOnDisk: return "Settings changed outside Dev Manager. Relaunch before editing them."
         case .readOnly:
             return "Settings could not be changed because the saved settings are unreadable. The original file was left untouched. Fix or remove it deliberately, then relaunch."
         case .projectNotFound:
@@ -144,7 +201,7 @@ enum ProjectStoreError: LocalizedError, Equatable, Sendable {
 
     static func == (lhs: ProjectStoreError, rhs: ProjectStoreError) -> Bool {
         switch (lhs, rhs) {
-        case (.readOnly, .readOnly), (.projectNotFound, .projectNotFound):
+        case (.invalidFormat, .invalidFormat), (.changedOnDisk, .changedOnDisk), (.readOnly, .readOnly), (.projectNotFound, .projectNotFound):
             return true
         case let (.unsupportedSchema(left), .unsupportedSchema(right)):
             return left == right

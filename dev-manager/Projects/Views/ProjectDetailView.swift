@@ -58,10 +58,14 @@ struct ProjectDetailView: View {
                         _ = runner.start(project: project)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!runner.canStart(projectID: project.id) || project.validationError != nil || project.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!runner.canStart(projectID: project.id) || project.validationError != nil)
                 }
             }
             .frame(minHeight: executionRowMinimumHeight)
+
+            if let issue = runner.recoveryIssue {
+                Text(issue).font(.caption).foregroundStyle(.secondary)
+            }
 
             SiteStatusView(
                 state: state?.siteState ?? .inactive,

@@ -16,6 +16,12 @@ int dm_process_identity(pid_t process_id, pid_t *current_process_group_id,
 int dm_created_process_identity(pid_t process_id, pid_t *current_process_group_id,
                                uint64_t *start_seconds, uint32_t *start_microseconds);
 
+/// Same as dm_process_identity, but also requires the expected parent PID in
+/// the same snapshot as PGID and start time. A mismatch returns -ESTALE.
+int dm_child_process_identity(pid_t process_id, pid_t expected_parent_id,
+                              pid_t *current_process_group_id, uint64_t *start_seconds,
+                              uint32_t *start_microseconds);
+
 /// Lists direct children into the caller's bounded buffer. Returns a count, or a
 /// negative errno value; -EOVERFLOW means the buffer was too small.
 int dm_process_children(pid_t parent_process_id, pid_t *children, size_t capacity);
