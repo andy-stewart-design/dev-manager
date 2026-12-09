@@ -45,10 +45,10 @@ Requirements / acceptance: R5, R8, R10, R11 (comparison inputs only).
 
 **Do**
 
-- [ ] Read the README, project/scheme, `App/ContentView.swift`, `Projects/ProjectStore.swift`, `Runs/` and `Provisioning/` (paths under `dev-manager/`), and their tests. Inventory setup actions, fnm/optional shell/debug fixture producers and consumers, schema and saved defaults, Custom environment and run/quit ownership. Confirm documented Apple Silicon/macOS 15+ scope and current CLT and Homebrew GUI handoffs, prerequisites and optional gh/auth; do not extend support.
+- [x] Read the README, project/scheme, `App/ContentView.swift`, `Projects/ProjectStore.swift`, `Runs/` and `Provisioning/` (paths under `dev-manager/`), and their tests. Inventory setup actions, fnm/optional shell/debug fixture producers and consumers, schema and saved defaults, Custom environment and run/quit ownership. Confirm documented Apple Silicon/macOS 15+ scope and current CLT and Homebrew GUI handoffs, prerequisites and optional gh/auth; do not extend support.
 **Done when**
 
-- [ ] Record Xcode/destination and run `xb build` and `xb test` on the existing checkout before edits, using isolated build/test outputs. Capture intended test execution and failures without inferring a green baseline. Identify Terminal/profile, tool and app-state comparison points for approved live checks without invoking setup or editing the user's files.
+- [x] Record Xcode/destination and run `xb build` and `xb test` on the existing checkout before edits, using isolated build/test outputs. Capture intended test execution and failures without inferring a green baseline. Identify Terminal/profile, tool and app-state comparison points for approved live checks without invoking setup or editing the user's files.
 
 Evidence location: [evidence/step-1.1.md](evidence/step-1.1.md)
 
