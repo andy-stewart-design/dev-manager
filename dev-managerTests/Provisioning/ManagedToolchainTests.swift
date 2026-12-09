@@ -169,26 +169,58 @@ struct ManagedToolchainTests {
             if pin == npm {
                 #expect(call.executable == selection.nodeExecutable)
                 #expect(call.arguments.first == selection.managerEntry.path)
+                let user = try #require(call.environment["npm_config_userconfig"])
+                let global = try #require(call.environment["npm_config_globalconfig"])
+                #expect(user != global)
+                let probe = try #require(await fixture.calls.last {
+                    $0.folder.path != project.path && $0.arguments.first == selection.managerEntry.path && $0.arguments.last == "--version"
+                })
+                #expect(probe.environment["npm_config_userconfig"] == user)
+                #expect(probe.environment["npm_config_globalconfig"] == global)
+                for path in [user, global] {
+                    #expect(URL(fileURLWithPath: path).deletingLastPathComponent().path == probe.folder.path)
+                    #expect(try Data(contentsOf: URL(fileURLWithPath: path)).isEmpty)
+                }
             } else {
                 #expect(call.executable == selection.managerEntry)
-                #expect(call.arguments.contains("--pm-on-fail=ignore"))
-                #expect(call.arguments.contains("--runtime-on-fail=ignore"))
-                #expect(call.arguments.contains("--ignore-pnpmfile"))
-                #expect(call.arguments.contains("--offline"))
-                #expect(call.arguments.contains("--no-runtime") == (pin == pnpm11))
-                #expect(call.arguments.contains(pin == pnpm12 ? "--config.verify-deps-before-run=false" : "--verify-deps-before-run=error"))
+                if pin == pnpm11 {
+                    #expect(call.arguments == ["--pm-on-fail=ignore", "run", "--", "dev:fixture"])
+                    #expect(call.environment["pnpm_config_offline"] == "true")
+                } else {
+                    #expect(call.arguments == ["--pm-on-fail=ignore", "--runtime-on-fail=ignore", "--ignore-pnpmfile", "--offline",
+                                               "--config.verify-deps-before-run=false", "--config.shell-emulator=false", "run", "--", "dev:fixture"])
+                }
+                #expect(call.environment["pnpm_config_pm_on_fail"] == "ignore")
+                #expect(call.environment["pnpm_config_runtime_on_fail"] == "ignore")
+                #expect(call.environment["pnpm_config_ignore_pnpmfile"] == "true")
                 #expect(call.environment["pnpm_config_runtime"] == "false")
+                #expect(call.environment["pnpm_config_verify_deps_before_run"] == "false")
                 #expect(call.environment["pnpm_config_shell_emulator"] == "false")
+                #expect(call.environment["pnpm_config_script_shell"] == call.environment["npm_config_script_shell"])
             }
         }
         let calls = await fixture.calls.count
         let unknown = Pin(tool: .pnpm, version: "13.0.0")!
         await #expect(throws: Attention.self) { try await reopened.preflight(node: node, manager: .exact(unknown)) }
         await #expect(throws: Attention.self) { try await reopened.installAfterApproval(.init(pin: unknown, node: node)) }
-        await #expect(throws: Attention.self) {
-            try await reopened.runVerificationFixture(node: node, manager: .exact(pnpm12), registeredFolder: project, script: "--recursive", timeout: 3)
+        for pin in [pnpm11, pnpm12] {
+            await #expect(throws: Attention.self) {
+                try await reopened.runVerificationFixture(node: node, manager: .exact(pin), registeredFolder: project, script: "--recursive", timeout: 3)
+            }
         }
         #expect(await fixture.calls.count == calls)
+
+        let last = try #require(await fixture.calls.last)
+        let user = try #require(last.environment["npm_config_userconfig"])
+        let global = try #require(last.environment["npm_config_globalconfig"])
+        try FileManager.default.removeItem(atPath: user)
+        try FileManager.default.createSymbolicLink(atPath: user, withDestinationPath: global)
+        do {
+            _ = try await reopened.preflight(node: node, manager: .exact(npm))
+            Issue.record("A symlink must not supply npm configuration")
+        } catch Attention.unverified(let path) {
+            #expect(path == user)
+        }
     }
 
     @Test func inventoryPathsAndEffectiveVersionsFailClosed() async throws {

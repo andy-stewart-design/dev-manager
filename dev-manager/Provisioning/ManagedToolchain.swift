@@ -606,7 +606,7 @@ actor ManagedToolchain {
         env["npm_config_script_shell"] = shell.path
         if !npm { env["pnpm_config_script_shell"] = shell.path }
         var controls = try managerArguments(pin, entry: selection.managerEntry)
-        if npm || pin.components[0] == 11 { controls.append("--script-shell=" + shell.path) }
+        if npm { controls.append("--script-shell=" + shell.path) }
         let projectContext = (cwd: folder, environment: env)
         do {
             _ = try await version(executable: executable, arguments: controls + ["--version"], expected: pin.version,
@@ -629,10 +629,14 @@ actor ManagedToolchain {
 
     private func managerArguments(_ pin: Pin?, entry: URL) throws -> [String] {
         guard let pin, pin.tool == .pnpm else { return [entry.path, "--offline", "--workspaces=false"] }
-        let common = ["--pm-on-fail=ignore", "--runtime-on-fail=ignore", "--ignore-pnpmfile", "--offline"]
         switch pin.components[0] {
-        case 11: return common + ["--no-runtime", "--verify-deps-before-run=error", "--shell-emulator=false"]
-        case 12: return common + ["--config.verify-deps-before-run=false", "--config.shell-emulator=false"]
+        case 11:
+            // v11's run parser rejects the other settings as flags. Its config reader
+            // applies pnpm_config_* after local settings, so use that overlay instead.
+            return ["--pm-on-fail=ignore"]
+        case 12:
+            return ["--pm-on-fail=ignore", "--runtime-on-fail=ignore", "--ignore-pnpmfile", "--offline",
+                    "--config.verify-deps-before-run=false", "--config.shell-emulator=false"]
         default: throw Attention.unsupported(pin.name)
         }
     }
@@ -644,11 +648,14 @@ actor ManagedToolchain {
         env["PATH"] = nodeBin + ":" + Self.systemPath
         env["npm_config_offline"] = "true"
         env["npm_config_update_notifier"] = "false"
-        env["npm_config_userconfig"] = "/dev/null"
-        env["npm_config_globalconfig"] = "/dev/null"
+        // npm requires separate paths for its user and global config sources.
+        env["npm_config_userconfig"] = try emptyManagerConfig("npm-user.conf", in: context.cwd)
+        env["npm_config_globalconfig"] = try emptyManagerConfig("npm-global.conf", in: context.cwd)
         if let pin, pin.tool == .pnpm {
             switch pin.components[0] {
-            case 11: env["pnpm_config_verify_deps_before_run"] = "error"
+            case 11:
+                env["pnpm_config_verify_deps_before_run"] = "false"
+                env["pnpm_config_offline"] = "true"
             case 12: env["pnpm_config_verify_deps_before_run"] = "false"
             default: throw Attention.unsupported(pin.name)
             }
@@ -659,6 +666,24 @@ actor ManagedToolchain {
             env["pnpm_config_shell_emulator"] = "false"
         }
         return env
+    }
+
+    private func emptyManagerConfig(_ name: String, in directory: URL) throws -> String {
+        let path = directory.appendingPathComponent(name).path
+        // Initialize on first use, including for existing stores; never truncate existing files.
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        if fd >= 0 {
+            close(fd)
+        } else if errno != EEXIST {
+            throw Attention.unverified(path)
+        }
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(), info.st_mode & 0o7777 == 0o600,
+              info.st_nlink == 1, info.st_size == 0 else {
+            throw Attention.unverified(path)
+        }
+        return path
     }
 
     // Package managers prepend local bins before invoking their script shell. Restore just Node,

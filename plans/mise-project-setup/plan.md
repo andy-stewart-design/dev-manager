@@ -58,7 +58,7 @@ Evidence location: [evidence/step-1.1.md](evidence/step-1.1.md)
 
 **Don't:** Add repo inspection or auto-setup, fetch mise from a project action, or roll out the new screen separately. Keep Custom and unaffected setup routes working. Use the normal Development Setup screen for manual proof, not a separate UI entry point.
 
-**Done when:** Steps 2.1–2.4 pass and Step 2.4 evidence records the combined deterministic and approved live gate before Step 2.5 begins. Step 2.5 then records the source audit, obsolete code removal and setup parity before Phase 3.
+**Done when:** Steps 2.1–2.3 pass and Step 2.4 records the accepted early feasibility proof and combined deterministic results before Step 2.5 begins. Step 2.5 then records the source audit, obsolete code removal and setup parity before Phase 3.
 
 ### Step 2.1 — Acquire and reconcile a verified private mise
 
@@ -108,15 +108,16 @@ Evidence location: [evidence/step-2.3.md](evidence/step-2.3.md)
 
 ### Step 2.4 — Prove provider supply and exact invocation on the supported machine
 
-Requirements / acceptance: R4/R9/R10/R11; AC8 (mandatory feasibility, not composed acceptance), AC15/AC18–AC20 (early live portions; Step 5.2 owns composed proof).
+Requirements / acceptance: R4/R9/R10/R11; AC8 (early feasibility, not composed acceptance), AC15/AC18–AC20 (partial evidence; Step 5.2 owns composed proof).
 
 **Do**
 
-- [ ] With separate opt-in approval, on a supported disposable Mac with network control, use the app’s normal **Setup → Development Setup** screen for manual mise installation. No alternate setup view, injected UI route or special entry point. Use a separate opt-in tool/structured-launch driver using production services only for the non-UI compatibility portion (not repo detection or hand-install substitutions). Agree the pinned private mise artifact and the actual exact reference project-tool versions before their respective downloads. The manual Project tools **Install** flow is the primary real-download proof: start without private mise, Homebrew or CLT; open without clicking **Install** and confirm no fetch, then click **Install** and verify that the action works and installs only mise. Reopen to Ready without refetch. Observe the user experience through cancellation and interruption (including quit and relaunch), and verify reconciliation without automatic repair or a falsely Ready copy. Safely exercise rejection on a private mise checksum mismatch. Use detectable user/repo config, shell hooks and competing tools; verify no installer/shell hooks run and compare files and tool resolutions before/after to show the Mac is unchanged outside app-private state.
-- [ ] Prove AC8 feasibility with one Node and two supported exact pnpm pins in one store: launch A → B, restart the process and launch A offline. Capture absolute Node/manager paths, effective versions and child Node with registered cwds. Try a missing exact pin online and offline: attention, neither fetch nor fallback. Exercise bundled npm and a working supported nonbundled exact npm pin with the selected Node, then an unavailable npm pin with no substitution. Exercise pnpm configs that would request switches and runtime downloads; prove controls against both, including with network available. Probe the official source and built-in integrity features used by mise, exercising verification where feasible and recording any limits; do not infer universal independent checksums. Use observable request/process/store traces, not just successful exit or PATH printouts.
+- [x] Record the user’s real mise installation through normal **Setup → Development Setup**, before Command Line Tools or Homebrew, and the verified mise shown in the screenshot. This used the prior consent UI, not the current one-click flow.
+- [x] Record the approved live production-service compatibility proof: same exact Node with pnpm A → B → fresh process A offline, effective paths and versions, bundled and exact standalone npm, and missing exact pins without fallback. Record the offline conflict observations and their limits; online pnpm protections remain for Step 5.2.
+
 **Done when**
 
-- [ ] Run the Steps 2.1–2.3 deterministic suites together with `ProvisioningCommandRunnerTests`, `ProjectRunnerTests` and `xb build`. Record the combined results and the live artifacts/targets, approvals, restart/offline and effective tool observations, unchanged legacy environment and absence of hidden fetch/switch. A failed case, absent approval/host or inability to prove controls blocks Step 2.5 and Phase 3; no mock or skipped check substitutes for this gate.
+- [x] Record the combined deterministic checks and isolated Debug build alongside live artifacts, approvals, logs and caveats. The user accepted this narrowed early feasibility proof and cleared Step 2.5 to begin. This is not composed acceptance or rollout approval.
 
 Evidence location: [evidence/step-2.4.md](evidence/step-2.4.md)
 
@@ -126,7 +127,7 @@ Requirements / acceptance: R5/R8/R10/R11; AC18–AC20 (normal setup source and d
 
 **Do**
 
-- [ ] After Step 2.4 passes, audit producers and consumers across Debug and Release, tests, previews and README before deleting any old paths. Confirm normal setup can use the proved production provider and Custom remains independent; no Guided consumer or fixture from a later phase is required.
+- [ ] With Step 2.4 early feasibility accepted, audit producers and consumers across Debug and Release, tests, previews and README before deleting any old paths. Confirm normal setup can use the proved production provider and Custom remains independent; no Guided consumer or fixture from a later phase is required.
 - [ ] Remove the now-unreachable fnm/Node/pnpm and shell presentation code, obsolete runtime installer/policy/context, profile mutation code, and obsolete `ProvisioningFixture`/debug handoff wiring in `Provisioning` views/model and `ContentView`. Retire only tests tied to removed contracts. Keep shared runners/inspectors and `ShellEnvironment` behavior for surviving consumers. Update README setup instructions to reflect the normal setup flow without documenting Guided as available yet. Do not modify terminals or profiles or remove user legacy shell blocks, installed tools or fixture files.
 **Done when**
 
@@ -136,7 +137,7 @@ Evidence location: [evidence/step-2.5.md](evidence/step-2.5.md)
 
 ## Phase 3 — Suggest a run command when you add a project
 
-**Do:** Add bounded detection, explicit Guided adoption, tool approval and managed Run on the production provider and normal Development Setup screen already wired in Step 2.3 and proved in Step 2.4.
+**Do:** Add bounded detection, explicit Guided adoption, tool approval and managed Run on the production provider and normal Development Setup screen already wired in Step 2.3 and exercised for early feasibility in Step 2.4.
 
 **Don't:** Offer dependency installation yet or expose an intermediate default flow outside private review. No detection-time process, network or project writes; no project-side mise acquisition.
 
@@ -246,8 +247,8 @@ Requirements / acceptance: R1–R11; composed live acceptance, not a substitute 
 
 **Do**
 
-- [ ] Obtain separate supported disposable-host approval/access for running the production-composed Release app, clean and populated state fixtures, approved downloads/installs, quit/interruption, network control and any required installer/auth access. Use normal app entry points rather than injected services; record app revision, artifact identity and host. Compare Development Setup open without clicking **Install**, explicit **Install** click and reopen, integrity/interruption/relaunch and preserved other setup flows against Steps 1.1 and 2.4; check Project tools alone becomes Ready and no shell action remains.
-- [ ] Through the UI repeat the full Step 2.4 AC8 matrix with real registered projects (A → B → quit/relaunch offline → A, child paths/versions, online/offline missing, bundled and actually working exact nonbundled npm, unavailable npm and pnpm switch/runtime-request configs). Compare Terminal/profile, legacy tools and Custom before/after; confirm provider/tool setup ignores competing configs/hooks and touches only app state. No skipped AC8 case qualifies.
+- [ ] Obtain separate supported disposable-host approval/access for running the production-composed Release app, clean and populated state fixtures, approved downloads/installs, quit/interruption, network control and any required installer/auth access. Use normal app entry points rather than injected services; record app revision, artifact identity and host. Exercise the current Development Setup from clean state without private mise, CLT or Homebrew: opening without clicking **Install** does not fetch; clicking **Install** installs only mise; reopening shows verified Ready without refetch. Check cancellation/interruption (including quit and relaunch), checksum rejection and reconciliation without automatic repair or false Ready. Compare preserved setup flows against Step 1.1 and confirm no shell action remains.
+- [ ] Through the normal UI exercise AC8 with real registered projects (same Node for pnpm A → B → quit/relaunch offline → A, child paths/versions and cwd, online/offline missing pins without fetch or fallback, bundled and working exact nonbundled npm, unavailable npm without substitution, and pnpm switch/runtime-request configs, including with network available to confirm protections). Use observable request/process/store results; record official source and built-in verification observations and limits without inferring universal independent checksums. Compare Terminal/profile, legacy tools and Custom before/after; confirm provider/tool setup ignores competing configs/hooks and touches only app state. No skipped AC8 case qualifies; no separate verifier is required.
 - [ ] Walk add/detection and Guided vs Custom fixtures from Phase 3, including metadata diagnostics, visible resolution sources, workspace vs unrelated ancestors, schema-1/adoption and protected settings. Exercise exact tool approval, reuse, stale/partial/cancel recovery and workspace alias conflicts including a running Custom member. Walk Run without dependencies, Run/Stop/quit/logs and changed command on next run, then separate dependency consent for the four commands, locked failure, finite lifecycle and cleanup from Phase 4. Use disposable projects and observed process/request/file results; distinguish app actions from approved script effects.
 **Done when**
 
@@ -268,7 +269,7 @@ Each row names the focused owner evidence; [Step 5.2](evidence/step-5.2.md) adds
 | AC5 | R2 | [3.1 conflicts and unsupported inputs](evidence/step-3.1.md), [3.3 attention/warnings](evidence/step-3.3.md) |
 | AC6 | R2 | [3.1 membership/provenance](evidence/step-3.1.md), [3.2 registered cwd](evidence/step-3.2.md) |
 | AC7 | R3 | [2.3 authorization and shared store](evidence/step-2.3.md), [3.3 missing tools, routing and reuse](evidence/step-3.3.md) |
-| AC8 | R4 | [2.2 offline and structured seams](evidence/step-2.2.md), [2.4 mandatory live feasibility](evidence/step-2.4.md), [3.2 managed dispatch](evidence/step-3.2.md) |
+| AC8 | R4 | [2.2 offline and structured seams](evidence/step-2.2.md), [2.4 accepted early feasibility](evidence/step-2.4.md), [3.2 managed dispatch](evidence/step-3.2.md) |
 | AC9 | R8 | [3.2 schema and protected files](evidence/step-3.2.md), [3.3 explicit adoption and retained command](evidence/step-3.3.md) |
 | AC10 | R5 | [3.2 Guided/Custom run lifecycle](evidence/step-3.2.md), [4.2 composed quit](evidence/step-4.2.md) |
 | AC11 | R6 | [3.2 Run without installs](evidence/step-3.2.md), [4.1 separate operation](evidence/step-4.1.md) |
@@ -278,9 +279,9 @@ Each row names the focused owner evidence; [Step 5.2](evidence/step-5.2.md) adds
 | AC15 | R9 | [2.3 store ownership](evidence/step-2.3.md), [3.2 run leases](evidence/step-3.2.md), [4.2 composed conflicts and quit](evidence/step-4.2.md) |
 | AC16 | R1 | [3.1 bounded read and symlink fixtures](evidence/step-3.1.md) |
 | AC17 | R7 | [2.3 partial transactions](evidence/step-2.3.md), [3.3 reinspection and renewed approval](evidence/step-3.3.md) |
-| AC18 | R10 | [2.3 consent/presentation](evidence/step-2.3.md), [2.4 clean-host supply](evidence/step-2.4.md), [2.5 normal setup parity](evidence/step-2.5.md) |
-| AC19 | R10 | [2.1 integrity and reconciliation](evidence/step-2.1.md), [2.4 supported-target interruption](evidence/step-2.4.md), [2.3 normal setup readiness wiring](evidence/step-2.3.md) |
-| AC20 | R11 | [2.4 trusted context and before/after](evidence/step-2.4.md), [2.5 shell-action removal and parity](evidence/step-2.5.md) |
+| AC18 | R10 | [2.3 consent/presentation](evidence/step-2.3.md), [2.4 user-reported mise install](evidence/step-2.4.md), [2.5 normal setup parity](evidence/step-2.5.md) |
+| AC19 | R10 | [2.1 integrity and reconciliation](evidence/step-2.1.md), [2.3 normal setup readiness wiring](evidence/step-2.3.md) |
+| AC20 | R11 | [2.4 isolated live compatibility and limits](evidence/step-2.4.md), [2.5 shell-action removal and parity](evidence/step-2.5.md) |
 
 ## Rollback and recovery
 
