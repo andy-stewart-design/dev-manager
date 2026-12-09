@@ -1,0 +1,358 @@
+import Darwin
+import Foundation
+import Testing
+@testable import dev_manager
+
+@Suite(.timeLimit(.minutes(1)))
+struct ManagedToolchainTests {
+    private typealias Tool = ManagedToolchain.Tool
+    private typealias Pin = ManagedToolchain.Pin
+    private typealias Attention = ManagedToolchain.Attention
+    private let node = Pin(tool: .node, version: "24.2.0")!
+    private let npm = Pin(tool: .npm, version: "11.9.0")!
+    private let pnpm11 = Pin(tool: .pnpm, version: "11.5.0")!
+    private let pnpm12 = Pin(tool: .pnpm, version: "12.2.0")!
+
+    @Test func plainExactPinDoesNotRequireCandidatesOrProvider() async throws {
+        for value in ["24", "v24.0.0", "24.0.0-rc.1", "24.0.0+meta", "024.0.0", "24.0.0\n", "24.0.0@latest",
+                      "--force", "^24.0.0", "https://example.org/node", "node/24.0.0", "２４.0.0"] {
+            #expect(Pin(tool: .node, version: value) == nil)
+        }
+        let directory = try Self.temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = directory.appendingPathComponent("store")
+        let store = ManagedToolchain(root: root, run: { _, _ in
+            Issue.record("No CLI or probe without a verified provider")
+            return .init(succeeded: false, stdout: "", stderr: "", terminationStatus: 1, timedOut: false)
+        })
+        #expect(await store.snapshot().candidates.isEmpty)
+        #expect(Pin(tool: .node, version: "999.2.0")?.name == "node@999.2.0")
+        do {
+            try await store.installAfterApproval(.init(pin: node, node: node))
+            Issue.record("An install needs verified mise")
+        } catch Attention.supplyBlocked { }
+        #expect(!FileManager.default.fileExists(atPath: root.path))
+    }
+
+    @Test func recognitionUsesSnapshotAndSetupOnlyQueriesUntilExactApproval() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = fixture.store()
+        #expect(await store.snapshot().proposal(for: .node, matching: { _ in true }) == nil)
+        #expect(await fixture.calls.isEmpty)
+        let selected = try await store.discoverForSetup(.node) { $0.version.hasPrefix("24.") }
+        #expect(selected.version == "24.10.0")
+        #expect(await fixture.cliCalls == [["ls-remote", "--json", "core:node"]])
+        #expect(await store.snapshot().proposal(for: .node, matching: { _ in true })?.version == "25.0.0")
+        let cached = try await store.discoverForSetup(.node) { $0.version == "24.2.0" }
+        #expect(cached == node)
+        #expect(await fixture.cliCalls.count == 1)
+        do {
+            _ = try await store.discoverForSetup(.node) { $0.version == "99.0.0" }
+            Issue.record("Constraints must not be narrowed or substituted")
+        } catch Attention.noCandidate { }
+        await fixture.remoteUnavailable()
+        await #expect(throws: Attention.self) { try await store.discoverForSetup(.npm) { _ in true } }
+        let absent = Pin(tool: .node, version: "24.99.0")!
+        do {
+            _ = try await store.preflight(node: absent)
+            Issue.record("Preflight can neither substitute nor acquire a missing pin")
+        } catch Attention.missing { }
+        #expect(await fixture.cliCalls.last == ["ls", "--installed", "--json", "core:node"])
+        #expect(await fixture.cliCalls.allSatisfy { $0[0] != "install" })
+        try await store.installAfterApproval(.init(pin: absent, node: absent))
+        #expect(await fixture.cliCalls.filter { $0[0] == "install" } == [["install", "core:node@24.99.0"]])
+        try await fixture.addInstalled(node)
+        try await store.refreshOffline(.node)
+        let facts = await store.snapshot()
+        #expect(facts.proposal(for: .node, matching: { _ in true }) == absent)
+        #expect(facts.proposal(for: .node, retainingDefault: node, matching: { _ in true }) == node)
+    }
+
+    @Test func setupCapturesFullJSONAndRejectsOverflow() async throws {
+        let directory = try Self.temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mise = directory.appendingPathComponent("fake-mise")
+        let payload = directory.appendingPathComponent("versions.json")
+        let helper = "#!/bin/sh\n/bin/cat '\(payload.path)' >&2\nexec /bin/cat '\(payload.path)'\n"
+        try Data(helper.utf8).write(to: mise)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: mise.path)
+        let store = ManagedToolchain(root: directory.appendingPathComponent("store"), verifiedProvider: { mise },
+                                     run: { invocation, timeout in
+            #expect(timeout == 60)
+            let result = await invocation.run(timeout: timeout)
+            #expect(result.stderrTruncated)
+            #expect(result.stderr.utf8.count == 12_000)
+            return result
+        })
+        let json = try JSONEncoder().encode([node.version] + (0..<2_000).map { "25.0.\($0)" })
+        #expect(json.count > 12_000)
+        try json.write(to: payload)
+        let selected = try await store.discoverForSetup(.node) { $0.version.hasPrefix("24.") }
+        #expect(selected == node)
+        #expect(await store.snapshot().candidates[.node]?.count == 2_001)
+
+        // Even if the tail alone is valid JSON, an oversized response cannot publish candidates.
+        var oversized = Data(repeating: 0x20, count: ProvisioningStdoutCapture.managedJSONLimit)
+        oversized.append(Data(#"["11.9.0"]"#.utf8))
+        try oversized.write(to: payload)
+        do {
+            _ = try await store.discoverForSetup(.npm) { _ in true }
+            Issue.record("Oversized JSON must fail closed")
+        } catch Attention.cliFailed { }
+        #expect(await store.snapshot().candidates[.npm] == nil)
+    }
+
+    @Test func failedNodeValidationInvalidatesEveryPairingButManagerFailureDoesNot() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = fixture.store()
+        try await store.installAfterApproval(.init(pin: node, node: node))
+        try await store.installAfterApproval(.init(pin: npm, node: node))
+        try await store.installAfterApproval(.init(pin: pnpm11, node: node))
+        let npmSelection = try await store.preflight(node: node, manager: .exact(npm))
+        await fixture.overridePath(for: npm, to: "relative/npm")
+        await #expect(throws: Attention.self) { try await store.preflight(node: node, manager: .exact(npm)) }
+        let afterManagerFailure = await store.snapshot()
+        #expect(afterManagerFailure.nodes == [node])
+        #expect(afterManagerFailure.proposal(for: .npm, on: node, matching: { _ in true }) == nil)
+        #expect(afterManagerFailure.proposal(for: .pnpm, on: node, matching: { _ in true }) == pnpm11)
+
+        await fixture.overridePath(for: npm, to: nil)
+        _ = try await store.preflight(node: node, manager: .exact(npm))
+        await fixture.overrideVersion(for: npmSelection.nodeExecutable.path, to: "v24.2.1")
+        await #expect(throws: Attention.self) { try await store.refreshOffline(.npm, on: node) }
+        let afterNodeFailure = await store.snapshot()
+        #expect(afterNodeFailure.nodes.isEmpty)
+        #expect(afterNodeFailure.selections.isEmpty)
+        #expect(afterNodeFailure.proposal(for: .pnpm, on: node, retainingDefault: pnpm11, matching: { _ in true }) == nil)
+
+        // Re-verifying Node alone must not revive pairings that depended on the failed check.
+        await fixture.overrideVersion(for: npmSelection.nodeExecutable.path, to: "v" + node.version)
+        _ = try await store.preflight(node: node)
+        #expect(await store.snapshot().proposal(for: .pnpm, on: node, retainingDefault: pnpm11, matching: { _ in true }) == nil)
+    }
+
+    @Test func managerCoexistenceAndWorkloadControls() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = fixture.store()
+        try await store.installAfterApproval(.init(pin: node, node: node))
+        let bundled = try await store.preflight(node: node)
+        #expect(bundled.bundledNpm)
+        #expect(bundled.manager.version == "11.0.2")
+        #expect(bundled.managerEntry.lastPathComponent == "npm-cli.js")
+        let sameVersion = try #require(Pin(tool: .npm, version: bundled.manager.version))
+        do {
+            _ = try await store.preflight(node: node, manager: .exact(sameVersion))
+            Issue.record("Exact standalone npm cannot fall back even to matching bundled npm")
+        } catch Attention.missing { }
+        for pin in [npm, pnpm11, pnpm12] {
+            try await store.installAfterApproval(.init(pin: pin, node: node))
+        }
+        let reopened = fixture.store()
+        try await reopened.refreshOffline(.pnpm, on: node)
+        #expect(await reopened.snapshot().proposal(for: .pnpm, on: node, matching: { _ in true }) == pnpm12)
+        let project = fixture.base.appendingPathComponent("registered")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        for pin in [pnpm11, pnpm12, pnpm11, npm] {
+            let selection = try await reopened.preflight(node: node, manager: .exact(pin))
+            #expect(selection.manager == pin)
+            #expect(selection.nodeExecutable == bundled.nodeExecutable)
+            #expect(!selection.bundledNpm)
+            _ = try await reopened.runVerificationFixture(node: node, manager: .exact(pin), registeredFolder: project, script: "dev:fixture", timeout: 3)
+            let call = try #require(await fixture.calls.last)
+            #expect(call.folder.path == project.path)
+            #expect(Array(call.arguments.suffix(3)) == [pin == npm ? "run-script" : "run", "--", "dev:fixture"])
+            #expect(call.environment["PATH"]?.hasSuffix("/bin:/usr/bin:/bin") == true)
+            #expect(call.environment["npm_config_script_shell"]?.hasSuffix("/script-shell") == true)
+            if pin == npm {
+                #expect(call.executable == selection.nodeExecutable)
+                #expect(call.arguments.first == selection.managerEntry.path)
+            } else {
+                #expect(call.executable == selection.managerEntry)
+                #expect(call.arguments.contains("--pm-on-fail=ignore"))
+                #expect(call.arguments.contains("--runtime-on-fail=ignore"))
+                #expect(call.arguments.contains("--ignore-pnpmfile"))
+                #expect(call.arguments.contains("--offline"))
+                #expect(call.arguments.contains("--no-runtime") == (pin == pnpm11))
+                #expect(call.arguments.contains(pin == pnpm12 ? "--config.verify-deps-before-run=false" : "--verify-deps-before-run=error"))
+                #expect(call.environment["pnpm_config_runtime"] == "false")
+                #expect(call.environment["pnpm_config_shell_emulator"] == "false")
+            }
+        }
+        let calls = await fixture.calls.count
+        let unknown = Pin(tool: .pnpm, version: "13.0.0")!
+        await #expect(throws: Attention.self) { try await reopened.preflight(node: node, manager: .exact(unknown)) }
+        await #expect(throws: Attention.self) { try await reopened.installAfterApproval(.init(pin: unknown, node: node)) }
+        await #expect(throws: Attention.self) {
+            try await reopened.runVerificationFixture(node: node, manager: .exact(pnpm12), registeredFolder: project, script: "--recursive", timeout: 3)
+        }
+        #expect(await fixture.calls.count == calls)
+    }
+
+    @Test func inventoryPathsAndEffectiveVersionsFailClosed() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = fixture.store()
+        try await store.installAfterApproval(.init(pin: node, node: node))
+        try await store.installAfterApproval(.init(pin: npm, node: node))
+        let bundled = try await store.preflight(node: node)
+        let standalone = try await store.preflight(node: node, manager: .exact(npm))
+        // A different exact prefix in the same provider root is not a legitimate result.
+        await fixture.overridePath(for: npm, to: bundled.managerEntry.path)
+        await #expect(throws: Attention.self) { try await store.preflight(node: node, manager: .exact(npm)) }
+        await fixture.overridePath(for: npm, to: "relative/npm")
+        await #expect(throws: Attention.self) { try await store.preflight(node: node, manager: .exact(npm)) }
+        await fixture.overridePath(for: npm, to: nil)
+        await fixture.overrideVersion(for: standalone.managerEntry.path, to: "11.9.1")
+        do {
+            _ = try await store.preflight(node: node, manager: .exact(npm))
+            Issue.record("Inventory and a contained path do not establish effective version")
+        } catch Attention.probeFailed { }
+        let outside = fixture.base.appendingPathComponent("outside")
+        try FileManager.default.moveItem(at: bundled.nodeExecutable, to: outside)
+        try FileManager.default.createSymbolicLink(at: bundled.nodeExecutable, withDestinationURL: outside)
+        try await store.refreshOffline(.node)
+        #expect(await store.snapshot().nodes.isEmpty)
+        await #expect(throws: Attention.self) { try await store.preflight(node: node) }
+    }
+
+    @Test func uncertainInstallRequiresActualReinspectionAndDoesNotReinstallExistingVersion() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = fixture.store()
+        await fixture.interruptNextInstall()
+        do {
+            try await store.installAfterApproval(.init(pin: node, node: node))
+            Issue.record("Unconfirmed cleanup must not mark this install ready")
+        } catch Attention.cleanupUnconfirmed { }
+        #expect(await store.snapshot().nodes.isEmpty)
+        #expect(await fixture.cliCalls.last == ["install", "core:node@24.2.0"])
+        // Simulate Step 2.3 having established that the previous operation has stopped.
+        let reopened = fixture.store()
+        #expect(await reopened.snapshot().nodes.isEmpty)
+        _ = try await reopened.preflight(node: node)
+        #expect(await reopened.snapshot().nodes == [node])
+        try await reopened.installAfterApproval(.init(pin: node, node: node))
+        #expect(await fixture.cliCalls.filter { $0[0] == "install" }.count == 1)
+    }
+
+    private nonisolated static func temporaryFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let physical = try #require(realpath(folder.path, nil))
+        defer { free(physical) }
+        return URL(fileURLWithPath: String(cString: physical), isDirectory: true)
+    }
+
+    private actor Fixture {
+        nonisolated let base: URL
+        private let mise: URL
+        private var data: URL?
+        private var installed: [String: URL] = [:]
+        private var overrides: [String: String] = [:]
+        private var versions: [String: String] = [:]
+        private var remoteWorks = true
+        private var interrupt = false
+        private(set) var calls: [StructuredInvocation] = []
+        var cliCalls: [[String]] { calls.filter { $0.executable == mise }.map { Array($0.arguments.dropFirst(2)) } }
+
+        init() throws {
+            base = try ManagedToolchainTests.temporaryFolder()
+            mise = base.appendingPathComponent("fake-mise")
+        }
+
+        nonisolated func remove() { try? FileManager.default.removeItem(at: base) }
+        nonisolated func store() -> ManagedToolchain {
+            ManagedToolchain(root: base.appendingPathComponent("private store"), verifiedProvider: { self.mise },
+                             run: { invocation, _ in await self.respond(invocation) })
+        }
+        func remoteUnavailable() { remoteWorks = false }
+        func interruptNextInstall() { interrupt = true }
+        func addInstalled(_ pin: Pin) throws { try create(backend(pin.tool) + "@" + pin.version) }
+        func overridePath(for pin: Pin, to path: String?) { overrides[backend(pin.tool) + "@" + pin.version] = path }
+        func overrideVersion(for path: String, to version: String) { versions[path] = version }
+
+        private func backend(_ tool: Tool) -> String {
+            switch tool {
+            case .node: "core:node"
+            case .npm: "aqua:npm/cli"
+            case .pnpm: "aqua:pnpm/pnpm"
+            }
+        }
+
+        private func create(_ request: String) throws {
+            let parent = try #require(data)
+            let prefix = parent.appendingPathComponent("arbitrary-layout", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)
+            installed[request] = prefix
+            let version = String(request.split(separator: "@")[1])
+            let entries = if request.hasPrefix("core:node@") { ["node": "v" + version, "npm": "11.0.2"] }
+                else if request.hasPrefix("aqua:npm/cli@") { ["npm": version] } else { ["pnpm": version] }
+            for (name, output) in entries {
+                let path = prefix.appendingPathComponent(name == "npm" ? "npm-cli.js" : name)
+                try Data("inert".utf8).write(to: path)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
+                versions[path.path] = output
+                if name == "npm" {
+                    try FileManager.default.createSymbolicLink(atPath: prefix.appendingPathComponent(name).path,
+                                                               withDestinationPath: "npm-cli.js")
+                }
+            }
+        }
+
+        private func respond(_ call: StructuredInvocation) -> ProvisioningProcessResult {
+            calls.append(call)
+            if call.executable != mise {
+                if call.arguments.last == "--version" {
+                    let path = call.arguments.first?.hasSuffix("/npm-cli.js") == true ? call.arguments[0] : call.executable.path
+                    return result(versions[path])
+                }
+                return result("workload")
+            }
+            #expect(Array(call.arguments.prefix(2)) == ["--no-config", "--no-hooks"])
+            let args = Array(call.arguments.dropFirst(2))
+            #expect(call.folder.path == base.appendingPathComponent("private store/context").path)
+            #expect(call.environment["PATH"] == "/usr/bin:/bin")
+            #expect(call.environment["MISE_OFFLINE"] == (["install", "ls-remote"].contains(args[0]) ? "0" : "1"))
+            #expect(call.environment["MISE_AUTO_INSTALL"] == "0")
+            #expect(call.environment["MISE_NODE_VERIFY"] == "1")
+            for key in ["HOME", "MISE_DATA_DIR", "MISE_CONFIG_DIR", "MISE_CACHE_DIR", "MISE_STATE_DIR"] {
+                #expect(call.environment[key] == call.folder.appendingPathComponent(key).path)
+            }
+            for key in ["MISE_REGISTRY", "MISE_NODE_MIRROR_URL", "ZDOTDIR", "NODE_OPTIONS", "MISE_TRUSTED_CONFIG_PATHS"] {
+                #expect(call.environment[key] == nil)
+            }
+            data = call.environment["MISE_DATA_DIR"].map { URL(fileURLWithPath: $0) }
+            switch args[0] {
+            case "ls-remote":
+                return result(remoteWorks ? #"["24.2.0","24.10.0","25.0.0","99.0.0-rc.1","latest","--flag"]"# : nil)
+            case "ls":
+                let rows: [[String: Any]] = installed.filter { $0.key.hasPrefix(args[3] + "@") }.map {
+                    ["version": String($0.key.split(separator: "@")[1]), "installed": true, "install_path": $0.value.path]
+                }
+                return result((try? JSONSerialization.data(withJSONObject: rows)).flatMap { String(data: $0, encoding: .utf8) })
+            case "install":
+                do { try create(args[1]) } catch { Issue.record(error); return result(nil) }
+                if interrupt {
+                    interrupt = false
+                    return .init(succeeded: false, stdout: "", stderr: "interrupted", terminationStatus: -1,
+                                 timedOut: false, cancelled: true, cleanupUnconfirmed: true)
+                }
+                return result("")
+            case "which":
+                return result(overrides[args[2]] ?? installed[args[2]]?.appendingPathComponent(args[3]).path)
+            default:
+                Issue.record("Unexpected provider operation: \(args)")
+                return result(nil)
+            }
+        }
+
+        private func result(_ stdout: String?) -> ProvisioningProcessResult {
+            .init(succeeded: stdout != nil, stdout: stdout.map { $0 + "\n" } ?? "", stderr: "",
+                  terminationStatus: stdout == nil ? 1 : 0, timedOut: false)
+        }
+    }
+}

@@ -44,11 +44,23 @@ nonisolated private enum ProvisioningProcessError: LocalizedError, Sendable {
     }
 }
 
+nonisolated enum ProvisioningStdoutCapture: Sendable {
+    case diagnosticTail
+    case managedJSON
+
+    static let managedJSONLimit = 4 * 1024 * 1024
+}
+
 nonisolated private final class ProvisioningOutputCollector: @unchecked Sendable {
     private static let maximumBytes = 12_000
     private let lock = NSLock()
     private let streaming: ProvisioningStreamingState?
-    init(streaming: ProvisioningStreamingState? = nil) { self.streaming = streaming }
+    private let stdoutCapture: ProvisioningStdoutCapture
+
+    init(streaming: ProvisioningStreamingState?, stdoutCapture: ProvisioningStdoutCapture) {
+        self.streaming = streaming
+        self.stdoutCapture = stdoutCapture
+    }
     private var stdoutStorage = Data()
     private var stderrStorage = Data()
     private var stdoutTruncated = false
@@ -71,7 +83,20 @@ nonisolated private final class ProvisioningOutputCollector: @unchecked Sendable
         }
         lock.lock(); defer { lock.unlock() }
         switch stream {
-        case .stdout: appendTail(data, to: &stdoutStorage, truncated: &stdoutTruncated)
+        case .stdout:
+            switch stdoutCapture {
+            case .diagnosticTail:
+                appendTail(data, to: &stdoutStorage, truncated: &stdoutTruncated)
+            case .managedJSON:
+                // Keep the whole document or none of it. Continue draining on overflow.
+                guard !stdoutTruncated else { return }
+                if data.count <= ProvisioningStdoutCapture.managedJSONLimit - stdoutStorage.count {
+                    stdoutStorage.append(data)
+                } else {
+                    stdoutTruncated = true
+                    stdoutStorage = Data()
+                }
+            }
         case .stderr: appendTail(data, to: &stderrStorage, truncated: &stderrTruncated)
         }
     }
@@ -133,7 +158,8 @@ nonisolated enum ProvisioningCommandRunner {
     nonisolated static func runCancellable(
         _ executableURL: URL, arguments: [String], environment: [String: String] = [:],
         timeout: TimeInterval = ProvisioningConfiguration.commandTimeout,
-        isolatedWorkingDirectory: URL? = nil
+        isolatedWorkingDirectory: URL? = nil,
+        stdoutCapture: ProvisioningStdoutCapture = .diagnosticTail
     ) async -> ProvisioningProcessResult {
         let state = ProvisioningDrainCancellation()
         let childEnvironment = isolatedWorkingDirectory == nil
@@ -145,7 +171,7 @@ nonisolated enum ProvisioningCommandRunner {
                     continuation.resume(returning: runSynchronously(
                         executableURL: executableURL, arguments: arguments, environment: childEnvironment,
                         label: nil, timeout: timeout, commandCancellation: state,
-                        workingDirectory: isolatedWorkingDirectory))
+                        workingDirectory: isolatedWorkingDirectory, stdoutCapture: stdoutCapture))
                 }
             }
         } onCancel: { state.cancel() }
@@ -179,7 +205,8 @@ nonisolated enum ProvisioningCommandRunner {
         timeout: TimeInterval,
         streaming: ProvisioningStreamingState? = nil,
         commandCancellation: ProvisioningDrainCancellation? = nil,
-        workingDirectory: URL? = nil
+        workingDirectory: URL? = nil,
+        stdoutCapture: ProvisioningStdoutCapture = .diagnosticTail
     ) -> ProvisioningProcessResult {
         if commandCancellation?.isCancelled == true {
             return .init(succeeded: false, stdout: "", stderr: "", terminationStatus: -1, timedOut: false, cancelled: true)
@@ -202,7 +229,7 @@ nonisolated enum ProvisioningCommandRunner {
             )
         }
 
-        let collector = ProvisioningOutputCollector(streaming: streaming)
+        let collector = ProvisioningOutputCollector(streaming: streaming, stdoutCapture: stdoutCapture)
         let cancellation = ProvisioningDrainCancellation()
         let drains = DispatchGroup()
         drains.enter()
@@ -281,7 +308,8 @@ nonisolated enum ProvisioningCommandRunner {
         let terminationStatus = exitCode(status)
         let output = collector.snapshot
         return ProvisioningProcessResult(
-            succeeded: !timedOut && outputCollected && groupWasClean && terminationStatus == 0,
+            succeeded: !timedOut && outputCollected && groupWasClean && terminationStatus == 0
+                && (stdoutCapture != .managedJSON || !output.stdoutTruncated),
             stdout: output.stdout,
             stderr: output.stderr,
             terminationStatus: terminationStatus,
