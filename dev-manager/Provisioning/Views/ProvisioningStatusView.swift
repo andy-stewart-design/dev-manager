@@ -610,15 +610,13 @@ struct ProvisioningInfoButton: View {
 
 struct ProjectToolsSection: View {
     @ObservedObject var store: ManagedStoreOperations
-    @State private var approval: ManagedStoreOperations.Approval?
-    @State private var confirming = false
     @State private var isRefreshing = false
 
     private var job: ManagedStoreOperations.State? { store.providerJob.flatMap { store.states[$0] } }
 
     var body: some View {
         let status = presentation
-        ProvisioningStatusView.statusRow(title: "Project tools", state: status.state, detail: status.detail,
+        ProvisioningStatusView.statusRow(title: "Project tools", state: status.state, detail: detail,
                                          showDetails: false, subtitle: status.subtitle) {
             HStack {
                 if job == .waiting || job == .working {
@@ -632,11 +630,12 @@ struct ProjectToolsSection: View {
                         .accessibilityLabel("Check private mise installation")
                         .disabled(isRefreshing)
                     if store.canReviewProvider {
-                        Button("Install mise") {
-                            approval = store.reviewProvider()
-                            confirming = approval != nil
+                        Button("Install") {
+                            guard !isRefreshing, let approval = store.reviewProvider() else { return }
+                            store.approve(approval)
                         }
                         .buttonStyle(.bordered)
+                        .accessibilityLabel("Install mise")
                         .disabled(isRefreshing)
                     }
                 }
@@ -644,15 +643,6 @@ struct ProjectToolsSection: View {
             .frame(minWidth: ProvisioningStatusView.Layout.actionColumnMinimumWidth, alignment: .trailing)
         }
         .task { await refresh() }
-        .confirmationDialog("Install private mise?", isPresented: $confirming, titleVisibility: .visible) {
-            Button("Install mise") {
-                if let approval { store.approve(approval) }
-                approval = nil
-            }
-            Button("Cancel", role: .cancel) { approval = nil }
-        } message: {
-            Text("Download and verify only mise \(PrivateMiseProvisioning.Release.arm64.version) in the app’s private store. No administrator access, Apple developer tools, or Homebrew is needed. No project tools or dependencies will be installed, and shell files will not change.")
-        }
     }
 
     private func refresh() async {
@@ -662,7 +652,15 @@ struct ProjectToolsSection: View {
         await store.refreshProvider()
     }
 
-    var detail: String { presentation.detail }
+    var detail: String {
+        let status = presentation.detail
+        guard !isRefreshing, store.canReviewProvider else { return status }
+        return """
+        \(status)
+
+        Mise manages project tool versions. Install downloads the pinned mise \(PrivateMiseProvisioning.Release.arm64.version) from the official GitHub release and verifies its checksum before use in the app’s private store. It does not change shell files or install project tools or dependencies.
+        """
+    }
 
     private var presentation: (state: ProvisioningCheck.State, subtitle: String, detail: String) {
         if job == .waiting {
