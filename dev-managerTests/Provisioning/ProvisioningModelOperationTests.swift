@@ -71,8 +71,8 @@ struct ProvisioningModelOperationTests {
         #expect(model.operationState == nil)
     }
 
-    @Test("runtime installation nests preflight and post-install inspection")
-    func nestedRuntimeInstallation() async {
+    @Test("GitHub CLI installation nests preflight and post-install inspection")
+    func nestedGitHubCLIInstallation() async {
         let fullGate = AsyncGate<ProvisioningInspection>()
         let preflightGate = AsyncGate<ProvisioningTargetedInspection>()
         let installGate = AsyncGate<ProvisioningProcessResult>()
@@ -81,35 +81,38 @@ struct ProvisioningModelOperationTests {
             adminEligibility: { .administrator },
             inspect: { await fullGate.wait() },
             inspectTarget: { _ in
-                // The first and second runtime inspections are deliberately
-                // controlled in order by the test's separate gates below.
+                // The test releases preflight and postflight separately.
                 await preflightGate.wait()
             },
-            installFNM: { await installGate.wait() },
+            installGitHubCLI: { await installGate.wait() },
             recordInstallation: { label, result in recorder.record(label, result) }
         )
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()
         let fullTask = Task { await model.checkAgain() }
         await fullGate.waitUntilStarted()
-        await fullGate.resolve(inspection(fnmState: .missing("fnm missing"), nodeState: .missing("Node missing"), pnpmState: .unverified("Node required")))
+        await fullGate.resolve(inspection(githubCLIState: .missing("gh missing")))
         await fullTask.value
 
-        let installTask = Task { await model.installRuntimeTool(.fnm) }
+        #expect(model.canInstallGitHubCLI)
+        model.isShowingToolConsent = true
+        #expect(model.isBusy && !model.canInstallGitHubCLI)
+        let installTask = Task { await model.installTool(.githubCLI) }
         await preflightGate.waitUntilStarted()
         guard case let .tool(_, target, phase) = model.operationState else {
-            Issue.record("runtime operation was not active")
+            Issue.record("GitHub CLI operation was not active")
             return
         }
-        #expect(target == .fnm)
+        #expect(target == .githubCLI)
+        #expect(!model.isShowingToolConsent)
         guard case .preflight = phase else {
-            Issue.record("runtime operation did not enter preflight")
+            Issue.record("GitHub CLI operation did not enter preflight")
             return
         }
-        await preflightGate.resolve(targetedInspection(.fnm, fnmState: .missing("fnm still missing"), fnmURL: URL(fileURLWithPath: "/tmp/fnm")))
+        await preflightGate.resolve(targetedInspection(.githubCLI, githubCLIState: .missing("gh still missing")))
         await installGate.waitUntilStarted()
         guard case let .tool(_, _, installPhase) = model.operationState else {
-            Issue.record("runtime operation ended before installation")
+            Issue.record("GitHub CLI operation ended before installation")
             return
         }
         #expect(installPhase == .installing)
@@ -117,12 +120,12 @@ struct ProvisioningModelOperationTests {
         await preflightGate.waitUntilStarted(2)
         guard case let .tool(_, _, postPhase) = model.operationState,
               case .reinspecting = postPhase else {
-            Issue.record("runtime operation did not enter postflight")
-            await preflightGate.resolve(targetedInspection(.fnm))
+            Issue.record("GitHub CLI operation did not enter postflight")
+            await preflightGate.resolve(targetedInspection(.githubCLI))
             await installTask.value
             return
         }
-        await preflightGate.resolve(targetedInspection(.fnm, fnmState: .ready("fnm ready"), fnmURL: URL(fileURLWithPath: "/tmp/fnm")))
+        await preflightGate.resolve(targetedInspection(.githubCLI, githubCLIState: .ready("gh ready")))
         await installTask.value
         #expect(model.operationState == nil)
         #expect(recorder.value == 1)
@@ -132,7 +135,7 @@ struct ProvisioningModelOperationTests {
     @Test("cancelled full inspection retains ownership until drain")
     func cancelledFullInspectionRetainsOwnershipUntilDrain() async {
         let inspectionProbe = InspectionProbe<ProvisioningInspection>()
-        await inspectionProbe.resolve(inspection(fnmState: .missing("initial fnm missing")))
+        await inspectionProbe.resolve(inspection(githubCLIState: .missing("initial gh missing")))
         let targetProbe = InspectionProbe<ProvisioningTargetedInspection>()
         let calls = CallCounter()
         let installCalls = CallCounter()
@@ -145,7 +148,7 @@ struct ProvisioningModelOperationTests {
                 }
             },
             inspectTarget: { _ in await targetProbe.wait() },
-            installFNM: {
+            installGitHubCLI: {
                 _ = await installCalls.next()
                 return successfulProcess()
             }
@@ -154,7 +157,7 @@ struct ProvisioningModelOperationTests {
         await model.refreshAdminEligibilityOnOpen()
         await model.checkAgain()
         let checksBeforeCancellation = model.checks
-        let contextBeforeCancellation = model.runtimeContext
+        let contextBeforeCancellation = model.githubCLIContext
         let failureLogBeforeCancellation = model.installationFailureLogURL
 
         let cancelled = Task { await model.checkAgain() }
@@ -167,32 +170,32 @@ struct ProvisioningModelOperationTests {
         // The old probe owns the model: neither a new check nor an eligible
         // install may reach its dependency while that probe is suspended.
         await model.checkAgain()
-        await model.installRuntimeTool(.fnm)
+        await model.installTool(.githubCLI)
         #expect(await inspectionProbe.calls == 2)
         #expect(await targetProbe.calls == 0)
         #expect(await installCalls.value == 0)
 
-        await inspectionProbe.resolve(inspection(fnmState: .ready("stale returned fnm")))
+        await inspectionProbe.resolve(inspection(githubCLIState: .ready("stale returned gh")))
         await cancelled.value
         #expect(model.operationState == nil)
         #expect(model.checks == checksBeforeCancellation)
-        #expect(model.runtimeContext == contextBeforeCancellation)
+        #expect(model.githubCLIContext == contextBeforeCancellation)
         #expect(model.messagePresentation == .progress("Inspecting installed tools…"))
         #expect(model.installationFailureLogURL == failureLogBeforeCancellation)
 
         let current = Task { await model.checkAgain() }
         await inspectionProbe.waitUntilStarted(3)
-        await inspectionProbe.resolve(inspection(fnmState: .ready("current fnm")))
+        await inspectionProbe.resolve(inspection(githubCLIState: .ready("current gh")))
         await current.value
-        #expect(model.checks.first(where: { $0.id == .fnm })?.state == .ready("current fnm"))
+        #expect(model.checks.first(where: { $0.id == .githubCLI })?.state == .ready("current gh"))
     }
 
     @Test("cancelled targeted inspection retains ownership until drain")
     func cancelledTargetedInspectionRetainsOwnershipUntilDrain() async {
         let fullProbe = InspectionProbe<ProvisioningInspection>()
-        await fullProbe.resolve(inspection(fnmState: .missing("fnm missing")))
+        await fullProbe.resolve(inspection(githubCLIState: .missing("gh missing")))
         let targetProbe = InspectionProbe<ProvisioningTargetedInspection>()
-        let target = ProvisioningCheck.ID.fnm
+        let target = ProvisioningCheck.ID.githubCLI
         let dependencies = ProvisioningModelDependencies(
             adminEligibility: { .administrator },
             inspect: { await fullProbe.wait() },
@@ -212,20 +215,20 @@ struct ProvisioningModelOperationTests {
 
         await model.checkAgain()
         await model.checkTool(target)
-        await model.installRuntimeTool(target)
+        await model.installTool(target)
         #expect(await targetProbe.calls == 1)
 
-        await targetProbe.resolve(targetedInspection(target, fnmState: .ready("stale returned fnm"), fnmURL: URL(fileURLWithPath: "/tmp/stale-fnm")))
+        await targetProbe.resolve(targetedInspection(target, githubCLIState: .ready("stale returned gh")))
         await cancelled.value
         #expect(model.operationState == nil)
         #expect(model.checks == checksBeforeCancellation)
-        #expect(model.messagePresentation == .progress("Checking Fast Node Manager (fnm)…"))
+        #expect(model.messagePresentation == .progress("Checking GitHub CLI…"))
 
         let current = Task { await model.checkTool(target) }
         await targetProbe.waitUntilStarted(2)
-        await targetProbe.resolve(targetedInspection(target, fnmState: .ready("current fnm"), fnmURL: URL(fileURLWithPath: "/tmp/current-fnm")))
+        await targetProbe.resolve(targetedInspection(target, githubCLIState: .ready("current gh")))
         await current.value
-        #expect(model.checks.first(where: { $0.id == target })?.state == .ready("current fnm"))
+        #expect(model.checks.first(where: { $0.id == target })?.state == .ready("current gh"))
     }
 
     @Test("cancelled installation keeps ownership until the installer returns")
@@ -239,7 +242,7 @@ struct ProvisioningModelOperationTests {
             adminEligibility: { .administrator },
             inspect: { await fullGate.wait() },
             inspectTarget: { _ in await preflightGate.wait() },
-            installFNM: {
+            installGitHubCLI: {
                 _ = await installCalls.next()
                 return await installGate.wait()
             },
@@ -249,21 +252,21 @@ struct ProvisioningModelOperationTests {
         await model.refreshAdminEligibilityOnOpen()
         let fullTask = Task { await model.checkAgain() }
         await fullGate.waitUntilStarted()
-        await fullGate.resolve(inspection(fnmState: .missing("fnm missing"), nodeState: .missing("Node missing"), pnpmState: .unverified("Node required")))
+        await fullGate.resolve(inspection(githubCLIState: .missing("gh missing")))
         await fullTask.value
 
-        let cancelled = Task { await model.installRuntimeTool(.fnm) }
+        let cancelled = Task { await model.installTool(.githubCLI) }
         await preflightGate.waitUntilStarted()
-        await preflightGate.resolve(targetedInspection(.fnm, fnmState: .missing("fnm still missing")))
+        await preflightGate.resolve(targetedInspection(.githubCLI, githubCLIState: .missing("gh still missing")))
         await installGate.waitUntilStarted()
-        #expect(model.isInstallingRuntime)
+        #expect(model.isInstallingGitHubCLI)
         cancelled.cancel()
         #expect(model.isBusy)
-        #expect(model.isInstallingRuntime)
+        #expect(model.isInstallingGitHubCLI)
         #expect(await installCalls.value == 1)
 
         // A second install is refused while the real installer is still suspended.
-        await model.installRuntimeTool(.fnm)
+        await model.installTool(.githubCLI)
         #expect(await installCalls.value == 1)
         #expect(model.isBusy)
 
@@ -336,17 +339,45 @@ struct ProvisioningModelOperationTests {
         await newerInspection.value
     }
 
+    @Test("Homebrew handoff requires a fresh check before reporting Ready")
+    func homebrewHandoffNeedsRecheck() async {
+        let package = URL(fileURLWithPath: "/tmp/Homebrew.pkg")
+        let inspections = CallCounter()
+        let model = ProvisioningModel(dependencies: .init(
+            adminEligibility: { .administrator },
+            inspect: { inspection(homebrewState: .missing("Homebrew missing")) },
+            inspectTarget: { id in
+                #expect(id == .homebrew)
+                let state: ProvisioningCheck.State = await inspections.next() == 0 ? .missing("still missing") : .ready("Homebrew verified")
+                return .init(checks: [.init(id: id, state: state)])
+            },
+            downloadHomebrew: { onDownloadReady in await onDownloadReady(); return package },
+            openHomebrewPackage: { url in #expect(url == package); return true }
+        ))
+        await model.refreshAdminEligibilityOnOpen()
+        await model.checkAgain()
+        #expect(model.canRequestHomebrew)
+        model.isShowingToolConsent = true
+        await model.installTool(.homebrew)
+        #expect(!model.isBusy && model.homebrewHandoffNeedsCheck)
+        #expect(!model.canRequestHomebrew)
+        #expect(model.rowAction(for: .homebrew).label == "Check installation")
+        await model.checkTool(.homebrew)
+        #expect(!model.homebrewHandoffNeedsCheck)
+        #expect(model.checks.first(where: { $0.id == .homebrew })?.state == .ready("Homebrew verified"))
+    }
+
     @Test("cancelled preflight retains parent tool ownership and never installs")
     func cancelledPreflightRetainsParentOwnership() async {
         let fullProbe = InspectionProbe<ProvisioningInspection>()
-        await fullProbe.resolve(inspection(fnmState: .missing("fnm missing"), nodeState: .missing("Node missing"), pnpmState: .unverified("Node required")))
+        await fullProbe.resolve(inspection(githubCLIState: .missing("gh missing")))
         let preflightProbe = InspectionProbe<ProvisioningTargetedInspection>()
         let installCalls = CallCounter()
         let dependencies = ProvisioningModelDependencies(
             adminEligibility: { .administrator },
             inspect: { await fullProbe.wait() },
             inspectTarget: { _ in await preflightProbe.wait() },
-            installFNM: {
+            installGitHubCLI: {
                 _ = await installCalls.next()
                 return successfulProcess()
             }
@@ -355,16 +386,16 @@ struct ProvisioningModelOperationTests {
         await model.refreshAdminEligibilityOnOpen()
         await model.checkAgain()
 
-        let cancelled = Task { await model.installRuntimeTool(.fnm) }
+        let cancelled = Task { await model.installTool(.githubCLI) }
         await preflightProbe.waitUntilStarted()
         let ownership = model.operationState
         cancelled.cancel()
         #expect(model.operationState == ownership)
         #expect(model.isBusy)
-        await model.installRuntimeTool(.fnm)
+        await model.installTool(.githubCLI)
         #expect(await installCalls.value == 0)
 
-        await preflightProbe.resolve(targetedInspection(.fnm, fnmState: .missing("stale preflight")))
+        await preflightProbe.resolve(targetedInspection(.githubCLI, githubCLIState: .missing("stale preflight")))
         await cancelled.value
         #expect(model.operationState == nil)
         #expect(await installCalls.value == 0)
@@ -373,7 +404,7 @@ struct ProvisioningModelOperationTests {
     @Test("cancelled postflight retains parent ownership and suppresses returned inspection")
     func cancelledPostflightRetainsParentOwnership() async {
         let fullProbe = InspectionProbe<ProvisioningInspection>()
-        await fullProbe.resolve(inspection(fnmState: .missing("fnm missing"), nodeState: .missing("Node missing"), pnpmState: .unverified("Node required")))
+        await fullProbe.resolve(inspection(githubCLIState: .missing("gh missing")))
         let targetProbe = InspectionProbe<ProvisioningTargetedInspection>()
         let installStarted = AsyncSignal()
         let recorder = InstallationRecorderBox()
@@ -381,7 +412,7 @@ struct ProvisioningModelOperationTests {
             adminEligibility: { .administrator },
             inspect: { await fullProbe.wait() },
             inspectTarget: { _ in await targetProbe.wait() },
-            installFNM: {
+            installGitHubCLI: {
                 await installStarted.signal()
                 return successfulProcess()
             },
@@ -390,9 +421,9 @@ struct ProvisioningModelOperationTests {
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()
         await model.checkAgain()
-        let installTask = Task { await model.installRuntimeTool(.fnm) }
+        let installTask = Task { await model.installTool(.githubCLI) }
         await targetProbe.waitUntilStarted()
-        await targetProbe.resolve(targetedInspection(.fnm, fnmState: .missing("preflight missing")))
+        await targetProbe.resolve(targetedInspection(.githubCLI, githubCLIState: .missing("preflight missing")))
         await installStarted.wait()
         await targetProbe.waitUntilStarted(2)
         let checksBeforeCancellation = model.checks
@@ -401,22 +432,22 @@ struct ProvisioningModelOperationTests {
         #expect(model.operationState == ownership)
         #expect(model.isBusy)
 
-        await targetProbe.resolve(targetedInspection(.fnm, fnmState: .ready("stale postflight"), fnmURL: URL(fileURLWithPath: "/tmp/stale-postflight")))
+        await targetProbe.resolve(targetedInspection(.githubCLI, githubCLIState: .ready("stale postflight")))
         await installTask.value
         #expect(model.operationState == nil)
         #expect(model.checks == checksBeforeCancellation)
-        #expect(model.checks.first(where: { $0.id == .fnm })?.state == .missing("preflight missing"))
-        #expect(model.runtimeContext == nil)
+        #expect(model.checks.first(where: { $0.id == .githubCLI })?.state == .missing("preflight missing"))
+        #expect(model.githubCLIContext == nil)
         #expect(recorder.value == 1)
 
-        let current = Task { await model.checkTool(.fnm) }
+        let current = Task { await model.checkTool(.githubCLI) }
         await targetProbe.waitUntilStarted(3)
-        await targetProbe.resolve(targetedInspection(.fnm, fnmState: .ready("current fnm"), fnmURL: URL(fileURLWithPath: "/tmp/current-fnm")))
+        await targetProbe.resolve(targetedInspection(.githubCLI, githubCLIState: .ready("current gh")))
         await current.value
-        #expect(model.checks.first(where: { $0.id == .fnm })?.state == .ready("current fnm"))
+        #expect(model.checks.first(where: { $0.id == .githubCLI })?.state == .ready("current gh"))
     }
 
-    @Test("failed runtime installation always returns to idle")
+    @Test("failed GitHub CLI installation always returns to idle")
     func failedInstallationFinishes() async {
         let fullGate = AsyncGate<ProvisioningInspection>()
         let targetGate = AsyncGate<ProvisioningTargetedInspection>()
@@ -426,22 +457,22 @@ struct ProvisioningModelOperationTests {
             adminEligibility: { .administrator },
             inspect: { await fullGate.wait() },
             inspectTarget: { _ in await targetGate.wait() },
-            installFNM: { await installGate.wait() },
+            installGitHubCLI: { await installGate.wait() },
             recordInstallation: { label, result in recorder.record(label, result) }
         )
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()
         let fullTask = Task { await model.checkAgain() }
         await fullGate.waitUntilStarted()
-        await fullGate.resolve(inspection(fnmState: .missing("fnm missing"), nodeState: .missing("Node missing"), pnpmState: .unverified("Node required")))
+        await fullGate.resolve(inspection(githubCLIState: .missing("gh missing")))
         await fullTask.value
-        let installTask = Task { await model.installRuntimeTool(.fnm) }
+        let installTask = Task { await model.installTool(.githubCLI) }
         await targetGate.waitUntilStarted()
-        await targetGate.resolve(targetedInspection(.fnm, fnmState: .missing("still missing")))
+        await targetGate.resolve(targetedInspection(.githubCLI, githubCLIState: .missing("still missing")))
         await installGate.waitUntilStarted()
         await installGate.resolve(failedProcess())
         await targetGate.waitUntilStarted(2)
-        await targetGate.resolve(targetedInspection(.fnm, fnmState: .missing("still missing")))
+        await targetGate.resolve(targetedInspection(.githubCLI, githubCLIState: .missing("still missing")))
         await installTask.value
         #expect(model.operationState == nil)
         #expect(model.messagePresentation?.isError == true)
@@ -590,40 +621,39 @@ private actor InspectionProbe<Value: Sendable> {
 
 private func inspection(
     developerToolsState: ProvisioningCheck.State = .ready("developer tools"),
-    fnmState: ProvisioningCheck.State = .ready("fnm"),
-    nodeState: ProvisioningCheck.State = .ready("Node"),
-    pnpmState: ProvisioningCheck.State = .ready("pnpm")
+    homebrewState: ProvisioningCheck.State = .ready("Homebrew"),
+    githubCLIState: ProvisioningCheck.State = .ready("GitHub CLI")
 ) -> ProvisioningInspection {
     ProvisioningInspection(
         developerTools: ProvisioningCheck(id: .developerTools, state: developerToolsState),
         developerToolsExecutableURL: nil,
-        homebrew: ProvisioningCheck(id: .homebrew, state: .ready("Homebrew")),
-        fnm: ProvisioningCheck(id: .fnm, state: fnmState),
-        fnmExecutableURL: fnmState.isReady ? URL(fileURLWithPath: "/tmp/fnm") : nil,
-        chosenFNMDirectoryURL: nil,
-        node: ProvisioningCheck(id: .node, state: nodeState),
-        pnpm: ProvisioningCheck(id: .pnpm, state: pnpmState),
-        runtimeContext: nil
+        homebrew: ProvisioningCheck(id: .homebrew, state: homebrewState),
+        githubCLI: ProvisioningCheck(id: .githubCLI, state: githubCLIState),
+        githubCLIContext: gitHubCLIContext(for: githubCLIState)
     )
 }
 
 private func targetedInspection(
     _ target: ProvisioningCheck.ID,
     developerToolsState: ProvisioningCheck.State = .ready("developer tools"),
-    fnmState: ProvisioningCheck.State = .ready("fnm"),
-    fnmURL: URL? = URL(fileURLWithPath: "/tmp/fnm")
+    githubCLIState: ProvisioningCheck.State = .ready("GitHub CLI")
 ) -> ProvisioningTargetedInspection {
-    let state: ProvisioningCheck.State
+    let check: ProvisioningCheck
     switch target {
-    case .developerTools: state = developerToolsState
-    case .fnm: state = fnmState
-    default: state = .ready(target.title)
+    case .developerTools: check = .init(id: target, state: developerToolsState)
+    case .homebrew: check = .init(id: target, state: .ready(target.title))
+    case .githubCLI: check = .init(id: target, state: githubCLIState)
     }
     return ProvisioningTargetedInspection(
-        checks: [ProvisioningCheck(id: target, state: state)],
-        fnmExecutableURL: fnmURL,
-        runtimeContext: nil
+        checks: [check],
+        githubCLI: target == .githubCLI ? check : nil,
+        githubCLIContext: target == .githubCLI ? gitHubCLIContext(for: githubCLIState) : nil
     )
+}
+
+private func gitHubCLIContext(for state: ProvisioningCheck.State) -> ProvisioningGitHubCLIContext? {
+    guard case let .ready(label) = state else { return nil }
+    return .init(executableURL: URL(fileURLWithPath: "/tmp/gh"), version: label)
 }
 
 private func successfulProcess() -> ProvisioningProcessResult {

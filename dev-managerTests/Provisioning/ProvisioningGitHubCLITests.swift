@@ -5,7 +5,7 @@ import Testing
 
 @Suite("Provisioning GitHub CLI")
 struct ProvisioningGitHubCLITests {
-    @Test("GitHub CLI installation is independent of Node and reinspects after brew")
+    @Test("GitHub CLI installation is independent of the managed store and reinspects after brew")
     @MainActor
     func modelInstallsOnlyMissingCLI() async {
         let targetCalls = GitHubCLICallCounter()
@@ -18,12 +18,6 @@ struct ProvisioningGitHubCLITests {
                     developerTools: ProvisioningCheck(id: .developerTools, state: .ready("Apple")),
                     developerToolsExecutableURL: nil,
                     homebrew: homebrew,
-                    fnm: ProvisioningCheck(id: .fnm, state: .missing("Node is not installed")),
-                    fnmExecutableURL: nil,
-                    chosenFNMDirectoryURL: nil,
-                    node: ProvisioningCheck(id: .node, state: .missing("Node is not installed")),
-                    pnpm: ProvisioningCheck(id: .pnpm, state: .unverified("Node is not installed")),
-                    runtimeContext: nil,
                     githubCLI: ProvisioningCheck(id: .githubCLI, state: .missing("gh is not installed"))
                 )
             },
@@ -32,7 +26,7 @@ struct ProvisioningGitHubCLITests {
                 let state: ProvisioningCheck.State = call == 0 ? .missing("gh is not installed") : .ready("gh version 2.83.1")
                 let check = ProvisioningCheck(id: id, state: state)
                 return ProvisioningTargetedInspection(
-                    checks: [check], fnmExecutableURL: nil, runtimeContext: nil,
+                    checks: [check],
                     githubCLI: check,
                     githubCLIContext: state.isReady ? ProvisioningGitHubCLIContext(executableURL: URL(fileURLWithPath: "/opt/homebrew/bin/gh"), version: "2.83.1") : nil
                 )
@@ -46,7 +40,7 @@ struct ProvisioningGitHubCLITests {
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()
         await model.checkAgain()
-        #expect(model.checks.first(where: { $0.id == .node })?.state.isMissing == true)
+        #expect(model.managedStore == nil)
         #expect(model.canInstallGitHubCLI)
         await model.installGitHubCLI()
         #expect(await installCalls.value == 1)
@@ -65,7 +59,7 @@ struct ProvisioningGitHubCLITests {
         #expect(candidates.first?.path == "/opt/homebrew/bin/gh")
         #expect(candidates.contains(where: { $0.path == "/usr/local/bin/gh" }))
         #expect(candidates.contains(where: { $0.path == "/tmp/gh-home/.local/bin/gh" }))
-        #expect(candidates.count <= ProvisioningRuntimePolicy.maximumExecutableCandidates)
+        #expect(candidates.count <= ProvisioningGitHubCLIInspector.maximumExecutableCandidates)
         #expect(Set(candidates).count == candidates.count)
     }
 

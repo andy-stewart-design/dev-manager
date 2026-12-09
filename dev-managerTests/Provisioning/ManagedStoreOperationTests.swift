@@ -332,23 +332,46 @@ struct ManagedStoreOperationTests {
         #expect(await installRequests(fixture) == ["core:node@24.2.0"])
     }
 
-    @Test func projectToolsInspectionAndDeclinedConsentDoNotStartAcquisition() async throws {
+    @Test func projectToolsInstallOnlyPreparesPrivateMise() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
-        let owner = makeOwner(fixture, fixture.store())
-        let model = ProvisioningModel(dependencies: .init(adminEligibility: { .notAdministrator }), managedStore: owner)
+        let release = PrivateMiseProvisioning.Release.arm64
+        let mise = PrivateMiseProvisioning(root: fixture.base.appendingPathComponent("provider"), download: { source, stage in
+            #expect(source == release.url)
+            try Data("inert".utf8).write(to: stage)
+        }, integrity: { _, _ in true }, probe: { _, _, _ in
+            .init(succeeded: true, stdout: release.version, stderr: "", terminationStatus: 0, timedOut: false)
+        })
+        let owner = Owner(mise: mise, tools: fixture.store())
+        let dependencies = ProvisioningModelDependencies(adminEligibility: { .notAdministrator }, inspect: {
+            .init(developerTools: .init(id: .developerTools, state: .missing("missing")), developerToolsExecutableURL: nil,
+                  homebrew: .init(id: .homebrew, state: .missing("missing")))
+        })
+        let model = ProvisioningModel(dependencies: dependencies, managedStore: owner)
         let section = ProjectToolsSection(store: try #require(model.managedStore))
         await model.refreshAdminEligibilityOnOpen()
-        #expect(!model.isSupportedEnvironment)
+        await model.checkAgain()
+        #expect(!model.isSupportedEnvironment && !model.developerToolsReady)
         #expect(!owner.canReviewProvider)
         await owner.refreshProvider()
         #expect(section.detail.contains("Private mise is not installed"))
+        #expect(section.detail.contains("does not change shell files or install project tools or dependencies"))
         #expect(owner.canReviewProvider)
-        #expect(owner.reviewProvider() != nil) // Dismiss without approving.
         #expect(owner.providerJob == nil)
-        #expect(await prepareForApplicationTermination(loginCoordinator: nil, managedStore: owner) { true })
         #expect(owner.provider == .missing)
         #expect(await fixture.cliCalls.isEmpty)
+
+        section.installMise()
+        let id = try #require(owner.providerJob)
+        #expect(try await settled(owner, id) == .ready)
+        await owner.refreshProvider()
+        #expect(section.detail.contains("Ready — private mise verified"))
+        #expect(!owner.canReviewProvider)
+        #expect(await fixture.cliCalls.isEmpty)
+
+        let unavailable = ProvisioningModel(dependencies: dependencies, managedStoreIssue: "Store could not be opened.")
+        #expect(unavailable.managedStore == nil)
+        #expect(ProvisioningStatusView(model: unavailable).unavailableProjectToolsDetail == "Private mise is unavailable. Store could not be opened.")
     }
 
     @Test func quitOwnsProviderCancellationWithoutSetupView() async throws {

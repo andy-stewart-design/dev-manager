@@ -21,11 +21,6 @@ struct dev_managerApp: App {
         }
     }
 
-    init(managedStore: ManagedStoreOperations) {
-        self.managedStore = managedStore
-        managedStoreIssue = nil
-    }
-
     var body: some Scene {
         WindowGroup {
             ContentView(store: projectStore, runner: projectRunner, loginCoordinator: loginCoordinator, managedStore: managedStore, managedStoreIssue: managedStoreIssue)

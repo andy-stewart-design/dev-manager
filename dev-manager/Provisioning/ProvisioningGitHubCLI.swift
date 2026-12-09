@@ -15,6 +15,9 @@ nonisolated enum ProvisioningGitHubCLIInspector {
     typealias FileExists = @Sendable (String) -> Bool
     typealias IsExecutable = @Sendable (String) -> Bool
 
+    private static let maximumInheritedPATHEntries = 32
+    static let maximumExecutableCandidates = 8
+
     static func candidateURLs(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
@@ -26,12 +29,12 @@ nonisolated enum ProvisioningGitHubCLIInspector {
         ]
         let pathCandidates = (environment["PATH"] ?? "")
             .split(separator: ":", omittingEmptySubsequences: true)
-            .prefix(ProvisioningRuntimePolicy.maximumInheritedPATHEntries)
+            .prefix(maximumInheritedPATHEntries)
             .map { URL(fileURLWithPath: String($0), isDirectory: true).appendingPathComponent("gh") }
         var result = [URL]()
         for candidate in standard + pathCandidates where !result.contains(candidate) {
             result.append(candidate)
-            if result.count == ProvisioningRuntimePolicy.maximumExecutableCandidates { break }
+            if result.count == maximumExecutableCandidates { break }
         }
         return result
     }
@@ -114,8 +117,58 @@ nonisolated enum ProvisioningGitHubCLIInspector {
         let pieces = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
         guard pieces.count >= 3, pieces[0].lowercased() == "gh", pieces[1].lowercased() == "version" else { return nil }
         let token = pieces[2].trimmingCharacters(in: CharacterSet(charactersIn: "(),"))
-        guard token == pieces[2], ProvisioningRuntimePolicy.normalizedRuntimeVersion(token) != nil else { return nil }
+        guard token == pieces[2], normalizedVersion(token) != nil else { return nil }
         return token
     }
-}
 
+    private static func normalizedVersion(_ version: String) -> String? {
+        let value = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withoutPrefix = value.hasPrefix("v") ? String(value.dropFirst()) : value
+        guard !withoutPrefix.isEmpty else { return nil }
+
+        let plusParts = withoutPrefix.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)
+        guard plusParts.count <= 2, let main = plusParts.first, !main.isEmpty else { return nil }
+        let mainParts = main.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let base = mainParts.first, !base.isEmpty else { return nil }
+        let numbers = base.split(separator: ".", omittingEmptySubsequences: false)
+        guard numbers.count == 3,
+              numbers.allSatisfy({ validNumericVersionComponent(String($0)) }) else { return nil }
+
+        if mainParts.count == 2 {
+            let identifiers = mainParts[1].split(separator: ".", omittingEmptySubsequences: false)
+            guard !identifiers.isEmpty,
+                  identifiers.allSatisfy({ validVersionIdentifier(String($0), disallowLeadingZeroNumeric: true) }) else { return nil }
+        }
+        if plusParts.count == 2 {
+            let identifiers = plusParts[1].split(separator: ".", omittingEmptySubsequences: false)
+            guard !identifiers.isEmpty,
+                  identifiers.allSatisfy({ validVersionIdentifier(String($0), disallowLeadingZeroNumeric: false) }) else { return nil }
+        }
+        return withoutPrefix
+    }
+
+    private static func validNumericVersionComponent(_ component: String) -> Bool {
+        let scalars = Array(component.unicodeScalars)
+        guard !scalars.isEmpty,
+              scalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }) else { return false }
+        return scalars.count == 1 || scalars[0].value != 48
+    }
+
+    private static func validVersionIdentifier(_ identifier: String, disallowLeadingZeroNumeric: Bool) -> Bool {
+        let scalars = Array(identifier.unicodeScalars)
+        guard !scalars.isEmpty,
+              scalars.allSatisfy({
+                  ($0.value >= 48 && $0.value <= 57) ||
+                  ($0.value >= 65 && $0.value <= 90) ||
+                  ($0.value >= 97 && $0.value <= 122) ||
+                  $0.value == 45
+              }) else { return false }
+        if disallowLeadingZeroNumeric,
+           scalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+           scalars.count > 1,
+           scalars[0].value == 48 {
+            return false
+        }
+        return true
+    }
+}

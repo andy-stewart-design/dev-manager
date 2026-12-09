@@ -8,15 +8,8 @@ import Testing
 struct GitHubLoginModelTests {
     private func fullInspection() -> ProvisioningInspection {
         func ready(_ id: ProvisioningCheck.ID) -> ProvisioningCheck { .init(id: id, state: .ready("ready")) }
-        let root = URL(fileURLWithPath: "/tmp/fnm")
-        let bin = root.appendingPathComponent("node-versions/v22.14.0/installation/bin")
-        let runtime = ProvisioningRuntimeContext(
-            node: ProvisioningManagedNode.validated(reportedVersion: "v22.14.0", actualExecutablePath: bin.appendingPathComponent("node").path, selector: "v22.14.0", expectedExecutableURL: bin.appendingPathComponent("node"), root: root, executableAvailable: { _ in true }).node!,
-            pnpm: .init(version: "10.15.0", executableURL: bin.appendingPathComponent("pnpm")),
-            fnmExecutableURL: URL(fileURLWithPath: "/tmp/fnm-bin"), fnmSelector: "v22.14.0", chosenFNMDirectoryURL: root)
         return ProvisioningInspection(developerTools: ready(.developerTools), developerToolsExecutableURL: nil,
-            homebrew: ready(.homebrew), fnm: ready(.fnm), fnmExecutableURL: runtime.fnmExecutableURL,
-            chosenFNMDirectoryURL: root, node: ready(.node), pnpm: ready(.pnpm), runtimeContext: runtime,
+            homebrew: ready(.homebrew),
             githubCLI: ready(.githubCLI), githubCLIContext: .init(executableURL: URL(fileURLWithPath: "/tmp/gh"), version: "2.101.0"))
     }
 

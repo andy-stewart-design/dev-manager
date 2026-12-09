@@ -41,32 +41,25 @@ private actor SummaryGate {
 struct GitHubAuthModelTests {
     private func fullInspection(ready cliReady: Bool = true) -> ProvisioningInspection {
         func ready(_ id: ProvisioningCheck.ID) -> ProvisioningCheck { .init(id: id, state: .ready("ready")) }
-        let root = URL(fileURLWithPath: "/tmp/fnm")
-        let bin = root.appendingPathComponent("node-versions/v22.14.0/installation/bin")
-        let runtime = ProvisioningRuntimeContext(
-            node: ProvisioningManagedNode.validated(reportedVersion: "v22.14.0", actualExecutablePath: bin.appendingPathComponent("node").path, selector: "v22.14.0", expectedExecutableURL: bin.appendingPathComponent("node"), root: root, executableAvailable: { _ in true }).node!,
-            pnpm: .init(version: "10.15.0", executableURL: bin.appendingPathComponent("pnpm")),
-            fnmExecutableURL: URL(fileURLWithPath: "/tmp/fnm-bin"), fnmSelector: "v22.14.0", chosenFNMDirectoryURL: root)
         return ProvisioningInspection(developerTools: ready(.developerTools), developerToolsExecutableURL: nil,
-            homebrew: ready(.homebrew), fnm: ready(.fnm), fnmExecutableURL: runtime.fnmExecutableURL,
-            chosenFNMDirectoryURL: root, node: ready(.node), pnpm: ready(.pnpm), runtimeContext: runtime,
+            homebrew: ready(.homebrew),
             githubCLI: cliReady ? ready(.githubCLI) : .init(id: .githubCLI, state: .missing("missing")),
             githubCLIContext: cliReady ? .init(executableURL: URL(fileURLWithPath: "/tmp/gh"), version: "2.200.0") : nil)
     }
 
-    @Test("selected authentication is ready while summary is pending, and node refresh does not requery")
+    @Test("selected authentication is ready while summary is pending, and Homebrew refresh does not requery")
     func summaryIsIndependent() async {
         let gate = SummaryGate()
         let fixture = fullInspection()
         let selected = GitHubAuthStatus(host: "github.com", outcome: .authenticated(login: "alice", source: .stored), environmentCredential: nil)
         let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, _ in selected }, inspectGitHubAuthSummary: { _ in await gate.wait() }, inspect: { fixture }, inspectTarget: { id in
-            ProvisioningTargetedInspection(checks: [.init(id: id, state: .ready("ready"))], fnmExecutableURL: fixture.fnmExecutableURL, chosenFNMDirectoryURL: fixture.chosenFNMDirectoryURL, runtimeContext: fixture.runtimeContext)
+            ProvisioningTargetedInspection(checks: [.init(id: id, state: .ready("ready"))])
         }))
         await model.checkAgain()
         await gate.waitUntilStarted()
         #expect(model.gitHubAuthStatus == selected && !model.isCheckingGitHubAuth && !model.isBusy)
         #expect(model.gitHubAuthSummary == nil)
-        await model.checkTool(.node)
+        await model.checkTool(.homebrew)
         #expect(await gate.calls == 1)
         await gate.resolve(.unavailable)
         for _ in 0..<20 { await Task.yield() }
@@ -79,7 +72,7 @@ struct GitHubAuthModelTests {
         let gate = SummaryGate()
         let fixture = fullInspection()
         let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, host in .init(host: host, outcome: .notSignedIn, environmentCredential: nil) }, inspectGitHubAuthSummary: { _ in await gate.wait() }, inspect: { fixture }, inspectTarget: { _ in
-            ProvisioningTargetedInspection(checks: [.init(id: .githubCLI, state: .missing("missing"))], fnmExecutableURL: nil, runtimeContext: nil)
+            ProvisioningTargetedInspection(checks: [.init(id: .githubCLI, state: .missing("missing"))])
         }))
         await model.checkAgain()
         await gate.waitUntilStarted()
@@ -94,16 +87,16 @@ struct GitHubAuthModelTests {
         let gate = AuthGate()
         let fixture = fullInspection()
         let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, _ in await gate.wait() }, inspect: { fixture }, inspectTarget: { id in
-            ProvisioningTargetedInspection(checks: [ProvisioningCheck(id: id, state: .ready("ready"))], fnmExecutableURL: fixture.fnmExecutableURL, chosenFNMDirectoryURL: fixture.chosenFNMDirectoryURL, runtimeContext: fixture.runtimeContext)
+            ProvisioningTargetedInspection(checks: [ProvisioningCheck(id: id, state: .ready("ready"))])
         }))
         await model.checkAgain()
         await gate.waitUntilStarted()
         #expect(model.hasCompletedCheck && model.hasLoadedInitialInspection)
         #expect(!model.isBusy && model.operationState == nil)
-        #expect(model.allRuntimeToolsReady)
-        await model.checkTool(.node)
+        #expect(model.developerToolsReady)
+        await model.checkTool(.homebrew)
         #expect(await gate.calls == 1)
-        #expect(model.allRuntimeToolsReady)
+        #expect(model.developerToolsReady)
         await gate.resolve(.init(host: "github.com", outcome: .unavailable(reason: .network), environmentCredential: nil))
     }
 
@@ -112,7 +105,7 @@ struct GitHubAuthModelTests {
         let gate = AuthGate()
         let fixture = fullInspection()
         let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, _ in await gate.wait() }, inspect: { fixture }, inspectTarget: { _ in
-            ProvisioningTargetedInspection(checks: [.init(id: .githubCLI, state: .missing("missing"))], fnmExecutableURL: nil, runtimeContext: nil)
+            ProvisioningTargetedInspection(checks: [.init(id: .githubCLI, state: .missing("missing"))])
         }))
         await model.checkAgain()
         await gate.waitUntilStarted()
@@ -130,7 +123,7 @@ struct GitHubAuthModelTests {
         }, inspect: { fixture }, inspectTarget: { id in
             #expect(id == .githubCLI)
             let check = ProvisioningCheck(id: id, state: .ready("Recovered gh"))
-            return .init(checks: [check], fnmExecutableURL: nil, runtimeContext: nil, githubCLI: check,
+            return .init(checks: [check], githubCLI: check,
                          githubCLIContext: .init(executableURL: URL(fileURLWithPath: "/recovered/gh"), version: "2.200.0"))
         }))
         await model.checkAgain()
@@ -159,7 +152,7 @@ struct GitHubAuthModelTests {
         await first.resolve(.init(host: "github.com", outcome: .authenticated(login: "old", source: .stored), environmentCredential: nil))
         for _ in 0..<20 { await Task.yield() }
         #expect(model.gitHubAuthStatus == expected)
-        #expect(model.allRuntimeToolsReady && !model.isBusy)
+        #expect(model.developerToolsReady && !model.isBusy)
     }
 
     @Test("changed binary context rejects a late old result")
@@ -170,7 +163,7 @@ struct GitHubAuthModelTests {
         let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { context, _ in
             await (context == contextB ? second : first).wait()
         }, inspect: { fixture }, inspectTarget: { _ in
-            ProvisioningTargetedInspection(checks: [.init(id: .githubCLI, state: .ready("ready"))], fnmExecutableURL: nil, runtimeContext: nil, githubCLI: .init(id: .githubCLI, state: .ready("ready")), githubCLIContext: contextB)
+            ProvisioningTargetedInspection(checks: [.init(id: .githubCLI, state: .ready("ready"))], githubCLI: .init(id: .githubCLI, state: .ready("ready")), githubCLIContext: contextB)
         }))
         await model.checkAgain()
         await first.waitUntilStarted()
@@ -197,9 +190,6 @@ struct GitHubAuthModelTests {
             requestCommandLineTools: { _ in calls.increment() },
             downloadHomebrew: { _ in calls.increment(); return URL(fileURLWithPath: "/tmp/unused") },
             openHomebrewPackage: { _ in calls.increment(); return false },
-            installFNM: { calls.increment(); return result },
-            installNode: { _, _ in calls.increment(); return result },
-            installPnpm: { _ in calls.increment(); return result },
             installGitHubCLI: { calls.increment(); return result },
             recordInstallation: { _, _ in calls.increment(); return .failed("unexpected") }))
         await model.checkAgain()
@@ -210,7 +200,7 @@ struct GitHubAuthModelTests {
         #expect(calls.count == 0)
     }
 
-    @Test("non-success account outcomes leave runtime readiness unchanged", arguments: [
+    @Test("non-success account outcomes leave local tool readiness unchanged", arguments: [
         GitHubAuthStatus.Outcome.notSignedIn, .invalidCredentials, .unavailable(reason: .network),
         .unsupported(reason: .cliVersion), .unverified(reason: .unknownState)
     ])
@@ -220,12 +210,12 @@ struct GitHubAuthModelTests {
         let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, _ in await gate.wait() }, inspect: { fixture }))
         await model.checkAgain()
         await gate.waitUntilStarted()
-        let node = model.checks.first(where: { $0.id == .node })?.state
-        #expect(model.allRuntimeToolsReady && !model.isBusy)
+        let brew = model.checks.first(where: { $0.id == .homebrew })?.state
+        #expect(model.developerToolsReady && !model.isBusy)
         await gate.resolve(.init(host: "github.com", outcome: outcome, environmentCredential: nil))
         for _ in 0..<100 where model.isCheckingGitHubAuth { await Task.yield() }
         #expect(model.gitHubAuthStatus?.outcome == outcome)
-        #expect(model.checks.first(where: { $0.id == .node })?.state == node && model.allRuntimeToolsReady && !model.isBusy)
+        #expect(model.checks.first(where: { $0.id == .homebrew })?.state == brew && model.developerToolsReady && !model.isBusy)
     }
 
 }

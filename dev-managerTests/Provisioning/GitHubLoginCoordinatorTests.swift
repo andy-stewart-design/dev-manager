@@ -301,9 +301,8 @@ struct GitHubLoginCoordinatorTests {
                 }
                 return ProvisioningInspection(
                     developerTools: missing(.developerTools), developerToolsExecutableURL: nil,
-                    homebrew: missing(.homebrew), fnm: missing(.fnm), fnmExecutableURL: nil,
-                    chosenFNMDirectoryURL: nil, node: missing(.node), pnpm: missing(.pnpm),
-                    runtimeContext: nil, githubCLI: .init(id: .githubCLI, state: .ready("ready")),
+                    homebrew: missing(.homebrew),
+                    githubCLI: .init(id: .githubCLI, state: .ready("ready")),
                     githubCLIContext: context)
             })
         var modelA: ProvisioningModel? = ProvisioningModel(dependencies: dependencies, loginCoordinator: owner)

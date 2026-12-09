@@ -103,21 +103,25 @@ struct ProvisioningStatusView: View {
         static let rowVerticalPadding: CGFloat = 10
         static let groupHeadingBottomPadding: CGFloat = 0
         static let actionColumnMinimumWidth: CGFloat = 116
-        static let nodeIndent: CGFloat = 26
+        static let childIndent: CGFloat = 26
         static let statusIconWidth: CGFloat = 18
         static let itemSpacing: CGFloat = 10
 
-        static var nodeChildDividerLeadingInset: CGFloat {
-            nodeIndent + statusIconWidth + itemSpacing
+        static var childDividerLeadingInset: CGFloat {
+            childIndent + statusIconWidth + itemSpacing
         }
     }
 
     @ObservedObject var model: ProvisioningModel
-    let onRequestConsent: (ProvisioningConsent) -> Void
+    let onRequestConsent: (ProvisioningCheck.ID) -> Void
 
-    init(model: ProvisioningModel, onRequestConsent: @escaping (ProvisioningConsent) -> Void = { _ in }) {
+    init(model: ProvisioningModel, onRequestConsent: @escaping (ProvisioningCheck.ID) -> Void = { _ in }) {
         self.model = model
         self.onRequestConsent = onRequestConsent
+    }
+
+    var unavailableProjectToolsDetail: String {
+        "Private mise is unavailable. \(model.managedStoreIssue ?? "The app’s private store could not be opened.")"
     }
 
     var body: some View {
@@ -140,7 +144,7 @@ struct ProvisioningStatusView: View {
                 if let managedStore = model.managedStore {
                     ProjectToolsSection(store: managedStore)
                 } else {
-                    let detail = "Private mise is unavailable. \(model.managedStoreIssue ?? "The app’s private store could not be opened.")"
+                    let detail = unavailableProjectToolsDetail
                     Self.statusRow(title: "Project tools", state: .attention(detail), detail: detail,
                                    showDetails: false, subtitle: "Unavailable") { EmptyView() }
                 }
@@ -171,7 +175,7 @@ struct ProvisioningStatusView: View {
                 bottomPadding: Layout.groupHeadingBottomPadding
             )
             statusRow(for: .githubCLI, indented: true)
-            nodeChildDivider
+            childDivider
             gitHubAuthenticationRow
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -220,7 +224,7 @@ struct ProvisioningStatusView: View {
                 }
                 .frame(minWidth: Layout.actionColumnMinimumWidth, alignment: .trailing)
             },
-            leadingInset: Layout.nodeIndent
+            leadingInset: Layout.childIndent
         )
     }
 
@@ -236,84 +240,15 @@ struct ProvisioningStatusView: View {
         }
     }
 
-    private var nodeEnvironment: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Self.statusRow(
-                title: "Node environment",
-                state: runtimeEnvironmentState,
-                detail: runtimeEnvironmentDetail,
-                showInfo: false,
-                showDetails: false,
-                bottomPadding: Layout.groupHeadingBottomPadding
-            ) { EmptyView() }
-            VStack(alignment: .leading, spacing: 0) {
-                statusRow(for: .fnm, indented: true)
-                nodeChildDivider
-                statusRow(for: .node, indented: true)
-                nodeChildDivider
-                statusRow(for: .pnpm, indented: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     private var fullWidthDivider: some View {
         Divider()
             .frame(maxWidth: .infinity)
     }
 
-    private var nodeChildDivider: some View {
+    private var childDivider: some View {
         Divider()
-            .padding(.leading, Layout.nodeChildDividerLeadingInset)
+            .padding(.leading, Layout.childDividerLeadingInset)
             .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var optionalShellRow: some View {
-        let inspection = model.shellInspection
-        let presentation = shellPresentation(inspection)
-        return Self.rowLayout(
-            leadingStatus: {
-                Image(systemName: presentation.icon)
-                    .foregroundStyle(presentation.color)
-                    .accessibilityLabel(presentation.accessibilityLabel)
-            },
-            titleInfo: {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text("Optional shell configuration")
-                        .fontWeight(.medium)
-                    ProvisioningInfoButton(title: "Optional shell configuration", detail: presentation.detail)
-                }
-            },
-            details: {
-                EmptyView()
-            },
-            trailingAction: {
-                if case .notConfigured = inspection, model.canConfigureShell {
-                    Button("Configure") {
-                        onRequestConsent(.configureShell)
-                    }
-                    .buttonStyle(.bordered)
-                    .frame(minWidth: Layout.actionColumnMinimumWidth, alignment: .trailing)
-                    .help("Optionally add the app-owned fnm block to ~/.zshrc for future interactive Zsh sessions.")
-                }
-            }
-        )
-    }
-
-    private func shellPresentation(_ inspection: ProvisioningShellConfiguration.Inspection) -> (detail: String, icon: String, color: Color, accessibilityLabel: String) {
-        switch inspection {
-        case let .configured(message):
-            return (message, "checkmark.circle.fill", .green, "App-managed and ready")
-        case let .configuredExternally(message):
-            return (message, "checkmark.circle.fill", .green, "Recognized external setup")
-        case let .notConfigured(message):
-            return (message, "circle.dashed", .secondary, "Optional and not configured")
-        case let .unverified(message):
-            return (message, "questionmark.circle", .secondary, "Shell setup is unverified")
-        case let .conflict(message):
-            return (message, "exclamationmark.triangle.fill", .orange, "Needs attention")
-        }
     }
 
     private func noticeView(_ presentation: ProvisioningModel.MessagePresentation) -> some View {
@@ -385,7 +320,7 @@ struct ProvisioningStatusView: View {
                 }
             },
             trailingAction: trailingAction,
-            leadingInset: indented ? Layout.nodeIndent : 0,
+            leadingInset: indented ? Layout.childIndent : 0,
             bottomPadding: bottomPadding
         )
     }
@@ -455,7 +390,7 @@ struct ProvisioningStatusView: View {
             .accessibilityLabel(label)
         case let .install(label, reason, enabled):
             Button(label) {
-                onRequestConsent(.tool(id))
+                onRequestConsent(id)
             }
             .buttonStyle(.bordered)
             .frame(minWidth: Layout.actionColumnMinimumWidth, alignment: .trailing)
@@ -474,30 +409,9 @@ struct ProvisioningStatusView: View {
         }
     }
 
-    private var runtimeEnvironmentState: ProvisioningCheck.State {
-        let states = [checkState(for: .fnm), checkState(for: .node), checkState(for: .pnpm)]
-        if states.allSatisfy(\.isSatisfied) {
-            return .ready("All managed runtime components are ready.")
-        }
-        if states.contains(where: Self.isActionable) { return .attention("One or more components needs attention.") }
-        if states.contains(where: isStateChecking) { return .checking }
-        if states.contains(where: isStateWaiting) { return .waiting("Waiting for a prerequisite check.") }
-        if states.contains(where: isStateMissing) { return .missing("Install each missing component after its prerequisite is ready.") }
-        return .unverified("Verify all three components before running projects.")
-    }
-
-    private var runtimeEnvironmentDetail: String {
-        let details = [ProvisioningCheck.ID.fnm, .node, .pnpm].compactMap { id in
-            model.checks.first(where: { $0.id == id }).map { "\(id.title): \(detail(for: $0.state))" }
-        }
-        return details.isEmpty ? "fnm, managed Node, and pnpm must be ready." : details.joined(separator: "\n")
-    }
-
     private func version(for id: ProvisioningCheck.ID, state: ProvisioningCheck.State) -> String? {
         guard state.isReady else { return nil }
         switch id {
-        case .node: return model.runtimeContext?.node.version
-        case .pnpm: return model.runtimeContext?.pnpm?.version
         case .githubCLI: return model.githubCLIContext?.version
         default: return nil
         }
@@ -514,28 +428,12 @@ struct ProvisioningStatusView: View {
         }
     }
 
-
     private static func isActionable(_ state: ProvisioningCheck.State) -> Bool {
         if case .attention = state { return true }
         return false
     }
 
-    private func isStateChecking(_ state: ProvisioningCheck.State) -> Bool {
-        if case .checking = state { return true }
-        return false
-    }
-
-    private func isStateWaiting(_ state: ProvisioningCheck.State) -> Bool {
-        if case .waiting = state { return true }
-        return false
-    }
-
-    private func isStateMissing(_ state: ProvisioningCheck.State) -> Bool {
-        if case .missing = state { return true }
-        return false
-    }
-
-     @ViewBuilder
+    @ViewBuilder
     private static func statusIcon(for state: ProvisioningCheck.State) -> some View {
         switch state {
         case .waiting:
@@ -631,8 +529,7 @@ struct ProjectToolsSection: View {
                         .disabled(isRefreshing)
                     if store.canReviewProvider {
                         Button("Install") {
-                            guard !isRefreshing, let approval = store.reviewProvider() else { return }
-                            store.approve(approval)
+                            installMise()
                         }
                         .buttonStyle(.bordered)
                         .accessibilityLabel("Install mise")
@@ -643,6 +540,11 @@ struct ProjectToolsSection: View {
             .frame(minWidth: ProvisioningStatusView.Layout.actionColumnMinimumWidth, alignment: .trailing)
         }
         .task { await refresh() }
+    }
+
+    func installMise() {
+        guard !isRefreshing, let approval = store.reviewProvider() else { return }
+        store.approve(approval)
     }
 
     private func refresh() async {

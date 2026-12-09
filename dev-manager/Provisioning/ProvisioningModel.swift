@@ -41,9 +41,6 @@ struct ProvisioningModelDependencies {
     let requestCommandLineTools: CommandLineToolsRequester
     let downloadHomebrew: HomebrewDownloader
     let openHomebrewPackage: @MainActor @Sendable (URL) -> Bool
-    let installFNM: @Sendable () async -> ProvisioningProcessResult
-    let installNode: @Sendable (URL, URL?) async -> ProvisioningProcessResult
-    let installPnpm: @Sendable (ProvisioningRuntimeContext) async -> ProvisioningProcessResult
     let installGitHubCLI: @Sendable () async -> ProvisioningProcessResult
     let recordInstallation: InstallationRecorder
 
@@ -60,9 +57,6 @@ struct ProvisioningModelDependencies {
         requestCommandLineTools: CommandLineToolsRequester? = nil,
         downloadHomebrew: @escaping HomebrewDownloader = { try await HomebrewPackageInstaller.downloadPackage(onDownloadReady: $0) },
         openHomebrewPackage: @escaping @MainActor @Sendable (URL) -> Bool = { HomebrewPackageInstaller.openPackage($0) },
-        installFNM: @escaping @Sendable () async -> ProvisioningProcessResult = { await ProvisioningRuntimeInstaller.installFNM() },
-        installNode: @escaping @Sendable (URL, URL?) async -> ProvisioningProcessResult = { await ProvisioningRuntimeInstaller.installNode(using: $0, fnmDirectoryURL: $1) },
-        installPnpm: @escaping @Sendable (ProvisioningRuntimeContext) async -> ProvisioningProcessResult = { await ProvisioningRuntimeInstaller.installPnpm(using: $0) },
         installGitHubCLI: @escaping @Sendable () async -> ProvisioningProcessResult = { await ProvisioningGitHubCLIInstaller.install() },
         recordInstallation: @escaping InstallationRecorder = { label, result in
             ProvisioningInstallationLog.append(commandLabel: label, result: result)
@@ -81,9 +75,6 @@ struct ProvisioningModelDependencies {
         self.requestCommandLineTools = requestCommandLineTools ?? Self.defaultCommandLineToolsRequester
         self.downloadHomebrew = downloadHomebrew
         self.openHomebrewPackage = openHomebrewPackage
-        self.installFNM = installFNM
-        self.installNode = installNode
-        self.installPnpm = installPnpm
         self.installGitHubCLI = installGitHubCLI
         self.recordInstallation = recordInstallation
     }
@@ -99,20 +90,11 @@ struct ProvisioningModelDependencies {
 
 @MainActor
 final class ProvisioningModel: ObservableObject {
-    static var nodeVersion: String { ProvisioningRuntimePolicy.recommendedNodeVersion }
-    static var pnpmVersion: String { ProvisioningRuntimePolicy.recommendedPnpmVersion }
-
     enum ToolPhase: Equatable {
         case preflight(UUID)
         case installing
         case reinspecting(UUID)
         case handoff
-    }
-
-    enum ShellOperation: Equatable {
-        case configuring
-        case verifying
-        case restoring
     }
 
     private enum InspectionPhase {
@@ -126,7 +108,6 @@ final class ProvisioningModel: ObservableObject {
     enum OperationState: Equatable {
         case inspection(token: UUID, target: ProvisioningCheck.ID?)
         case tool(token: UUID, target: ProvisioningCheck.ID, phase: ToolPhase)
-        case shell(token: UUID, kind: ShellOperation)
         case githubLogin(token: UUID)
     }
 
@@ -162,13 +143,6 @@ final class ProvisioningModel: ObservableObject {
     @Published private(set) var installationLogURL: URL? = ProvisioningInstallationLog.existingLogURL()
     @Published private(set) var installationFailureLogURL: URL?
     @Published private(set) var installationLogWarning: String?
-#if DEBUG
-    @Published private(set) var fixtureURL: URL?
-    @Published private(set) var fixtureCommand: String?
-#endif
-    /// The last atomically applied concrete context. It is cleared when a
-    /// runtime refresh cannot establish a usable context.
-    @Published private(set) var runtimeContext: ProvisioningRuntimeContext?
 
     enum MessagePresentation: Equatable {
         case progress(String)
@@ -187,20 +161,12 @@ final class ProvisioningModel: ObservableObject {
     }
 
     @Published private(set) var messagePresentation: MessagePresentation?
-    @Published private(set) var shellConfigurationStatus = "The optional fnm shell configuration has not been checked."
-    @Published private(set) var shellVerificationOutput = ""
     @Published var isShowingToolConsent = false
-#if DEBUG
-    @Published var isShowingFixtureConsent = false
-#endif
-    @Published var isShowingShellConfigurationConsent = false
-    @Published var isShowingShellRestoreConsent = false
 
     @Published private(set) var hasCompletedCheck = false
     @Published private(set) var hasLoadedInitialInspection = false
     @Published private(set) var commandLineToolsRequestNeedsCheck = false
     @Published private(set) var homebrewHandoffNeedsCheck = false
-    @Published private(set) var shellInspection = ProvisioningShellConfiguration.Inspection.notConfigured("The optional fnm shell configuration has not been checked.")
 
     // These computed properties preserve the view-facing API while deriving
     // status from the single operation state above.
@@ -217,7 +183,7 @@ final class ProvisioningModel: ObservableObject {
             case let .preflight(token), let .reinspecting(token): return token
             case .installing, .handoff: return nil
             }
-        case .shell, .githubLogin, nil: return nil
+        case .githubLogin, nil: return nil
         }
     }
 
@@ -229,7 +195,7 @@ final class ProvisioningModel: ObservableObject {
             case .preflight, .reinspecting: return target
             case .installing, .handoff: return nil
             }
-        case .shell, .githubLogin, nil: return nil
+        case .githubLogin, nil: return nil
         }
     }
 
@@ -242,30 +208,10 @@ final class ProvisioningModel: ObservableObject {
         if case .tool(_, target: .homebrew, _) = operationState { return true }
         return false
     }
-    var isInstallingRuntime: Bool {
-        guard case let .tool(_, target, _) = operationState else { return false }
-        return [.fnm, .node, .pnpm].contains(target)
-    }
     var isInstallingGitHubCLI: Bool {
         guard case let .tool(_, target, _) = operationState else { return false }
         return target == .githubCLI
     }
-    var isConfiguringShell: Bool {
-        if case .shell(_, kind: .configuring) = operationState { return true }
-        return false
-    }
-    var isVerifyingShell: Bool {
-        if case .shell(_, kind: .verifying) = operationState { return true }
-        return false
-    }
-    var isRestoringShell: Bool {
-        if case .shell(_, kind: .restoring) = operationState { return true }
-        return false
-    }
-    private var fnmExecutableURL: URL?
-    /// Retained independently of runtimeContext so a missing Node can still be
-    /// installed into the exact root selected by read-only fnm inspection.
-    private(set) var chosenFNMDirectoryURL: URL?
     private(set) var githubCLIContext: ProvisioningGitHubCLIContext? = nil
 
     let managedStore: ManagedStoreOperations?
@@ -286,7 +232,7 @@ final class ProvisioningModel: ObservableObject {
             await GitHubAuthService.status(using: context, hostname: host)
         }, inspectGitHubAuthSummary: { context in
             await GitHubAuthService.summary(using: context)
-        }, inspect: { await ProvisioningInspector.inspect(includeLegacyRuntime: false) })
+        })
         loginCoordinatorSubscription = self.loginCoordinator.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
@@ -324,13 +270,7 @@ final class ProvisioningModel: ObservableObject {
 
     var isSupportedEnvironment: Bool { supportedEnvironmentIssue == nil }
     var isBusy: Bool {
-        let hasActiveOperation = operationState != nil || isShowingLogin ||
-            isShowingToolConsent || isShowingShellConfigurationConsent || isShowingShellRestoreConsent
-#if DEBUG
-        return hasActiveOperation || isShowingFixtureConsent
-#else
-        return hasActiveOperation
-#endif
+        operationState != nil || isShowingLogin || isShowingToolConsent
     }
 
     enum ToolRowAction: Equatable {
@@ -360,12 +300,6 @@ final class ProvisioningModel: ObservableObject {
             case .none, .progress: return false
             }
         }
-    }
-
-    var allRuntimeToolsReady: Bool {
-        checks.first(where: { $0.id == .fnm })?.state.isReady == true &&
-            nodeState?.isReady == true && pnpmState?.isReady == true &&
-            runtimeContext?.isManagedByFNM == true && runtimeContext?.hasUsablePnpm == true
     }
 
     var developerToolsReady: Bool {
@@ -433,9 +367,6 @@ final class ProvisioningModel: ObservableObject {
         switch id {
         case .developerTools: return "Requesting Apple's installer…"
         case .homebrew: return "Opening Homebrew Installer…"
-        case .fnm: return "Installing fnm…"
-        case .node: return "Installing Node…"
-        case .pnpm: return "Installing pnpm…"
         case .githubCLI: return "Installing GitHub CLI…"
         }
     }
@@ -444,7 +375,6 @@ final class ProvisioningModel: ObservableObject {
         switch id {
         case .developerTools: return state(for: id)?.isMissing == true && !commandLineToolsRequestNeedsCheck
         case .homebrew: return state(for: id)?.isMissing == true && !homebrewHandoffNeedsCheck && developerToolsReady
-        case .fnm, .node, .pnpm: return state(for: id)?.isMissing == true
         case .githubCLI: return state(for: id)?.isMissing == true
         }
     }
@@ -453,29 +383,14 @@ final class ProvisioningModel: ObservableObject {
         guard isSupportedEnvironment else { return supportedEnvironmentIssue.map { "This action is unavailable: \($0)." } }
         guard hasCompletedCheck else { return "Check installation before installing a tool." }
         switch id {
-        case .node:
-            guard developerToolsReady, state(for: .homebrew)?.isReady == true,
-                  state(for: .fnm)?.isReady == true else {
-                return "Install and verify Apple developer tools, Homebrew, and fnm first."
-            }
-        case .pnpm:
-            guard developerToolsReady, state(for: .homebrew)?.isReady == true,
-                  state(for: .fnm)?.isReady == true,
-                  state(for: .node)?.isReady == true,
-                  runtimeContext?.isManagedByFNM == true else {
-                return "Install and verify Apple developer tools, Homebrew, fnm, and a managed Node first."
-            }
         case .githubCLI:
             guard developerToolsReady, state(for: .homebrew)?.isReady == true else {
-                return "Install and verify Apple developer tools and Homebrew first. Node, fnm, and pnpm are not required."
+                return "Install and verify Apple developer tools and Homebrew first."
             }
-        case .developerTools, .homebrew, .fnm:
-            let dependencyOrder: [ProvisioningCheck.ID] = [.developerTools, .homebrew, .fnm]
-            for prerequisite in dependencyOrder.prefix(while: { $0 != id }) {
-                if state(for: prerequisite)?.isReady != true {
-                    return "Install and verify \(prerequisite.title) first."
-                }
-            }
+        case .developerTools:
+            break
+        case .homebrew:
+            if !developerToolsReady { return "Install and verify Apple developer tools first." }
         }
         return nil
     }
@@ -490,46 +405,13 @@ final class ProvisioningModel: ObservableObject {
             !homebrewHandoffNeedsCheck && homebrewMissing
     }
 
-    func canInstallRuntimeTool(_ id: ProvisioningCheck.ID) -> Bool {
-        hasCompletedCheck && isSupportedEnvironment && !isBusy &&
-            prerequisiteReason(for: id) == nil && isInstallableMissing(id)
-    }
-
     var canInstallGitHubCLI: Bool {
         hasCompletedCheck && isSupportedEnvironment && !isBusy &&
             prerequisiteReason(for: .githubCLI) == nil && isInstallableMissing(.githubCLI)
     }
 
-#if DEBUG
-    var canPrepareFixture: Bool {
-        hasCompletedCheck && isSupportedEnvironment && !isBusy && allRuntimeToolsReady
-    }
-#endif
-
-    var canConfigureShell: Bool {
-        hasCompletedCheck && isSupportedEnvironment && !isBusy && allRuntimeToolsReady &&
-            runtimeContext?.isManagedByFNM == true && ifConfiguredInspectionAllowsConfigure
-    }
-
-    private var ifConfiguredInspectionAllowsConfigure: Bool {
-        if case .notConfigured = shellInspection { return true }
-        return false
-    }
-
-    var canVerifyShell: Bool {
-        hasCompletedCheck && isSupportedEnvironment && !isBusy && allRuntimeToolsReady &&
-            runtimeContext?.isManagedByFNM == true && shellInspection.isConfigured
-    }
-
-    var canRestoreShell: Bool {
-        hasCompletedCheck && isSupportedEnvironment && !isBusy && ProvisioningShellConfiguration.canRestore()
-    }
-
     private var homebrewMissing: Bool { homebrewState?.isMissing == true }
     private var homebrewState: ProvisioningCheck.State? { state(for: .homebrew) }
-    private var nodeState: ProvisioningCheck.State? { state(for: .node) }
-    private var pnpmState: ProvisioningCheck.State? { state(for: .pnpm) }
-
     private func state(for id: ProvisioningCheck.ID) -> ProvisioningCheck.State? {
         checks.first(where: { $0.id == id })?.state
     }
@@ -553,19 +435,13 @@ final class ProvisioningModel: ObservableObject {
         guard let inspection = await loginCoordinator.discover(operation: dependencies.inspect, cleanupFailed: { $0.githubCLICleanupUnconfirmed }) else { return }
         guard !Task.isCancelled, ownsInspection(operationID, target: nil) else { return }
 
-        // Apply checks and their concrete context together so a failed refresh
-        // cannot leave an old runtime eligible for a machine-changing action.
-        fnmExecutableURL = inspection.fnmExecutableURL
-        chosenFNMDirectoryURL = inspection.chosenFNMDirectoryURL
-        runtimeContext = inspection.runtimeContext
-        checks = [inspection.developerTools, inspection.homebrew, inspection.fnm, inspection.node, inspection.pnpm, inspection.githubCLI]
+        checks = [inspection.developerTools, inspection.homebrew, inspection.githubCLI]
         githubCLIContext = inspection.githubCLIContext
         refreshGitHubAuthStatus()
         hasCompletedCheck = true
         if isInitialInspection { hasLoadedInitialInspection = true }
         commandLineToolsRequestNeedsCheck = false
         homebrewHandoffNeedsCheck = false
-        refreshShellInspection()
         clearMessage()
     }
 
@@ -583,7 +459,6 @@ final class ProvisioningModel: ObservableObject {
         apply(inspection, for: id)
         if id == .developerTools { commandLineToolsRequestNeedsCheck = false }
         if id == .homebrew { homebrewHandoffNeedsCheck = false }
-        refreshShellInspection()
         clearMessage()
     }
 
@@ -827,26 +702,13 @@ final class ProvisioningModel: ObservableObject {
         dependencies.copyLoginCode(loginCode)
     }
 
-    private func refreshShellInspection() {
-        shellInspection = ProvisioningShellConfiguration.inspect()
-        shellConfigurationStatus = shellInspection.message
-    }
-
     private func apply(_ inspection: ProvisioningTargetedInspection, for target: ProvisioningCheck.ID) {
         let returned = Dictionary(uniqueKeysWithValues: inspection.checks.map { ($0.id, $0) })
         checks = checks.map { returned[$0.id] ?? $0 }
         if target == .githubCLI {
             githubCLIContext = inspection.githubCLIContext
             refreshGitHubAuthStatus()
-        } else if [.fnm, .node, .pnpm].contains(target) {
-            // A failed runtime context must not leave an old URL/context eligible
-            // for writes. The fnm executable itself remains available for a
-            // missing Node install, while shell actions require context.
-            fnmExecutableURL = inspection.fnmExecutableURL
-            chosenFNMDirectoryURL = inspection.chosenFNMDirectoryURL
-            runtimeContext = inspection.runtimeContext
         }
-        refreshShellInspection()
     }
 
     func requestCommandLineTools() async {
@@ -940,77 +802,8 @@ final class ProvisioningModel: ObservableObject {
             await requestCommandLineTools()
         case .homebrew:
             await downloadAndOpenHomebrewPackage()
-        case .fnm, .node, .pnpm:
-            await installRuntimeTool(id)
         case .githubCLI:
             await installGitHubCLI()
-        }
-    }
-
-    func installRuntimeTool(_ id: ProvisioningCheck.ID) async {
-        guard [.fnm, .node, .pnpm].contains(id), canInstallRuntimeTool(id) else { return }
-        let operationID = UUID()
-        operationState = .tool(token: operationID, target: id, phase: .preflight(UUID()))
-        installationFailureLogURL = nil
-        defer { finishToolOperation(id, operationID: operationID) }
-
-        // Reinspect while the target owns the operation. This prevents replacing a
-        // tool that was installed outside the app after the row was displayed.
-        guard await inspectTarget(id, operationID: operationID, phase: .preflight) else { return }
-        guard ownsTool(id, operationID: operationID), let targetState = state(for: id) else { return }
-        if targetState.isReady {
-            showProgress("\(id.title) is already installed; no change was made.")
-            return
-        }
-        guard targetState.isMissing, runtimePrerequisitesReady(for: id) else {
-            showError("\(id.title) needs attention or its prerequisites are not ready. No change was made; review the row and Check again.")
-            return
-        }
-        let fnm = fnmExecutableURL
-        if id == .node, fnm == nil {
-            showError("fnm is not usable, so the missing Node runtime was not changed.")
-            return
-        }
-        if id == .pnpm, runtimeContext == nil {
-            showError("No selected Node context is available, so pnpm was not changed.")
-            return
-        }
-
-        operationState = .tool(token: operationID, target: id, phase: .installing)
-        // ProvisioningCommandRunner intentionally does not terminate its process when the
-        // Swift task is cancelled. Keep ownership until the installer await returns so another
-        // machine-changing installation cannot overlap the real installer.
-        let result: ProvisioningProcessResult
-        switch id {
-        case .fnm:
-            showProgress("Installing fnm through /opt/homebrew/bin/brew…")
-            result = await dependencies.installFNM()
-        case .node:
-            guard let fnm else { return }
-            showProgress("Installing Node \(Self.nodeVersion) in fnm…")
-            result = await dependencies.installNode(fnm, chosenFNMDirectoryURL)
-        case .pnpm:
-            guard let context = runtimeContext else { return }
-            showProgress("Installing pnpm \(Self.pnpmVersion) inside Node \(context.node.version)…")
-            result = await dependencies.installPnpm(context)
-        case .developerTools, .homebrew, .githubCLI:
-            return
-        }
-        guard !Task.isCancelled, ownsTool(id, operationID: operationID) else { return }
-        recordInstallationResult(result, label: installationLabel(for: id))
-        guard await inspectTarget(id, operationID: operationID, phase: .reinspecting) else { return }
-        guard ownsTool(id, operationID: operationID) else { return }
-        if result.succeeded {
-            if state(for: id)?.isReady == true {
-                clearMessage()
-            } else {
-                showError("\(id.title) did not become usable after installation. No dependent tool was installed.")
-            }
-        } else {
-            let label = installationLabel(for: id)
-            var message = "\(id.title) installation failed: \(result.failureDescription(for: label, timeout: ProvisioningConfiguration.installTimeout)). Dependent tools were not started; review the installation log and Check again."
-            if let installationLogWarning { message += " \(installationLogWarning)" }
-            showError(message)
         }
     }
 
@@ -1028,7 +821,7 @@ final class ProvisioningModel: ObservableObject {
             showProgress("GitHub CLI is already installed; no change was made.")
             return
         }
-        guard targetState.isMissing, runtimePrerequisitesReady(for: .githubCLI) else {
+        guard targetState.isMissing, prerequisiteReason(for: .githubCLI) == nil else {
             showError("GitHub CLI needs attention or Apple developer tools and Homebrew are not ready. No change was made.")
             return
         }
@@ -1037,7 +830,8 @@ final class ProvisioningModel: ObservableObject {
         showProgress("Installing GitHub CLI through /opt/homebrew/bin/brew…")
         let result = await dependencies.installGitHubCLI()
         guard !Task.isCancelled, ownsTool(.githubCLI, operationID: operationID) else { return }
-        recordInstallationResult(result, label: installationLabel(for: .githubCLI))
+        let command = "brew install gh"
+        recordInstallationResult(result, label: command)
         guard await inspectTarget(.githubCLI, operationID: operationID, phase: .reinspecting),
               ownsTool(.githubCLI, operationID: operationID) else { return }
         if result.succeeded, state(for: .githubCLI)?.isReady == true {
@@ -1045,42 +839,7 @@ final class ProvisioningModel: ObservableObject {
         } else if result.succeeded {
             showError("GitHub CLI did not become usable after installation. No further action was taken.")
         } else {
-            showError("GitHub CLI installation failed: \(result.failureDescription(for: installationLabel(for: .githubCLI), timeout: ProvisioningConfiguration.installTimeout)). Review the installation log and Check again.")
-        }
-    }
-
-#if DEBUG
-    func prepareFixture() throws {
-        isShowingFixtureConsent = false
-        guard canPrepareFixture, let context = runtimeContext else { return }
-        showProgress("Preparing the fixture project…")
-        do {
-            let fixture = try ProvisioningFixture.materialize(using: context)
-            fixtureURL = fixture.folder
-            fixtureCommand = fixture.command
-            clearMessage()
-        } catch {
-            showError("Fixture preparation failed without changing conflicting files: \(error.localizedDescription)")
-            throw error
-        }
-    }
-#endif
-
-    private func runtimePrerequisitesReady(for id: ProvisioningCheck.ID) -> Bool {
-        switch id {
-        case .fnm, .node, .pnpm: return prerequisiteReason(for: id) == nil
-        case .developerTools, .homebrew: return false
-        case .githubCLI: return prerequisiteReason(for: id) == nil
-        }
-    }
-
-    private func installationLabel(for id: ProvisioningCheck.ID) -> String {
-        switch id {
-        case .fnm: return "brew install fnm"
-        case .node: return "fnm install \(Self.nodeVersion)"
-        case .pnpm: return "npm install --global pnpm@\(Self.pnpmVersion)"
-        case .developerTools, .homebrew: return id.title
-        case .githubCLI: return "brew install gh"
+            showError("GitHub CLI installation failed: \(result.failureDescription(for: command, timeout: ProvisioningConfiguration.installTimeout)). Review the installation log and Check again.")
         }
     }
 
@@ -1093,122 +852,6 @@ final class ProvisioningModel: ObservableObject {
         case let .failed(detail):
             installationLogWarning = "Installation diagnostics could not be written: \(detail)"
             installationFailureLogURL = nil
-        }
-    }
-
-    func configureShell() throws {
-        isShowingShellConfigurationConsent = false
-        installationFailureLogURL = nil
-        guard canConfigureShell, let context = runtimeContext else {
-            throw ProvisioningShellConfiguration.ConfigurationError.unsupported("a supported fnm-managed Node/pnpm context is not ready")
-        }
-        let fnmURL = context.fnmExecutableURL
-        let selector = context.fnmSelector
-        let operationID = UUID()
-        operationState = .shell(token: operationID, kind: .configuring)
-        showProgress("Configuring the optional shell…")
-        defer { finishShellOperation(operationID) }
-        do {
-            shellConfigurationStatus = try ProvisioningShellConfiguration.configure(
-                using: fnmURL,
-                nodeVersion: selector,
-                fnmDirectoryURL: context.chosenFNMDirectoryURL
-            )
-            shellInspection = ProvisioningShellConfiguration.inspect()
-            clearMessage()
-        } catch {
-            shellConfigurationStatus = error.localizedDescription
-            shellInspection = ProvisioningShellConfiguration.inspect()
-            showError(error.localizedDescription)
-            throw error
-        }
-    }
-
-    func verifyFreshShell() async {
-        guard canVerifyShell else { return }
-        installationFailureLogURL = nil
-        let operationID = UUID()
-        operationState = .shell(token: operationID, kind: .verifying)
-        showProgress("Checking a fresh interactive Zsh…")
-        defer { finishShellOperation(operationID) }
-        do {
-            let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-            let shell = try ShellEnvironment.currentZsh(homeDirectory: home, zdotdir: home)
-            var environment = shell.environment
-            if let context = runtimeContext, context.isManagedByFNM {
-                environment["FNM_DIR"] = context.chosenFNMDirectoryURL.path
-            }
-            if let context = runtimeContext {
-                environment["PATH"] = ProvisioningExecutablePaths.runtimePATH(
-                    selectedNodeURL: context.node.executableURL,
-                    inheritedPATH: environment["PATH"] ?? "",
-                    safeSystemPATH: ProvisioningConfiguration.safeSystemPATH
-                )
-            }
-            environment["FNM_COREPACK_ENABLED"] = "false"
-            environment["COREPACK_ENABLE_NETWORK"] = "0"
-            environment["COREPACK_DEFAULT_TO_LATEST"] = "0"
-            environment["COREPACK_ENABLE_PROJECT_SPEC"] = "0"
-            let script = """
-            set -e
-            printf 'fnm=%s\\n' "$(command -v fnm)"
-            printf 'fnm_version=%s\\n' "$(fnm --version)"
-            printf 'node=%s\\n' "$(command -v node)"
-            printf 'node_version=%s\\n' "$(node --version)"
-            printf 'pnpm=%s\\n' "$(command -v pnpm)"
-            printf 'pnpm_version=%s\\n' "$(pnpm --version)"
-            """
-            let result = await ProvisioningCommandRunner.run(URL(fileURLWithPath: "/bin/zsh"), arguments: ["-i", "-c", script], environment: environment)
-            guard !Task.isCancelled, ownsShell(operationID) else { return }
-            let output = [result.stdout, result.stderr].filter { !$0.isEmpty }.joined(separator: "\nstderr:\n")
-            shellVerificationOutput = String(output.suffix(8_000))
-            guard result.succeeded else {
-                throw ProvisioningShellConfiguration.ConfigurationError.conflict("fresh interactive Zsh verification failed: \(result.failureDescription(for: "/bin/zsh -i -c", timeout: ProvisioningConfiguration.commandTimeout))")
-            }
-            let values = result.stdout.split(whereSeparator: \.isNewline).reduce(into: [String: String]()) { values, line in
-                let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
-                guard parts.count == 2 else { return }
-                values[parts[0]] = parts[1]
-            }
-            guard let nodeVersion = values["node_version"],
-                  let pnpmVersion = values["pnpm_version"],
-                  ProvisioningRuntimePolicy.isSupportedNodeVersion(nodeVersion),
-                  ProvisioningRuntimePolicy.isSupportedPnpmVersion(pnpmVersion),
-                  values["fnm"]?.hasPrefix("/") == true, values["node"]?.hasPrefix("/") == true,
-                  values["pnpm"]?.hasPrefix("/") == true else {
-                throw ProvisioningShellConfiguration.ConfigurationError.conflict("fresh interactive Zsh did not resolve a supported stable Node/pnpm pair with absolute paths; no shell file was changed")
-            }
-            shellConfigurationStatus = "Fresh interactive Zsh verified \(nodeVersion) and pnpm \(pnpmVersion) at the reported absolute paths. This check used /bin/zsh -i -c and did not use a login shell."
-            clearMessage()
-        } catch {
-            guard !Task.isCancelled, ownsShell(operationID) else { return }
-            shellConfigurationStatus = error.localizedDescription
-            showError(error.localizedDescription)
-        }
-    }
-
-    func restoreShell() throws {
-        isShowingShellRestoreConsent = false
-        installationFailureLogURL = nil
-        guard canRestoreShell else {
-            refreshShellInspection()
-            let refusal = "Restore was refused after rechecking the optional shell configuration: \(shellInspection.message)"
-            showError(refusal)
-            throw ProvisioningShellConfiguration.ConfigurationError.conflict(refusal)
-        }
-        let operationID = UUID()
-        operationState = .shell(token: operationID, kind: .restoring)
-        showProgress("Restoring the optional shell configuration…")
-        defer { finishShellOperation(operationID) }
-        do {
-            shellConfigurationStatus = try ProvisioningShellConfiguration.restore()
-            shellInspection = ProvisioningShellConfiguration.inspect()
-            clearMessage()
-        } catch {
-            shellConfigurationStatus = error.localizedDescription
-            shellInspection = ProvisioningShellConfiguration.inspect()
-            showError(error.localizedDescription)
-            throw error
         }
     }
 
@@ -1257,16 +900,6 @@ final class ProvisioningModel: ObservableObject {
 
     private func finishToolOperation(_ id: ProvisioningCheck.ID, operationID: UUID) {
         guard ownsTool(id, operationID: operationID) else { return }
-        operationState = nil
-    }
-
-    private func ownsShell(_ operationID: UUID) -> Bool {
-        guard case let .shell(token, _) = operationState else { return false }
-        return token == operationID
-    }
-
-    private func finishShellOperation(_ operationID: UUID) {
-        guard ownsShell(operationID) else { return }
         operationState = nil
     }
 
