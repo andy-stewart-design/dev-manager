@@ -251,3 +251,71 @@ func invalidGuidedSettingsAreProtected(json: String) throws {
     #expect(throws: ProjectStoreError.readOnly) { try store.addProject(folderURL: root) }
     #expect(try Data(contentsOf: url) == bytes)
 }
+
+@Test("Guided version changes preserve project identity and commit only after the checked write")
+@MainActor
+func guidedVersionsRoundTrip() throws {
+    let root = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appendingPathComponent("settings.json")
+    let store = ProjectStore(settingsURL: url)
+    let deferred = try GuidedVersions()
+    #expect(throws: ProjectStoreError.invalidFormat) { try store.addProject(folderURL: root, guidedVersions: deferred) }
+    let beforeAdd = ProjectStore(settingsURL: url)
+    let legacy = try store.addProject(folderURL: root, guidedScript: "dev")
+    let legacyBytes = try Data(contentsOf: url)
+    #expect(ProjectStore(settingsURL: url).projects == [legacy])
+    #expect(try Data(contentsOf: url) == legacyBytes)
+    let project = try store.addProject(folderURL: root, command: "custom", guidedScript: "dev", guidedVersions: deferred)
+    let addedBytes = try Data(contentsOf: url)
+    #expect(throws: ProjectStoreError.self) {
+        try beforeAdd.addProject(folderURL: root, guidedScript: "dev", guidedVersions: deferred)
+    }
+    #expect(beforeAdd.projects.isEmpty && beforeAdd.isReadOnly)
+    #expect(try Data(contentsOf: url) == addedBytes)
+    let other = ProjectStore(settingsURL: url)
+    #expect(other.projects.last?.guidedVersions == deferred)
+
+    let node = ManagedToolchain.Pin(tool: .node, version: "24.2.0")!
+    let pnpm = ManagedToolchain.Pin(tool: .pnpm, version: "12.0.1")!
+    #expect(throws: ProjectStoreError.invalidFormat) { try GuidedVersions(node: pnpm, pnpm: node) }
+    let exact = try GuidedVersions(node: node, pnpm: pnpm)
+    try store.updateGuidedVersions(exact, for: project.id)
+    try store.selectGuidedScript("start", for: project.id)
+    let updated = try #require(ProjectStore(settingsURL: url).projects.last)
+    #expect(updated.id == project.id && updated.command == "custom" && updated.guidedScript == "start")
+    #expect(updated.guidedVersions == exact)
+    let bytes = try Data(contentsOf: url)
+    #expect(throws: ProjectStoreError.self) { try other.updateGuidedVersions(exact, for: project.id) }
+    #expect(other.projects.last == project && other.isReadOnly)
+    #expect(try Data(contentsOf: url) == bytes)
+    try store.updateCommand(for: project.id, command: project.command)
+    let custom = try #require(ProjectStore(settingsURL: url).projects.last)
+    #expect(custom.id == project.id && custom.command == "custom")
+    #expect(custom.guidedVersions == nil && custom.guidedScript == nil)
+    #expect(throws: ProjectStoreError.invalidFormat) { try store.updateGuidedVersions(exact, for: project.id) }
+}
+
+@Test("invalid Guided version fields remain read-only", arguments: [
+    #""guidedVersions":{}"#,
+    #""guidedScript":"dev","guidedVersions":null"#,
+    #""guidedScript":"dev","guidedVersions":{"npm":"11.5.0"}"#,
+    #""guidedScript":"dev","guidedVersions":{"node":{"tool":"pnpm","version":"12.0.1"}}"#,
+    #""guidedScript":"dev","guidedVersions":{"node":"24.0.0-rc.1"}"#,
+    #""guidedScript":"dev","guidedVersions":{"pnpm":"10.0.1"}"#,
+    #""guidedScript":"dev","guidedVersions":{"pnpm":null}"#,
+    #""guidedScript":"dev","guidedVersions":{"node":"24.0.0","node":"25.0.0"}"#,
+])
+@MainActor
+func invalidGuidedVersionsAreProtected(fields: String) throws {
+    let root = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appendingPathComponent("settings.json")
+    let json = #"{"schemaVersion":2,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":"pnpm dev",\#(fields)}]}"#
+    let bytes = Data(json.utf8)
+    try bytes.write(to: url)
+    let store = ProjectStore(settingsURL: url)
+    #expect(store.isReadOnly)
+    #expect(throws: ProjectStoreError.readOnly) { try store.addProject(folderURL: root) }
+    #expect(try Data(contentsOf: url) == bytes)
+}

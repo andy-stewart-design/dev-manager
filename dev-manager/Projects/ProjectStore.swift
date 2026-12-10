@@ -31,12 +31,17 @@ final class ProjectStore: ObservableObject {
             .appendingPathComponent("projects.json", isDirectory: false)
     }
 
-    func addProject(folderURL: URL, command: String = Project.defaultCommand) throws -> Project {
+    func addProject(folderURL: URL, command: String = Project.defaultCommand, guidedScript: String? = nil,
+                    guidedVersions: GuidedVersions? = nil) throws -> Project {
         guard !isReadOnly else {
             throw ProjectStoreError.readOnly
         }
 
-        let project = try Project(folderURL: folderURL, command: command)
+        if let guidedScript, !ManagedToolchain.supportsScriptName(guidedScript) { throw ProjectStoreError.invalidFormat }
+        guard guidedVersions == nil || guidedScript != nil else { throw ProjectStoreError.invalidFormat }
+        var project = try Project(folderURL: folderURL, command: command)
+        project.guidedScript = guidedScript
+        project.guidedVersions = guidedVersions
         var updatedProjects = projects
         updatedProjects.append(project)
         try save(updatedProjects)
@@ -57,19 +62,31 @@ final class ProjectStore: ObservableObject {
         var updatedProjects = projects
         updatedProjects[index].command = command
         updatedProjects[index].guidedScript = nil
+        updatedProjects[index].guidedVersions = nil
         try save(updatedProjects)
         projects = updatedProjects
         errorMessage = nil
     }
 
-    func selectGuidedScript(_ script: String, for projectID: UUID) throws {
+    func selectGuidedScript(_ script: String, for projectID: UUID, guidedVersions: GuidedVersions? = nil) throws {
+        try updateGuidedProject(projectID, script: script, versions: guidedVersions)
+    }
+
+    /// Update only the choices, preserving the selected script and Custom command.
+    func updateGuidedVersions(_ versions: GuidedVersions, for projectID: UUID) throws {
+        try updateGuidedProject(projectID, script: nil, versions: versions)
+    }
+
+    private func updateGuidedProject(_ projectID: UUID, script: String?, versions: GuidedVersions?) throws {
         guard !isReadOnly else { throw ProjectStoreError.readOnly }
         guard let index = projects.firstIndex(where: { $0.id == projectID }) else {
             throw ProjectStoreError.projectNotFound
         }
-        guard ManagedToolchain.supportsScriptName(script) else { throw ProjectStoreError.invalidFormat }
+        guard let script = script ?? projects[index].guidedScript,
+              ManagedToolchain.supportsScriptName(script) else { throw ProjectStoreError.invalidFormat }
         var updated = projects
         updated[index].guidedScript = script
+        if let versions { updated[index].guidedVersions = versions }
         try save(updated)
         projects = updated
         errorMessage = nil
@@ -122,6 +139,13 @@ final class ProjectStore: ObservableObject {
                     guard settings.schemaVersion == Self.schemaVersion,
                           ManagedToolchain.supportsScriptName(script) else { throw ProjectStoreError.invalidFormat }
                     keys.insert("guidedScript")
+                }
+                if let versions = project.guidedVersions {
+                    guard project.guidedScript != nil,
+                          let fields = row["guidedVersions"] as? [String: Any] else { throw ProjectStoreError.invalidFormat }
+                    let versionKeys = Set([versions.node?.tool.rawValue, versions.pnpm?.tool.rawValue].compactMap { $0 })
+                    guard Set(fields.keys) == versionKeys else { throw ProjectStoreError.invalidFormat }
+                    keys.insert("guidedVersions")
                 }
                 guard Set(row.keys) == keys, project.folderPath.hasPrefix("/"),
                       !project.folderPath.contains("\0"), !project.command.contains("\0") else {

@@ -8,7 +8,7 @@ nonisolated enum WebsiteOpeningPreparation: Sendable {
 
 @MainActor
 final class ProcessSupervisor {
-    typealias GuidedPreparation = @MainActor @Sendable (ProjectMetadata, String) async throws -> PreparedScript
+    typealias GuidedPreparation = @MainActor @Sendable (ProjectMetadata, String, ManagedToolchain.Selection?, GuidedVersions?) async throws -> PreparedScript
     let leases = WorkspaceLeaseRegistry()
     private let journal: RunJournal
     private let prepareGuided: GuidedPreparation?
@@ -76,7 +76,7 @@ final class ProcessSupervisor {
     }
 
     @discardableResult
-    func start(project: Project) -> UUID? {
+    func start(project: Project, preferredPairing: ManagedToolchain.Selection? = nil) -> UUID? {
         guard canStart(projectID: project.id) else {
             if let current = activeRuns[project.id] {
                 current.message = "Start ignored: run \(current.runID.uuidString.prefix(8)) is still owned by Dev Manager. Stop it and wait for cleanup before starting another run."
@@ -119,7 +119,7 @@ final class ProcessSupervisor {
                         throw metadata.diagnostics.first(where: { $0.level == .attention }) ?? ProjectMetadata.Diagnostic(level: .attention,
                             message: "The selected script is no longer declared in the project.")
                     }
-                    prepared = try await prepareGuided(metadata, script)
+                    prepared = try await prepareGuided(metadata, script, preferredPairing, project.guidedVersions)
                 }
                 try Task.checkCancellation()
                 let shell = try prepared == nil ? (configuredShellEnvironment ?? ShellEnvironment.currentZsh()) : nil
@@ -510,6 +510,7 @@ final class ProcessSupervisor {
     }
 
     private func actionableMessage(for error: Error) -> String {
+        if let diagnostic = error as? ProjectMetadata.Diagnostic { return diagnostic.message }
         if let projectError = error as? ProjectValidationError { return projectError.localizedDescription }
         if let shellError = error as? ShellEnvironmentError { return shellError.localizedDescription }
         if let launcherError = error as? ProcessLauncherError { return launcherError.localizedDescription }

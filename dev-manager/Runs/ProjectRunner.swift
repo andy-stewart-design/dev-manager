@@ -14,6 +14,7 @@ final class ProjectRunner: ObservableObject {
     private var unresolvedEntries: [RunJournalEntry] = []
     private var recoveredProjectIDs: Set<UUID> = []
     @Published private(set) var recoveryIssue: String?
+    private var setupLeases: [UUID: UUID] = [:]
     private var recoveryReadFailed = false
     private var recoveryBlocked: Bool { recoveryReadFailed || unresolvedEntries.contains { $0.scope == nil } }
 
@@ -27,9 +28,27 @@ final class ProjectRunner: ObservableObject {
 
     func state(for projectID: UUID) -> RunState? { states[projectID] }
     var activeProjectIDs: Set<UUID> { supervisor.activeProjectIDs }
-    func canStart(projectID: UUID) -> Bool { !isTerminating && !isRecovering && !recoveryBlocked && !recoveredProjectIDs.contains(projectID) && supervisor.canStart(projectID: projectID) }
+    func canStart(projectID: UUID) -> Bool { !isTerminating && !isRecovering && !recoveryBlocked && !recoveredProjectIDs.contains(projectID) && setupLeases[projectID] == nil && supervisor.canStart(projectID: projectID) }
     func canStop(projectID: UUID) -> Bool { supervisor.canStop(projectID: projectID) }
-    func canRemove(projectID: UUID) -> Bool { !isTerminating && !isRecovering && !recoveryBlocked && !recoveredProjectIDs.contains(projectID) && supervisor.canRemove(projectID: projectID) }
+    func canRemove(projectID: UUID) -> Bool { !isTerminating && !isRecovering && !recoveryBlocked && !recoveredProjectIDs.contains(projectID) && setupLeases[projectID] == nil && supervisor.canRemove(projectID: projectID) }
+
+    func claimSetup(projectID: UUID, scope: WorkspaceScope, owner: UUID) throws {
+        guard canStart(projectID: projectID) else { throw WorkspaceLeaseError.conflict }
+        try supervisor.leases.acquire(scope, owner: owner)
+        setupLeases[projectID] = owner
+    }
+
+    func checkSetup(projectID: UUID, scope: WorkspaceScope, owner: UUID) throws {
+        guard !isTerminating, !isRecovering, !recoveryBlocked, !recoveredProjectIDs.contains(projectID),
+              setupLeases[projectID] == owner else { throw WorkspaceLeaseError.conflict }
+        try supervisor.leases.check(scope, owner: owner)
+    }
+
+    func releaseSetup(projectID: UUID, owner: UUID) {
+        guard setupLeases[projectID] == owner else { return }
+        supervisor.leases.release(owner: owner)
+        setupLeases[projectID] = nil
+    }
 
     func recoverStaleRuns() async {
         if let recoveryTask {
@@ -81,9 +100,9 @@ final class ProjectRunner: ObservableObject {
     func finishTermination(success: Bool) { if !success { isTerminating = false } }
 
     @discardableResult
-    func start(project: Project) -> UUID? {
-        guard !isTerminating, !isRecovering, !recoveryBlocked, !recoveredProjectIDs.contains(project.id) else { return nil }
-        return supervisor.start(project: project)
+    func start(project: Project, preferredPairing: ManagedToolchain.Selection? = nil) -> UUID? {
+        guard !isTerminating, !isRecovering, !recoveryBlocked, !recoveredProjectIDs.contains(project.id), setupLeases[project.id] == nil else { return nil }
+        return supervisor.start(project: project, preferredPairing: preferredPairing)
     }
 
     func stop(projectID: UUID) { supervisor.stop(projectID: projectID) }

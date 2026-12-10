@@ -177,11 +177,18 @@ Requirements / acceptance: R1–R3/R5/R7–R9; AC1–AC7, AC9/AC10, AC14/AC15/AC
 
 **Do**
 
-- [ ] Wire `ContentView`, project detail/settings views and a proposed workflow model to inspect on add/relevant refresh, offer Guided or Custom, and never silently adopt existing rows. Preserve retained Custom command; choosing an arbitrary command visibly selects Custom. Guided banner separates tools from dependency status and shows versions, sources, command, missing tools and inspection/wait/progress/outcome states. Route missing mise to Development Setup without fetch.
-- [ ] Bind **Set up requirements** consent once to the displayed missing exact versions and target identity/workspace scope. Reinspect metadata and verified availability before setup/Run and after mutations/failure; revalidate on dequeue and before completing to reject stale approval/result. Compose with the shared store queue and project/workspace ownership; no dependency install or repo scripts in setup. Reuse verified shared tools.
+- [x] Wire `ContentView`, project detail/settings views and a proposed workflow model to inspect on add/relevant refresh, offer Guided or Custom, and never silently adopt existing rows. Preserve retained Custom command; choosing an arbitrary command visibly selects Custom. Guided banner separates tools from dependency status and shows versions, sources, command, missing tools and inspection/wait/progress/outcome states. Route missing mise to Development Setup without fetch.
+- [x] Bind **Set up requirements** consent once to the displayed missing exact versions and target identity/workspace scope. Reinspect metadata and verified availability before setup/Run and after mutations/failure; revalidate on dequeue and before completing to reject stale approval/result. Compose with the shared store queue and project/workspace ownership; no dependency install or repo scripts in setup. Reuse verified shared tools.
 **Done when**
 
-- [ ] Proposed `ProjectWorkflowTests` drive add and project actions with fake services and temp fixtures: show useful suggestions and diagnostics without side effects, guard missing provider/tools, approve once, show visible waiting/cancel/reinspection and reuse, invalidate declarations or replaced target before/while waiting/during work, and preserve Custom behavior/adoption. Check partial failure and fresh retry rather than readiness from stale completion.
+- [x] Proposed `ProjectWorkflowTests` drive add and project actions with fake services and temp fixtures: show useful suggestions and diagnostics without side effects, guard missing provider/tools, approve once, show visible waiting/cancel/reinspection and reuse, invalidate declarations or replaced target before/while waiting/during work, and preserve Custom behavior/adoption. Check partial failure and fresh retry rather than readiness from stale completion.
+
+**Approved follow-up — Compact Add Project and installed-version choices (AC4, AC9)**
+
+- [x] Apply the updated R1–R3/R8 contract: compact Add with no mode toggle; usable script suggestion or editable Custom fallback; installed-only flexible Node/pnpm choices from cached managed inventory; exact per-project preferences editable in existing Project Settings; and deferred exact resolution only through explicit requirements setup.
+- [x] Extend existing focused checks for compact Add and Custom compatibility, zero/one/multiple eligible versions, pins and bundled npm, cache-only Add and offline Run, preference persistence after another project installs a newer version, and exact approval and verified persistence for deferred choices without stale Ready. Record results in Step 3.3 evidence. No new harness required. A manual user preview need not be performed now; Step 5.2 retains normal-app acceptance.
+
+**Approved Add handoff:** Keep preview cache-only. **Add & Set Up** saves and selects a Guided project before requesting its existing requirements setup; **Add** for Custom only saves. Present any exact missing-tool review after Add closes. Its separate **Install** approval is unchanged, and cancelling leaves the project saved. Already verified tools go Ready without a review.
 
 Evidence location: [evidence/step-3.3.md](evidence/step-3.3.md)
 

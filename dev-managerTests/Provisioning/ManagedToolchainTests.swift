@@ -69,6 +69,84 @@ struct ManagedToolchainTests {
         #expect(facts.proposal(for: .node, retainingDefault: node, matching: { _ in true }) == node)
     }
 
+    @Test func remoteDiscoveryRequiresVersionRecordsAndRejectsMalformedRefresh() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = fixture.store()
+        await fixture.setRemoteOutput(#"[{"version":"12.18.0","created_at":"2026-11-10T00:00:00Z"},{"version":"11.5.0"},{"version":"13.0.0"},{"version":"12.19.0-rc.1"}]"#)
+        let selected = try await store.discoverForSetup(.pnpm) { _ in true }
+        #expect(selected.version == "12.18.0")
+
+        let before = await store.snapshot().candidates[.pnpm]
+        for output in [#"[{"version":"12.19.0"},{}]"#, #"["12.19.0"]"#] {
+            await fixture.setRemoteOutput(output)
+            do {
+                _ = try await store.discoverForSetup(.pnpm, fresh: true) { _ in true }
+                Issue.record("Malformed discovery must not return an earlier or partial candidate")
+            } catch Attention.malformedRemoteResponse(let tool) {
+                #expect(tool == .pnpm)
+            }
+        }
+        #expect(await store.snapshot().candidates[.pnpm] == before)
+        #expect(await fixture.cliCalls == Array(repeating: ["ls-remote", "--json", "aqua:pnpm/pnpm"], count: 3))
+    }
+
+    @Test func installedMenuRefreshChecksVersionsWithoutCreditingPairings() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = fixture.store()
+        try await store.installAfterApproval(.init(pin: node, node: node))
+        try await store.installAfterApproval(.init(pin: pnpm11, node: node))
+        #expect(await store.snapshot().installedVersions(for: .pnpm) == [pnpm11])
+        let newer = Pin(tool: .node, version: "24.10.0")!
+        try await fixture.addInstalled(newer)
+        try await fixture.addInstalled(pnpm12)
+        try await fixture.addInstalled(Pin(tool: .pnpm, version: "13.0.0")!)
+        let broken = Pin(tool: .node, version: "26.0.0")!
+        try await fixture.addInstalled(broken)
+        try await fixture.overrideInstalledVersion(broken, entry: "node", to: "v26.0.1")
+        let escaped = Pin(tool: .node, version: "25.0.0")!
+        await fixture.overridePrefix(for: escaped, to: fixture.base)
+
+        let reopened = fixture.store()
+        _ = try await reopened.discoverForSetup(.node) { _ in true }
+        let before = await fixture.calls.count
+        let facts = try await reopened.refreshInstalledVersions()
+        let probes = await fixture.calls.dropFirst(before).filter { $0.arguments.last == "--version" }
+        #expect(probes.count == 7) // Three Node probes, two bundled npm probes, two supported native pnpm probes.
+        #expect(facts.bundledNpmVersions.keys.count == 2)
+        #expect(facts.installedVersions(for: .node) == [newer, node])
+        #expect(facts.installedVersions(for: .pnpm) == [pnpm12, pnpm11])
+        #expect(facts.installedVersions(for: .pnpm) { $0 == pnpm11 } == [pnpm11])
+        #expect(facts.nodes.isEmpty && facts.selections.isEmpty)
+        await fixture.overridePath(for: pnpm11, to: "relative/pnpm")
+        await #expect(throws: Attention.self) { try await reopened.preflight(node: node, manager: .exact(pnpm11)) }
+
+        let boot = UUID()
+        let journal = ManagedStoreJournal(root: fixture.base.appendingPathComponent("private store"), boot: { boot })
+        let lease = try journal.reserve([.init(pin: pnpm12, node: node)])
+        defer { try? journal.finish(lease) }
+        let leased = fixture.store(boot: { boot })
+        let leasedFacts = try await leased.refreshInstalledVersions()
+        #expect(leasedFacts.installedVersions(for: .pnpm).isEmpty)
+        let calls = await fixture.calls.count
+        await #expect(throws: ManagedStoreError.unresolved) { try await leased.discoverLatestNodeLTSForSetup() }
+        #expect(await fixture.calls.count == calls)
+    }
+
+    @Test func latestNodeLTSQueriesOnlyTheOfficialAliasAndRequiresAnExactVersion() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = fixture.store()
+        #expect(try await store.discoverLatestNodeLTSForSetup() == node)
+        #expect(await fixture.cliCalls == [["latest", "core:node@lts"]])
+        #expect(await store.snapshot().candidates.isEmpty)
+        for output in ["v24.2.0", "24.2.0-rc.1", " 24.2.0", "24.2.0\n24.2.1"] {
+            await fixture.setLatest(output)
+            await #expect(throws: Attention.self) { try await store.discoverLatestNodeLTSForSetup() }
+        }
+    }
+
     @Test func setupCapturesFullJSONAndRejectsOverflow() async throws {
         let directory = try Self.temporaryFolder()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -85,7 +163,7 @@ struct ManagedToolchainTests {
             #expect(result.stderr.utf8.count == 12_000)
             return result
         })
-        let json = try JSONEncoder().encode([node.version] + (0..<2_000).map { "25.0.\($0)" })
+        let json = try JSONEncoder().encode(([node.version] + (0..<2_000).map { "25.0.\($0)" }).map { ["version": $0] })
         #expect(json.count > 12_000)
         try json.write(to: payload)
         let selected = try await store.discoverForSetup(.node) { $0.version.hasPrefix("24.") }
@@ -94,7 +172,7 @@ struct ManagedToolchainTests {
 
         // Even if the tail alone is valid JSON, an oversized response cannot publish candidates.
         var oversized = Data(repeating: 0x20, count: ProvisioningStdoutCapture.managedJSONLimit)
-        oversized.append(Data(#"["11.9.0"]"#.utf8))
+        oversized.append(Data(#"[{"version":"11.9.0"}]"#.utf8))
         try oversized.write(to: payload)
         do {
             _ = try await store.discoverForSetup(.npm) { _ in true }
@@ -285,8 +363,14 @@ struct ManagedToolchainTests {
         private var installed: [String: URL] = [:]
         private var overrides: [String: String] = [:]
         private var versions: [String: String] = [:]
+        private var latest = "24.2.0"
         private var remoteWorks = true
+        private var remoteVersions: [String: [String]] = [:]
+        private var remoteOutput: String?
         private var interrupt = false
+        private var interruptLookup = false
+        private var beforeInventory: (@Sendable () async -> Void)?
+        private var failedInventory: ManagedToolchain.Tool?
         private(set) var calls: [StructuredInvocation] = []
         var cliCalls: [[String]] { calls.filter { $0.executable == mise }.map { Array($0.arguments.dropFirst(2)) } }
 
@@ -309,8 +393,13 @@ struct ManagedToolchainTests {
                              }, boot: boot)
         }
         private func record(_ call: StructuredInvocation) { calls.append(call) }
+        func setRemoteVersions(_ versions: [String], for tool: ManagedToolchain.Tool) { remoteVersions[backend(tool)] = versions }
+        func setRemoteOutput(_ output: String) { remoteOutput = output }
+        func setLatest(_ output: String) { latest = output }
+        func overridePrefix(for pin: Pin, to prefix: URL) { installed[backend(pin.tool) + "@" + pin.version] = prefix }
         func remoteUnavailable() { remoteWorks = false }
         func interruptNextInstall() { interrupt = true }
+        func interruptNextLookup() { interruptLookup = true }
         func addInstalled(_ pin: Pin) throws { try create(backend(pin.tool) + "@" + pin.version) }
         func removeInstalled(_ pin: Pin) throws {
             if let prefix = installed.removeValue(forKey: backend(pin.tool) + "@" + pin.version) {
@@ -318,6 +407,12 @@ struct ManagedToolchainTests {
             }
         }
         func overridePath(for pin: Pin, to path: String?) { overrides[backend(pin.tool) + "@" + pin.version] = path }
+        func pauseNextInventory(_ pause: @escaping @Sendable () async -> Void) { beforeInventory = pause }
+        func failInventory(for tool: ManagedToolchain.Tool) { failedInventory = tool }
+        func overrideInstalledVersion(_ pin: Pin, entry: String, to version: String) throws {
+            let prefix = try #require(installed[backend(pin.tool) + "@" + pin.version])
+            versions[prefix.appendingPathComponent(entry).path] = version
+        }
         func overrideVersion(for path: String, to version: String) { versions[path] = version }
 
         private func backend(_ tool: Tool) -> String {
@@ -349,7 +444,7 @@ struct ManagedToolchainTests {
             }
         }
 
-        private func respond(_ call: StructuredInvocation) -> ProvisioningProcessResult {
+        private func respond(_ call: StructuredInvocation) async -> ProvisioningProcessResult {
             calls.append(call)
             if call.executable != mise {
                 if call.arguments.last == "--version" {
@@ -362,7 +457,7 @@ struct ManagedToolchainTests {
             let args = Array(call.arguments.dropFirst(2))
             #expect(call.folder.path == base.appendingPathComponent("private store/context").path)
             #expect(call.environment["PATH"] == "/usr/bin:/bin")
-            #expect(call.environment["MISE_OFFLINE"] == (["install", "ls-remote"].contains(args[0]) ? "0" : "1"))
+            #expect(call.environment["MISE_OFFLINE"] == (["install", "ls-remote", "latest"].contains(args[0]) ? "0" : "1"))
             #expect(call.environment["MISE_AUTO_INSTALL"] == "0")
             #expect(call.environment["MISE_NODE_VERIFY"] == "1")
             for key in ["HOME", "MISE_DATA_DIR", "MISE_CONFIG_DIR", "MISE_CACHE_DIR", "MISE_STATE_DIR"] {
@@ -373,9 +468,20 @@ struct ManagedToolchainTests {
             }
             data = call.environment["MISE_DATA_DIR"].map { URL(fileURLWithPath: $0) }
             switch args[0] {
+            case "latest":
+                #expect(args == ["latest", "core:node@lts"])
+                return result(remoteWorks ? latest : nil)
             case "ls-remote":
-                return result(remoteWorks ? #"["24.2.0","24.10.0","25.0.0","99.0.0-rc.1","latest","--flag"]"# : nil)
+                guard remoteWorks else { return result(nil) }
+                if let remoteOutput { return result(remoteOutput) }
+                let versions = remoteVersions[args[2]] ?? ["24.2.0", "24.10.0", "25.0.0", "99.0.0-rc.1", "latest", "--flag"]
+                return result((try? JSONEncoder().encode(versions.map { ["version": $0] })).map { String(decoding: $0, as: UTF8.self) })
             case "ls":
+                if let failedInventory, args[3] == backend(failedInventory) { return result(nil) }
+                if let pause = beforeInventory {
+                    beforeInventory = nil
+                    await pause()
+                }
                 let rows: [[String: Any]] = installed.filter { $0.key.hasPrefix(args[3] + "@") }.map {
                     ["version": String($0.key.split(separator: "@")[1]), "installed": true, "install_path": $0.value.path]
                 }
@@ -389,6 +495,11 @@ struct ManagedToolchainTests {
                 }
                 return result("")
             case "which":
+                if interruptLookup {
+                    interruptLookup = false
+                    return .init(succeeded: false, stdout: "", stderr: "interrupted", terminationStatus: -1,
+                                 timedOut: false, cancelled: true, cleanupUnconfirmed: true)
+                }
                 return result(overrides[args[2]] ?? installed[args[2]]?.appendingPathComponent(args[3]).path)
             default:
                 Issue.record("Unexpected provider operation: \(args)")

@@ -4,12 +4,37 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @ObservedObject var store: ProjectStore
     @ObservedObject var runner: ProjectRunner
+    @ObservedObject var workflow: ProjectWorkflow
     var loginCoordinator: GitHubLoginCoordinator = GitHubLoginCoordinator()
     var managedStore: ManagedStoreOperations? = nil
     var managedStoreIssue: String? = nil
     @State private var selectedProjectID: UUID?
     @State private var isShowingFolderPicker = false
-    @State private var isShowingProvisioning = false
+    @State private var sheet: Sheet?
+    @State private var reselectFolder = false
+    @State private var pendingAdd: Sheet?
+
+    // Keep the active route until onDismiss, even after the sheet binding clears.
+    @State private var presentedSheet: Sheet?
+
+    private struct InstallReview: Equatable {
+        let projectID: UUID
+        let approvalID: UUID
+        let missing: [ManagedToolchain.Pin]
+    }
+
+    private enum Sheet: Identifiable {
+        case add(URL), folderError(String), settings(Project), setup, install(InstallReview)
+
+        var id: String {
+            switch self {
+            case .add, .folderError: "add"
+            case .settings: "settings"
+            case .setup: "setup"
+            case .install(let review): "install-\(review.approvalID)"
+            }
+        }
+    }
 
     var body: some View {
         NavigationSplitView {
@@ -17,14 +42,15 @@ struct ContentView: View {
                 projects: store.projects,
                 selection: $selectedProjectID,
                 runPhases: runner.states.mapValues(\.phase),
-                isAddDisabled: store.isReadOnly,
+                isAddDisabled: store.isReadOnly || !canPresentSheet,
                 onAdd: { isShowingFolderPicker = true }
             )
             .navigationSplitViewColumnWidth(ideal: 280)
         } detail: {
             if let selectedProjectID,
                let project = store.projects.first(where: { $0.id == selectedProjectID }) {
-                ProjectDetailView(project: project, store: store, runner: runner)
+                ProjectDetailView(project: project, runner: runner, workflow: workflow,
+                                  openSettings: { present(.settings(project)) }, openSetup: { present(.setup) })
                     .id(project.id)
             } else {
                 ContentUnavailableView(
@@ -45,18 +71,55 @@ struct ContentView: View {
             allowsMultipleSelection: false,
             onCompletion: handleFolderSelection
         )
+        .onChange(of: isShowingFolderPicker) { _, _ in
+            presentPendingAdd()
+            updateInstallReview()
+        }
+        .onChange(of: selectedReview, initial: true) { _, _ in updateInstallReview() }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    isShowingProvisioning = true
+                    present(.setup)
                 } label: {
                     Label("Setup", systemImage: "wrench.and.screwdriver")
                 }
                 .help("Open tool setup and diagnostics")
+                .disabled(!canPresentSheet)
             }
         }
-        .sheet(isPresented: $isShowingProvisioning) {
-            ProvisioningView(loginCoordinator: loginCoordinator, managedStore: managedStore, managedStoreIssue: managedStoreIssue)
+        .sheet(item: $sheet, onDismiss: {
+            if case .install(let review) = presentedSheet {
+                workflow.declineSetup(projectID: review.projectID, approvalID: review.approvalID)
+            }
+            presentedSheet = nil
+            if reselectFolder {
+                reselectFolder = false
+                isShowingFolderPicker = true
+            } else {
+                presentPendingAdd()
+                updateInstallReview()
+            }
+        }) { item in
+            switch item {
+            case .add(let folder):
+                ProjectAddSheet(folder: folder, workflow: workflow, onReselect: chooseAnotherFolder) { project in
+                    selectedProjectID = project.id
+                    sheet = nil
+                    if project.guidedScript != nil {
+                        workflow.requestSetup(projectID: project.id)
+                    }
+                }
+            case .folderError(let message):
+                ProjectAddSheet(folderError: message, workflow: workflow, onReselect: chooseAnotherFolder) { _ in }
+            case .settings(let project):
+                ProjectSettingsSheet(project: project, store: store, runner: runner, workflow: workflow)
+            case .setup:
+                ProvisioningView(loginCoordinator: loginCoordinator, managedStore: managedStore, managedStoreIssue: managedStoreIssue,
+                                 onProjectToolsRechecked: workflow.warmInstalledVersions)
+                    .onDisappear { workflow.warmInstalledVersions() }
+            case .install(let review):
+                installSheet(review)
+            }
         }
         .onChange(of: store.projects) { _, projects in
             if let selectedProjectID, projects.contains(where: { $0.id == selectedProjectID }) {
@@ -69,19 +132,92 @@ struct ContentView: View {
         }
     }
 
+    private var canPresentSheet: Bool {
+        sheet == nil && presentedSheet == nil && !isShowingFolderPicker && pendingAdd == nil && !reselectFolder
+    }
+
+    private var selectedReview: InstallReview? {
+        guard let id = selectedProjectID,
+              store.projects.contains(where: { $0.id == id && $0.guidedScript != nil }),
+              let state = workflow.states[id], state.phase == .approval,
+              let approvalID = state.approvalID, let missing = state.summary?.missing, !missing.isEmpty else { return nil }
+        return InstallReview(projectID: id, approvalID: approvalID, missing: missing.sorted { $0.name < $1.name })
+    }
+
+    private func updateInstallReview() {
+        let review = selectedReview
+        if case .install(let displayed) = presentedSheet {
+            if review != displayed { sheet = nil }
+            return
+        }
+        if let review { present(.install(review)) }
+    }
+
+    private func installSheet(_ review: InstallReview) -> some View {
+        let canStart = runner.canStart(projectID: review.projectID)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Install project tools").font(.title2)
+            Text("These missing tools will be installed in Dev Manager’s private store.")
+                .foregroundStyle(.secondary)
+            ForEach(review.missing, id: \.self) { pin in
+                Text(pin.name).font(.body.monospaced()).textSelection(.enabled)
+            }
+            if !canStart {
+                Text("Stop the project or wait for cleanup before installing.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    if case .install(let displayed) = sheet, displayed == review { sheet = nil }
+                }
+                .keyboardShortcut(.cancelAction)
+                Button("Install") { confirmInstall(review) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canStart || selectedReview != review)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+
+    private func confirmInstall(_ review: InstallReview) {
+        guard case .install(let displayed) = sheet, displayed == review, selectedReview == review,
+              runner.canStart(projectID: review.projectID) else { return }
+        workflow.confirmSetup(projectID: review.projectID, approvalID: review.approvalID)
+        sheet = nil
+    }
+
+    private func present(_ item: Sheet) {
+        guard canPresentSheet else { return }
+        showSheet(item)
+    }
+
+    private func showSheet(_ item: Sheet) {
+        presentedSheet = item
+        sheet = item
+    }
+
+    private func chooseAnotherFolder() {
+        reselectFolder = true
+        sheet = nil
+    }
+
     private func handleFolderSelection(_ result: Result<[URL], Error>) {
         switch result {
         case let .success(urls):
-            guard let folderURL = urls.first else { return }
-            do {
-                let project = try store.addProject(folderURL: folderURL)
-                selectedProjectID = project.id
-            } catch {
-                store.report(error: error)
-            }
+            if let folder = urls.first { pendingAdd = .add(folder) }
         case let .failure(error):
-            store.report(error: error)
+            pendingAdd = .folderError(error.localizedDescription)
         }
+        presentPendingAdd()
+    }
+
+    private func presentPendingAdd() {
+        guard !isShowingFolderPicker, sheet == nil, presentedSheet == nil, let pendingAdd else { return }
+        self.pendingAdd = nil
+        showSheet(pendingAdd)
     }
 }
 
@@ -104,8 +240,7 @@ private struct StoreErrorBanner: View {
 }
 
 #Preview {
-    ContentView(
-        store: ProjectStore(settingsURL: URL(fileURLWithPath: "/tmp/dev-manager-preview-settings.json")),
-        runner: ProjectRunner()
-    )
+    let projects = ProjectStore(settingsURL: URL(fileURLWithPath: "/tmp/dev-manager-preview-settings.json"))
+    let runner = ProjectRunner()
+    ContentView(store: projects, runner: runner, workflow: ProjectWorkflow(projects: projects, runner: runner, store: nil))
 }

@@ -14,6 +14,25 @@ nonisolated struct ProjectResolution: Sendable {
         case declared, lockfiles, policy
     }
 
+    enum ProposalPolicy: Equatable, Sendable {
+        /// Compatibility path for Guided projects saved before version choices existed.
+        case legacySnapshot
+        /// New choice or re-choice: prefer the newest matching installed version.
+        case installedOnly
+        /// Honor saved or explicitly supplied exact choices; leave absent choices deferred.
+        case exactOnly
+    }
+
+    enum DeferredPolicy: Equatable, Sendable {
+        case latestLTS, latestSupported, latestCompatible
+    }
+
+    enum VersionChoice: Equatable, Sendable {
+        case fixed(Pin)
+        case bundledNpm
+        case flexible(installed: [Pin], deferred: DeferredPolicy)
+    }
+
     struct Requirement: Sendable {
         let tool: Tool
         let origin: Origin
@@ -28,6 +47,8 @@ nonisolated struct ProjectResolution: Sendable {
     let registeredFolder: URL
     let status: Status
     let node: Pin?
+    let nodeVersionChoice: VersionChoice?
+    let managerVersionChoice: VersionChoice?
     /// `.bundledNpm` is not interchangeable with a standalone `.exact(npm)`.
     let manager: ManagedToolchain.Manager?
     let bundledNpmVersion: Pin?
@@ -48,19 +69,27 @@ nonisolated struct ProjectResolution: Sendable {
         return [tool.rawValue, tool == .npm ? "run-script" : "run", "--", script]
     }
 
+    /// Pass a freshly scoped replacement preference to review a re-choice, or merge an
+    /// explicit setup result into the supplied preferences to propose that exact version.
+    /// Callers validate scope and installation separately before persisting a choice.
     static func resolve(_ metadata: ProjectMetadata, using snapshot: ManagedToolchain.Snapshot,
-                        retainingDefaultNode: Pin? = nil, retainingDefaultManager: Pin? = nil) -> Self {
+                        retainingDefaultNode: Pin? = nil, retainingDefaultManager: Pin? = nil,
+                        preferences: GuidedVersions? = nil, policy: ProposalPolicy? = nil) -> Self {
+        let policy = policy ?? (preferences == nil ? .legacySnapshot : .exactOnly)
         var diagnostics = metadata.diagnostics
         var nodeRequirement: Requirement?
         var checkedInheritedSelectors: [Declaration] = []
         var managerRequirement: Requirement?
         var node: Pin?
+        var nodeVersionChoice: VersionChoice?
+        var managerVersionChoice: VersionChoice?
         var manager: ManagedToolchain.Manager?
         var bundledVersion: Pin?
         var deferred: [Requirement] = []
 
         func result(_ status: Status) -> Self {
-            .init(registeredFolder: metadata.registeredFolder, status: status, node: node, manager: manager,
+            .init(registeredFolder: metadata.registeredFolder, status: status, node: node,
+                  nodeVersionChoice: nodeVersionChoice, managerVersionChoice: managerVersionChoice, manager: manager,
                   bundledNpmVersion: bundledVersion, workspace: metadata.workspace?.folder,
                   membershipSources: metadata.membershipSources, nodeRequirement: nodeRequirement,
                   checkedInheritedSelectors: checkedInheritedSelectors, managerRequirement: managerRequirement,
@@ -90,41 +119,74 @@ nonisolated struct ProjectResolution: Sendable {
             managerRequirement = mgrRequirement
             let nodeReq = Requirement(tool: .node, origin: nodeChoice.sources.isEmpty ? .policy : .declared,
                                       sources: nodeChoice.sources, range: nodeChoice.range, rejected: [])
-            nodeRequirement = nodeReq
-            manager = bundled ? .bundledNpm : managerChoice.exact.map { .exact($0) }
+            let nodeExact = nodeReq.range.singleton(for: .node)
+            let managerExact = bundled ? nil : mgrRequirement.range.singleton(for: tool)
+            node = nodeExact
+            manager = bundled ? .bundledNpm : managerExact.map { .exact($0) }
 
             func exactManagerPair(_ selection: ManagedToolchain.Selection) -> Bool {
                 snapshot.nodes.contains(selection.node) && selection.bundledNpm == bundled && mgrRequirement.matches(selection.manager)
             }
             let usableNodes = Set(snapshot.selections.filter(exactManagerPair).map(\.node))
-            let incompatibleBundledNodes = bundled ? Set(snapshot.selections.filter {
-                snapshot.nodes.contains($0.node) && $0.bundledNpm && $0.manager.tool == .npm && !mgrRequirement.matches($0.manager)
-            }.map(\.node)).subtracting(usableNodes) : []
+            let bundledVersions = bundled ? snapshot.bundledNpmVersions : [:]
+            let compatibleBundledNodes = Set(bundledVersions.filter { mgrRequirement.matches($0.value) }.keys)
+            let incompatibleBundledNodes = Set(bundledVersions.keys).subtracting(compatibleBundledNodes)
+            let eligibleNode = Requirement(tool: nodeReq.tool, origin: nodeReq.origin, sources: nodeReq.sources,
+                                           range: nodeReq.range, rejected: incompatibleBundledNodes)
+            nodeRequirement = eligibleNode
 
-            if let exact = nodeChoice.exact {
-                node = exact
-            } else {
-                let useDefault = nodeReq.range == .any
-                // Prefer a complete usable default before one that still needs verification.
-                if useDefault, !usableNodes.isEmpty {
-                    node = snapshot.proposal(for: .node, retainingDefault: retainingDefaultNode) {
-                        nodeReq.matches($0) && usableNodes.contains($0)
-                    }
+            let installedNodes = nodeExact == nil ? snapshot.installedVersions(for: .node) {
+                eligibleNode.matches($0) && (!bundled || compatibleBundledNodes.contains($0))
+            } : []
+            let installedManagers = !bundled && managerExact == nil
+                ? snapshot.installedVersions(for: tool, matching: mgrRequirement.matches) : []
+            nodeVersionChoice = nodeExact.map { .fixed($0) } ?? .flexible(
+                installed: installedNodes, deferred: nodeReq.range == .any ? .latestLTS : .latestCompatible)
+            managerVersionChoice = bundled ? .bundledNpm : managerExact.map { .fixed($0) } ?? .flexible(
+                installed: installedManagers, deferred: npmOrPnpmEngines.isEmpty ? .latestSupported : .latestCompatible)
+
+            if let saved = preferences?.node {
+                guard eligibleNode.matches(saved) else {
+                    throw savedChoiceProblem(saved, sources: nodeReq.sources + npmOrPnpmEngines,
+                                             reason: "the current Node or bundled npm requirements")
                 }
-                if node == nil {
-                    node = snapshot.proposal(for: .node, retainingDefault: useDefault ? retainingDefaultNode : nil) {
-                        nodeReq.matches($0) && !incompatibleBundledNodes.contains($0)
+                node = saved
+            }
+            if let saved = preferences?.pnpm {
+                guard !bundled, mgrRequirement.matches(saved) else {
+                    throw savedChoiceProblem(saved, sources: mgrRequirement.sources,
+                                             reason: "the current package manager requirements (\(tool.rawValue))")
+                }
+                manager = .exact(saved)
+            }
+
+            if node == nil {
+                switch policy {
+                case .exactOnly: break
+                case .installedOnly: node = installedNodes.first
+                case .legacySnapshot:
+                    let useDefault = nodeReq.range == .any
+                    // Prefer a complete usable default before one that still needs verification.
+                    if useDefault, !usableNodes.isEmpty {
+                        node = snapshot.proposal(for: .node, retainingDefault: retainingDefaultNode) {
+                            nodeReq.matches($0) && usableNodes.contains($0)
+                        }
+                    }
+                    if node == nil {
+                        node = snapshot.proposal(for: .node, retainingDefault: useDefault ? retainingDefaultNode : nil,
+                                                 matching: eligibleNode.matches)
                     }
                 }
             }
             if let node, incompatibleBundledNodes.contains(node) {
-                bundledVersion = snapshot.selections.first { $0.node == node && $0.bundledNpm && $0.manager.tool == .npm }?.manager
+                bundledVersion = bundledVersions[node]
                 throw problem("Verified \(node.name) bundles \(bundledVersion?.name ?? "npm"), which does not satisfy \(describe(npmOrPnpmEngines)); bundled npm is not substituted.")
             }
             if !bundled, manager == nil {
-                if let exact = npmOrPnpmEngines.compactMap({ exactPin(in: $0, for: tool) }).first {
-                    manager = .exact(exact)
-                } else {
+                switch policy {
+                case .exactOnly: break
+                case .installedOnly: manager = installedManagers.first.map { .exact($0) }
+                case .legacySnapshot:
                     let pin = snapshot.proposal(for: tool, on: node,
                                                 retainingDefault: npmOrPnpmEngines.isEmpty ? retainingDefaultManager : nil,
                                                 matching: mgrRequirement.matches)
@@ -133,8 +195,7 @@ nonisolated struct ProjectResolution: Sendable {
             }
 
             if node == nil {
-                deferred.append(.init(tool: nodeReq.tool, origin: nodeReq.origin, sources: nodeReq.sources,
-                                      range: nodeReq.range, rejected: incompatibleBundledNodes))
+                deferred.append(eligibleNode)
                 if incompatibleBundledNodes.contains(where: nodeReq.matches) {
                     diagnostics.append(.init(level: .warning, message: "Known Node pairings with incompatible bundled npm were skipped: \(describe(npmOrPnpmEngines))."))
                 }
@@ -142,9 +203,15 @@ nonisolated struct ProjectResolution: Sendable {
             if manager == nil { deferred.append(mgrRequirement) }
             if !deferred.isEmpty {
                 let tools = deferred.map { $0.tool.rawValue }.joined(separator: ", ")
-                diagnostics.append(.init(level: .warning, message: "No compatible verified or cached choice for \(tools). Set up requirements can query stable candidates before approval."))
+                let detail = switch policy {
+                case .legacySnapshot: "No compatible verified or cached choice"
+                case .installedOnly: "No compatible installed choice"
+                case .exactOnly: "No exact choice selected"
+                }
+                diagnostics.append(.init(level: .warning, message: "\(detail) for \(tools). Set up requirements can resolve exact versions before approval."))
                 return result(.deferredDiscovery)
             }
+            if bundled, let node { bundledVersion = bundledVersions[node] }
             if let node, let manager, let pairing = snapshot.selections.first(where: {
                 guard $0.node == node && exactManagerPair($0) else { return false }
                 switch manager {
@@ -158,7 +225,7 @@ nonisolated struct ProjectResolution: Sendable {
             let managerName: String
             switch manager {
             case .exact(let pin): managerName = pin.name
-            default: managerName = "its bundled npm (version not verified)"
+            default: managerName = bundledVersion.map { "its bundled \($0.name)" } ?? "its bundled npm (version not verified)"
             }
             diagnostics.append(.init(level: .warning, message: "No verified pairing for \(node?.name ?? "Node") and \(managerName). An exact proposal does not establish installation or compatibility."))
             return result(.needsVerification)
@@ -210,7 +277,7 @@ nonisolated struct ProjectResolution: Sendable {
         return .init(tool: .npm, origin: .policy, exact: nil, evidence: [])
     }
 
-    private static func nodeConstraints(_ scopes: [ProjectMetadata.Scope]) throws -> (sources: [Declaration], range: ProjectVersionRange, exact: Pin?, inheritedChecks: [Declaration]) {
+    private static func nodeConstraints(_ scopes: [ProjectMetadata.Scope]) throws -> (sources: [Declaration], range: ProjectVersionRange, inheritedChecks: [Declaration]) {
         for scope in scopes where scope.selectors.count > 1 {
             let parsed = try scope.selectors.map(parse)
             guard parsed.dropFirst().allSatisfy({ $0 == parsed[0] }) else {
@@ -227,12 +294,12 @@ nonisolated struct ProjectResolution: Sendable {
         let inheritedChecks = Array(selectors.dropFirst(nearest.count))
         let effective = nearest + engines
         let range = try constraints(for: .node, sources: effective, initial: .any)
-        return (effective, range, effective.compactMap { exactPin(in: $0, for: .node) }.first, inheritedChecks)
+        return (effective, range, inheritedChecks)
     }
 
-    private static func exactPin(in declaration: Declaration, for tool: Tool) -> Pin? {
-        let value = declaration.value.trimmingCharacters(in: .whitespaces)
-        return Pin(tool: tool, version: value.hasPrefix("=") ? String(value.dropFirst()) : value)
+    private static func savedChoiceProblem(_ pin: Pin, sources: [Declaration], reason: String) -> ProjectMetadata.Diagnostic {
+        let evidence = sources.isEmpty ? "" : " (\(describe(sources)))"
+        return problem("Saved \(pin.name) does not satisfy \(reason)\(evidence). Review tool versions in Project Settings or use Custom.")
     }
 
     private static func parse(_ declaration: Declaration) throws -> ProjectVersionRange {

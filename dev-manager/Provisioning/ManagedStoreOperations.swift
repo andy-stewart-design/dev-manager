@@ -9,6 +9,8 @@ final class ManagedStoreOperations: ObservableObject {
     typealias Observation = ManagedToolchain.Observation
     typealias Pin = ManagedToolchain.Pin
 
+    typealias CompletionCheck = @MainActor @Sendable () async throws -> Void
+
     struct Inputs: Equatable, Sendable {
         // The caller supplies canonical target identity and the inspected input revision.
         let target: String
@@ -25,7 +27,7 @@ final class ManagedStoreOperations: ObservableObject {
     final class Approval {
         fileprivate enum Action {
             case provider(UUID)
-            case tools(Inputs, UUID, Set<Pin>, @MainActor @Sendable () async throws -> Inputs)
+            case tools(Inputs, UUID, Set<Pin>, @MainActor @Sendable () async throws -> Inputs, CompletionCheck?)
         }
         fileprivate weak var owner: ManagedStoreOperations?
         fileprivate let action: Action
@@ -46,11 +48,13 @@ final class ManagedStoreOperations: ObservableObject {
 
     private let mise: PrivateMiseProvisioning
     private let tools: ManagedToolchain
+    private let inspectProvider: @MainActor () async -> PrivateMiseProvisioning.State
     private let beforeProviderJournalCheck: (@MainActor () async -> Void)?
     @Published private(set) var hasInspectedProvider = false
     @Published private(set) var provider: PrivateMiseProvisioning.State = .missing
     @Published private(set) var providerJob: UUID?
     @Published private(set) var states: [UUID: State] = [:]
+    private(set) var unconfirmedToolJob: UUID?
     private var queue: [Job] = []
     private var active: (Job, Task<Void, Never>)?
     private var stopping = false
@@ -72,9 +76,11 @@ final class ManagedStoreOperations: ObservableObject {
     }
 
     init(mise: PrivateMiseProvisioning, tools: ManagedToolchain,
+         inspectProvider: (@MainActor () async -> PrivateMiseProvisioning.State)? = nil,
          beforeProviderJournalCheck: (@MainActor () async -> Void)? = nil) {
         self.mise = mise
         self.tools = tools
+        self.inspectProvider = inspectProvider ?? { await mise.inspect() }
         self.beforeProviderJournalCheck = beforeProviderJournalCheck
     }
 
@@ -82,7 +88,7 @@ final class ManagedStoreOperations: ObservableObject {
         guard active?.0.isProvider != true else { return }
         let token = UUID()
         providerRefresh = token
-        var state = await mise.inspect()
+        var state = await inspectProvider()
         if state == .missing, await tools.hasOutstandingMutation() {
             state = .unresolved(ManagedStoreError.unresolved.localizedDescription)
         }
@@ -109,7 +115,9 @@ final class ManagedStoreOperations: ObservableObject {
         return Approval(owner: self, action: .provider(providerConsentEpoch))
     }
 
-    func reviewTools(_ inputs: Inputs, current: @escaping @MainActor @Sendable () async throws -> Inputs) async throws -> Approval {
+    /// An optional pairing check runs after tool reinspection but before releasing the queue slot.
+    func reviewTools(_ inputs: Inputs, completionCheck: CompletionCheck? = nil,
+                     current: @escaping @MainActor @Sendable () async throws -> Inputs) async throws -> Approval {
         guard !stopping, !hasUnconfirmedCleanup, reviewTask == nil else { throw ManagedStoreError.stopping }
         let epoch = inspectionEpoch
         let work = Task { try await tools.review(inputs.requests) }
@@ -126,37 +134,74 @@ final class ManagedStoreOperations: ObservableObject {
         try Task.checkCancellation()
         guard !stopping, !work.isCancelled else { throw ManagedStoreError.stopping }
         let missing = Set(observed.filter { $0.value == .missing }.keys)
-        return Approval(owner: self, action: .tools(inputs, epoch, missing, current), observations: observed)
+        return Approval(owner: self, action: .tools(inputs, epoch, missing, current, completionCheck), observations: observed)
+    }
+
+    /// Recognition uses facts only. Project inspection owns/cancels its read task;
+    /// keep cleanup uncertainty visible to the same owner that gates Run and installs.
+    func projectSnapshot() async -> ManagedToolchain.Snapshot { await tools.snapshot() }
+
+    /// Call outside Add/Run to warm the in-memory menu facts, without crediting workload pairings.
+    func refreshInstalledVersions() async throws -> ManagedToolchain.Snapshot {
+        try await withProjectInspection { try await $0.refreshInstalledVersions() }
+    }
+
+    func inspectProjectProvider() async throws -> PrivateMiseProvisioning.State {
+        guard !stopping, !hasUnconfirmedCleanup else { throw ManagedStoreError.unresolved }
+        guard active?.0.isProvider != true else { return .verifying }
+        let state = await inspectProvider()
+        guard !stopping, !hasUnconfirmedCleanup else { throw ManagedStoreError.unresolved }
+        guard active?.0.isProvider != true else { return .verifying }
+        if state == .missing, await tools.hasOutstandingMutation() {
+            return .unresolved(ManagedStoreError.unresolved.localizedDescription)
+        }
+        return state
+    }
+
+    func withProjectInspection<T>(_ inspect: (ManagedToolchain) async throws -> T) async throws -> T {
+        guard !stopping, !hasUnconfirmedCleanup, active?.0.isProvider != true else { throw ManagedStoreError.unresolved }
+        do { return try await inspect(tools) }
+        catch ManagedStoreError.cleanupUnconfirmed, ManagedToolchain.Attention.cleanupUnconfirmed {
+            blockWaiting(ManagedStoreError.cleanupUnconfirmed.localizedDescription, owned: true)
+            throw ManagedStoreError.cleanupUnconfirmed
+        }
     }
 
     func preflight(node: Pin, manager: ManagedToolchain.Manager = .bundledNpm) async throws -> ManagedToolchain.Selection {
         try await tools.preflight(node: node, manager: manager)
     }
 
-    func prepareGuided(_ metadata: ProjectMetadata, script: String) async throws -> PreparedScript {
-        guard !stopping, !hasUnconfirmedCleanup, active?.0.isProvider != true else {
-            throw ManagedStoreError.unresolved
-        }
-        do {
-            var resolution = ProjectResolution.resolve(metadata, using: await tools.snapshot())
-            if resolution.status != .attention, resolution.node == nil {
-                try await tools.refreshOffline(.node)
-                resolution = ProjectResolution.resolve(metadata, using: await tools.snapshot())
+    func prepareGuided(_ metadata: ProjectMetadata, script: String,
+                       preferredPairing: ManagedToolchain.Selection? = nil,
+                       preferredVersions: GuidedVersions? = nil) async throws -> PreparedScript {
+        try await withProjectInspection { tools in
+            // Cached setup candidates must not mask missing local facts and skip
+            // offline refresh. Explicit metadata pins still get launch preflight.
+            func resolve() async -> ProjectResolution {
+                let facts = await tools.snapshot()
+                return ProjectResolution.resolve(metadata, using: .init(nodes: facts.nodes, selections: facts.selections),
+                                                 retainingDefaultNode: preferredPairing?.node,
+                                                 retainingDefaultManager: preferredPairing?.manager, preferences: preferredVersions)
             }
-            if resolution.status != .attention, let node = resolution.node, resolution.manager == nil,
+            var resolution = await resolve()
+            if preferredVersions == nil, resolution.status != .attention, resolution.node == nil {
+                try await tools.refreshOffline(.node)
+                resolution = await resolve()
+            }
+            if preferredVersions == nil, resolution.status != .attention, let node = resolution.node, resolution.manager == nil,
                let tool = resolution.managerRequirement?.tool {
                 try await tools.refreshOffline(tool, on: node)
-                resolution = ProjectResolution.resolve(metadata, using: await tools.snapshot())
+                resolution = await resolve()
+            }
+            if preferredVersions != nil, resolution.status == .deferredDiscovery, resolution.command(for: script) != nil {
+                throw ProjectMetadata.Diagnostic(level: .attention, message: "Set up requirements to choose exact tool versions before running.")
             }
             guard resolution.command(for: script) != nil, let node = resolution.node, let manager = resolution.manager else {
-                throw resolution.diagnostics.first ?? ProjectMetadata.Diagnostic(level: .attention,
+                throw resolution.diagnostics.last ?? ProjectMetadata.Diagnostic(level: .attention,
                     message: "The selected script or compatible local tools are unavailable. No installation was attempted.")
             }
             return try await tools.prepareScript(node: node, manager: manager, registeredFolder: metadata.registeredFolder,
                                                  script: script, managerRequirement: resolution.managerRequirement)
-        } catch ManagedToolchain.Attention.cleanupUnconfirmed {
-            blockWaiting(ManagedStoreError.cleanupUnconfirmed.localizedDescription, owned: true)
-            throw ManagedStoreError.cleanupUnconfirmed
         }
     }
 
@@ -222,7 +267,7 @@ final class ManagedStoreOperations: ObservableObject {
         let state: State
         switch job.action {
         case .provider: state = await prepareProvider()
-        case let .tools(inputs, epoch, missing, current):
+        case let .tools(inputs, epoch, missing, current, completionCheck):
             let validate: @Sendable () async throws -> Void = { [self] in
                 try Task.checkCancellation()
                 guard try await current() == inputs, await inspectionEpoch == epoch else { throw ManagedStoreError.stale }
@@ -230,7 +275,10 @@ final class ManagedStoreOperations: ObservableObject {
             }
             let result = await tools.perform(inputs.requests, approvedMissing: missing, revalidate: validate)
             if let problem = result.problem as? ManagedStoreError, problem == .unresolved || problem == .cleanupUnconfirmed {
-                if problem == .cleanupUnconfirmed { blockWaiting(problem.localizedDescription, owned: true) }
+                if problem == .cleanupUnconfirmed {
+                    unconfirmedToolJob = job.id
+                    blockWaiting(problem.localizedDescription, owned: true)
+                }
                 state = .unresolved(problem.localizedDescription)
             } else {
                 do {
@@ -238,7 +286,15 @@ final class ManagedStoreOperations: ObservableObject {
                     if let problem = result.problem { throw problem }
                     guard result.observations.values.allSatisfy({ $0 == .verified }),
                           result.observations.count == inputs.requests.count else { throw ManagedStoreError.invalid }
+                    if let completionCheck {
+                        try await completionCheck()
+                        try await validate()
+                    }
                     state = .ready
+                } catch ManagedStoreError.cleanupUnconfirmed, ManagedToolchain.Attention.cleanupUnconfirmed {
+                    unconfirmedToolJob = job.id
+                    blockWaiting(ManagedStoreError.cleanupUnconfirmed.localizedDescription, owned: true)
+                    state = .unresolved(ManagedStoreError.cleanupUnconfirmed.localizedDescription)
                 } catch is CancellationError {
                     if result.owned { inspectionEpoch = UUID() }
                     state = .cancelled(result.observations)

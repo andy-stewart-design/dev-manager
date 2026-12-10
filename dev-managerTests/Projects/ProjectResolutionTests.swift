@@ -199,6 +199,87 @@ struct ProjectResolutionTests {
         #expect(result.diagnostics.contains { $0.message.contains(marker) })
     }
 
+    @Test func menusUseOnlySortedCompatibleInstalledInventoryWithoutClaimingReady() throws {
+        let fixture = try MetadataFixture()
+        defer { fixture.remove() }
+        try fixture.write(#"{"engines":{"node":"24.x","pnpm":"12.x"}}"#, "package.json")
+        try fixture.write("", "pnpm-lock.yaml")
+        let metadata = ProjectMetadataReader.inspect(fixture.root)
+        let highNode = Pin(tool: .node, version: "24.11.0")!
+        let remote = Pin(tool: .node, version: "24.99.0")!
+        let remoteManager = Pin(tool: .pnpm, version: "12.99.0")!
+        let wrongNode = Pin(tool: .node, version: "25.0.0")!
+        let olderManager = Pin(tool: .pnpm, version: "12.2.0")!
+        let unsupportedManager = Pin(tool: .pnpm, version: "13.0.0")!
+        let candidates: [ManagedToolchain.Tool: [Pin]] = [.node: [remote], .pnpm: [remoteManager]]
+        let none = ProjectResolution.resolve(metadata, using: .init(candidates: candidates), policy: .installedOnly)
+        #expect(none.nodeVersionChoice == .flexible(installed: [], deferred: .latestCompatible))
+        #expect(none.managerVersionChoice == .flexible(installed: [], deferred: .latestCompatible))
+        #expect(none.status == .deferredDiscovery)
+        #expect(none.node == nil && none.manager == nil)
+        let one = ProjectResolution.resolve(metadata, using: .init(installed: [node, pnpm]), policy: .installedOnly)
+        #expect(one.nodeVersionChoice == .flexible(installed: [node], deferred: .latestCompatible))
+        #expect(one.node == node && one.manager == .exact(pnpm))
+        #expect(one.status == .needsVerification)
+        let several = ProjectResolution.resolve(metadata, using: .init(nodes: [node], selections: [pair(node, pnpm)],
+            candidates: candidates, installed: [highNode, wrongNode, olderManager, unsupportedManager]), policy: .installedOnly)
+        #expect(several.nodeVersionChoice == .flexible(installed: [highNode, node], deferred: .latestCompatible))
+        #expect(several.managerVersionChoice == .flexible(installed: [pnpm, olderManager], deferred: .latestCompatible))
+        #expect(several.node == highNode && several.manager == .exact(pnpm))
+        #expect(several.status == .needsVerification)
+    }
+
+    @Test func exactChoicesSurviveNewerInstallsAndCanBeReviewedWithoutSubstitution() throws {
+        let fixture = try MetadataFixture()
+        defer { fixture.remove() }
+        try fixture.write("{}", "package.json")
+        try fixture.write("", "pnpm-lock.yaml")
+        let newer = Pin(tool: .node, version: "25.0.0")!
+        let newerManager = Pin(tool: .pnpm, version: "12.10.0")!
+        let facts = Snapshot(nodes: [node, newer], selections: [pair(node, pnpm), pair(newer, newerManager)])
+        let saved = try GuidedVersions(node: node, pnpm: pnpm)
+        let metadata = ProjectMetadataReader.inspect(fixture.root)
+        let retained = ProjectResolution.resolve(metadata, using: facts, preferences: saved)
+        #expect(retained.node == node && retained.manager == .exact(pnpm) && retained.status == .ready)
+        let deferred = ProjectResolution.resolve(metadata, using: facts, preferences: try GuidedVersions())
+        #expect(deferred.status == .deferredDiscovery)
+        #expect(deferred.deferred.map(\.tool) == [.node, .pnpm])
+        let missing = ProjectResolution.resolve(metadata, using: .init(candidates: [.node: [newer], .pnpm: [newerManager]],
+                                                                        installed: [newer, newerManager]), preferences: saved)
+        #expect(missing.node == node && missing.manager == .exact(pnpm) && missing.status == .needsVerification)
+
+        // Intersection of bounded stable ranges can itself be a repository pin.
+        try fixture.write(#"{"engines":{"node":">=25.0.0 <=25.0.0","pnpm":">=12.10.0 <=12.10.0"}}"#, "package.json")
+        let changed = ProjectMetadataReader.inspect(fixture.root)
+        let stale = ProjectResolution.resolve(changed, using: facts, preferences: saved)
+        #expect(stale.nodeVersionChoice == .fixed(newer) && stale.managerVersionChoice == .fixed(newerManager))
+        #expect(stale.node == newer && stale.manager == .exact(newerManager) && stale.status == .attention)
+        #expect(stale.diagnostics.contains { $0.message.contains(node.name) && $0.message.contains("Project Settings") })
+        #expect(ProjectResolution.resolve(changed, using: facts, policy: .installedOnly).status == .ready)
+
+        try fixture.write(#"{"packageManager":"npm@11.5.0"}"#, "package.json")
+        let family = ProjectResolution.resolve(ProjectMetadataReader.inspect(fixture.root), using: facts, preferences: saved)
+        #expect(family.manager == .exact(npm) && family.managerVersionChoice == .fixed(npm))
+        #expect(family.status == .attention && family.diagnostics.contains { $0.message.contains(pnpm.name) })
+    }
+
+    @Test func bundledNpmHasNoChoiceAndKnownIncompatibleNodesAreExcluded() throws {
+        let fixture = try MetadataFixture()
+        defer { fixture.remove() }
+        try fixture.write(#"{"engines":{"npm":"^11.5.0"}}"#, "package.json")
+        let unknown = Pin(tool: .node, version: "25.0.0")!
+        let oldNpm = Pin(tool: .npm, version: "10.0.0")!
+        let facts = Snapshot(nodes: [node], selections: [pair(node, oldNpm, bundled: true)], installed: [unknown])
+        let metadata = ProjectMetadataReader.inspect(fixture.root)
+        let result = ProjectResolution.resolve(metadata, using: facts, policy: .installedOnly)
+        #expect(result.nodeVersionChoice == .flexible(installed: [], deferred: .latestLTS))
+        #expect(result.managerVersionChoice == .bundledNpm && result.manager == .bundledNpm)
+        #expect(result.status == .deferredDiscovery && result.bundledNpmVersion == nil)
+        let stale = ProjectResolution.resolve(metadata, using: facts, preferences: try GuidedVersions(node: node))
+        #expect(stale.status == .attention)
+        #expect(stale.diagnostics.contains { $0.message.contains("bundled npm") })
+    }
+
     @Test func semverEdgeCasesNotRelaxed() {
         for invalid in ["v24.0.0", "24.0.0-rc.0", "24.0.0+meta", "24.0.0 - 26.0.0", ">= 24", "24 ||", "x.2", "024", "lts/*", "^24.x"] {
             #expect(ProjectVersionRange(invalid) == nil)

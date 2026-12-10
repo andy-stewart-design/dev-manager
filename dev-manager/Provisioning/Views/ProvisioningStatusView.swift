@@ -114,8 +114,11 @@ struct ProvisioningStatusView: View {
 
     @ObservedObject var model: ProvisioningModel
     let onRequestConsent: (ProvisioningCheck.ID) -> Void
+    let onProjectToolsRechecked: () -> Void
 
-    init(model: ProvisioningModel, onRequestConsent: @escaping (ProvisioningCheck.ID) -> Void = { _ in }) {
+    init(model: ProvisioningModel, onRequestConsent: @escaping (ProvisioningCheck.ID) -> Void = { _ in },
+         onProjectToolsRechecked: @escaping () -> Void = {}) {
+        self.onProjectToolsRechecked = onProjectToolsRechecked
         self.model = model
         self.onRequestConsent = onRequestConsent
     }
@@ -142,7 +145,7 @@ struct ProvisioningStatusView: View {
                 gitHubEnvironment
                 fullWidthDivider
                 if let managedStore = model.managedStore {
-                    ProjectToolsSection(store: managedStore)
+                    ProjectToolsSection(store: managedStore, onRechecked: onProjectToolsRechecked)
                 } else {
                     let detail = unavailableProjectToolsDetail
                     Self.statusRow(title: "Project tools", state: .attention(detail), detail: detail,
@@ -508,6 +511,7 @@ struct ProvisioningInfoButton: View {
 
 struct ProjectToolsSection: View {
     @ObservedObject var store: ManagedStoreOperations
+    var onRechecked: () -> Void = {}
     @State private var isRefreshing = false
 
     private var job: ManagedStoreOperations.State? { store.providerJob.flatMap { store.states[$0] } }
@@ -552,6 +556,7 @@ struct ProjectToolsSection: View {
         isRefreshing = true
         defer { isRefreshing = false }
         await store.refreshProvider()
+        if !Task.isCancelled { onRechecked() }
     }
 
     var detail: String {

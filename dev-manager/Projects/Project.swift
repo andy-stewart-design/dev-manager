@@ -7,6 +7,7 @@ struct Project: Identifiable, Codable, Equatable, Sendable {
     let folderPath: String
     var command: String
     var guidedScript: String? = nil
+    var guidedVersions: GuidedVersions? = nil
 
     var commandSummary: String { guidedScript.map { "Guided: \($0)" } ?? command }
 
@@ -62,6 +63,43 @@ struct Project: Identifiable, Codable, Equatable, Sendable {
         guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ProjectValidationError.emptyCommand
         }
+    }
+}
+
+/// Only flexible choices are stored. An empty value means Guided choices were
+/// adopted but no exact flexible version has been selected yet; nil is legacy.
+nonisolated struct GuidedVersions: Codable, Equatable, Sendable {
+    typealias Pin = ManagedToolchain.Pin
+    let node: Pin?
+    let pnpm: Pin?
+
+    init(node: Pin? = nil, pnpm: Pin? = nil) throws {
+        guard node.map({ $0.tool == .node && $0.supported }) ?? true,
+              pnpm.map({ $0.tool == .pnpm && $0.supported }) ?? true else {
+            throw ProjectStoreError.invalidFormat
+        }
+        self.node = node
+        self.pnpm = pnpm
+    }
+
+    private enum CodingKeys: String, CodingKey { case node, pnpm }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        func pin(_ key: CodingKeys, tool: ManagedToolchain.Tool) throws -> Pin? {
+            guard values.contains(key) else { return nil }
+            guard let pin = Pin(tool: tool, version: try values.decode(String.self, forKey: key)) else {
+                throw ProjectStoreError.invalidFormat
+            }
+            return pin
+        }
+        try self.init(node: pin(.node, tool: .node), pnpm: pin(.pnpm, tool: .pnpm))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encodeIfPresent(node?.version, forKey: .node)
+        try values.encodeIfPresent(pnpm?.version, forKey: .pnpm)
     }
 }
 

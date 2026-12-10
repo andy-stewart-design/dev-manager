@@ -80,6 +80,12 @@ nonisolated struct ProjectVersionRange: Equatable {
         })
     }
 
+    func singleton(for tool: ManagedToolchain.Tool) -> ManagedToolchain.Pin? {
+        guard arms.count == 1, let arm = arms.first, arm.lowerBound == arm.upperBound else { return nil }
+        let v = arm.lowerBound
+        return .init(tool: tool, version: "\(v.major).\(v.minor).\(v.patch)")
+    }
+
     func matches(_ pin: ManagedToolchain.Pin) -> Bool {
         let version = Self.version(of: pin)
         return arms.contains { $0.contains(version) }

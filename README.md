@@ -43,4 +43,6 @@ Do not commit private keys, `.p12` files, credentials, or build artifacts.
 
 - The initial baseline covers Vite, Next, and Astro HTTP projects, including delayed startup wrappers; multi-site projects, silent-server fallback, and HTTPS verification remain deferred.
 
+- Project settings that contain saved Guided version choices are still schema 2. Older builds that do not recognize `guidedVersions` leave the settings file untouched and open project settings read-only.
+
 Plan evidence records are local-only and ignored; historical evidence links in archived plans are not available in a fresh clone. Never commit evidence, authentication transcripts, device codes, tokens, or private authentication JSON.

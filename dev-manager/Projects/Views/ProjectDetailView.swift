@@ -2,13 +2,30 @@ import SwiftUI
 
 struct ProjectDetailView: View {
     let project: Project
-    @ObservedObject var store: ProjectStore
     @ObservedObject var runner: ProjectRunner
-    @State private var settingsProject: Project?
+    @ObservedObject var workflow: ProjectWorkflow
+    let openSettings: () -> Void
+    let openSetup: () -> Void
+
+    private var canRun: Bool {
+        guard runner.canStart(projectID: project.id), project.validationError == nil else { return false }
+        if project.guidedScript == nil { return true }
+        return readyPairing != nil
+    }
+
+    private var readyPairing: ManagedToolchain.Selection? {
+        guard project.guidedScript != nil, let requirements = workflow.states[project.id],
+              requirements.phase == .ready else { return nil }
+        return requirements.summary?.pairing
+    }
     private let executionRowMinimumHeight: CGFloat = 32
 
     var body: some View {
         Form {
+            if let script = project.guidedScript {
+                ProjectRequirementsBanner(project: project, script: script, workflow: workflow,
+                                          canStart: runner.canStart(projectID: project.id), openSetup: openSetup)
+            }
             executionSection
             outputSection
         }
@@ -17,19 +34,15 @@ struct ProjectDetailView: View {
         .navigationTitle(project.name)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button {
-                    // Capture the identity and values used to open the sheet. The
-                    // sheet saves by this stable ID, not by a later selection.
-                    settingsProject = project
-                } label: {
+                Button(action: openSettings) {
                     Label("Project Settings", systemImage: "gearshape")
                 }
                 .accessibilityLabel("Project Settings")
                 .help("Project Settings")
             }
         }
-        .sheet(item: $settingsProject) { capturedProject in
-            ProjectSettingsSheet(project: capturedProject, store: store, runner: runner)
+        .task(id: project.guidedScript) {
+            if project.guidedScript != nil { await workflow.seedIfNeeded(projectID: project.id) }
         }
     }
 
@@ -55,13 +68,18 @@ struct ProjectDetailView: View {
                     .disabled(state?.phase == .stopping)
                 } else {
                     Button("Start", systemImage: "play.fill") {
-                        _ = runner.start(project: project)
+                        guard canRun else { return }
+                        _ = runner.start(project: project, preferredPairing: readyPairing)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!runner.canStart(projectID: project.id) || project.validationError != nil)
+                    .disabled(!canRun)
                 }
             }
             .frame(minHeight: executionRowMinimumHeight)
+
+            if project.guidedScript == nil {
+                Text("Custom · Tools are controlled by your shell.").font(.caption).foregroundStyle(.secondary)
+            }
 
             if let issue = runner.recoveryIssue {
                 Text(issue).font(.caption).foregroundStyle(.secondary)

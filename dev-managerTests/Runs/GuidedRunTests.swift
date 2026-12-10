@@ -11,7 +11,7 @@ struct GuidedRunTests {
         let launch = folder.appendingPathComponent("private-launch")
         try FileManager.default.createDirectory(at: launch, withIntermediateDirectories: false)
         let argument = "$(not-evaluated); *"
-        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { metadata, script in
+        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { metadata, script, _, _ in
             #expect(script == "dev")
             return .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/sh"), arguments: [
                 "-c", #"if read -r line; then exit 11; fi; /bin/pwd -P; printf '%s\n' "$1"; printf 'stderr-ok\n' >&2; exec /bin/sleep 30"#,
@@ -39,26 +39,32 @@ struct GuidedRunTests {
         #expect(!FileManager.default.fileExists(atPath: launch.path))
     }
 
-    @Test(arguments: ["script", "target", "cancel"])
+    @Test(arguments: ["script", "target", "versions", "cancel"])
     func pendingRechecksInputsOrWaitsForCancelledPreparation(change: String) async throws {
         let (folder, project) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }
         let launch = folder.appendingPathComponent("private-launch")
         try FileManager.default.createDirectory(at: launch, withIntermediateDirectories: false)
+        var current = project
+        current.guidedVersions = try GuidedVersions(node: ManagedToolchain.Pin(tool: .node, version: "24.2.0"))
+        let initial = current
         var resume: CheckedContinuation<Void, Never>?
-        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { metadata, _ in
+        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { metadata, _, _, versions in
+            #expect(versions == initial.guidedVersions)
             await withCheckedContinuation { resume = $0 }
             return .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/echo"), arguments: ["must not start"],
                                            folder: metadata.registeredFolder, environment: [:]), launchDirectory: launch)
-        })
+        }, currentProject: { _ in current })
         await runner.recoverStaleRuns()
-        _ = try #require(runner.start(project: project))
+        _ = try #require(runner.start(project: initial))
         try await until { resume != nil }
         let cancel = change == "cancel"
         if cancel {
             runner.stop(projectID: project.id)
             #expect(runner.activeProjectIDs.contains(project.id))
             #expect(runner.start(project: project) == nil)
+        } else if change == "versions" {
+            current.guidedVersions = try GuidedVersions(node: ManagedToolchain.Pin(tool: .node, version: "24.10.0"))
         } else if change == "target" {
             // Keep the same declared script bytes but replace the registered directory.
             let oldFolder = folder.appendingPathExtension("previous")
@@ -85,7 +91,7 @@ struct GuidedRunTests {
         let journal = RunJournal(url: folder.appendingPathComponent("runs.json"))
         weak var owner: ProcessSupervisor?
         var stopRequested = false
-        let supervisor = ProcessSupervisor(journal: journal, prepareGuided: { metadata, _ in
+        let supervisor = ProcessSupervisor(journal: journal, prepareGuided: { metadata, _, _, _ in
             .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"],
                                     folder: metadata.registeredFolder, environment: [:]), launchDirectory: nil)
         }, stateHandler: { id, state in
@@ -107,7 +113,7 @@ struct GuidedRunTests {
         let (folder, project) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }
         var preparations = 0
-        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { metadata, _ in
+        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { metadata, _, _, _ in
             preparations += 1
             return .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/sh"),
                                            arguments: ["-c", "printf 'early stderr\\n' >&2; exit 7"],
@@ -136,7 +142,7 @@ struct GuidedRunTests {
         let managed = ManagedStoreOperations(mise: mise, tools: tools)
         let shell = ShellEnvironment(shellURL: URL(fileURLWithPath: "/bin/zsh"), environment: ["ZDOTDIR": folder.path])
         let runner = ProjectRunner(shellEnvironment: shell, journal: RunJournal(url: folder.appendingPathComponent("runs.json")),
-                                   prepareGuided: { try await managed.prepareGuided($0, script: $1) })
+                                   prepareGuided: { try await managed.prepareGuided($0, script: $1, preferredPairing: $2, preferredVersions: $3) })
         await runner.recoverStaleRuns()
         _ = try #require(runner.start(project: project))
         try await until { runner.activeProjectIDs.isEmpty }
