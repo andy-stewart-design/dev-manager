@@ -19,13 +19,13 @@ nonisolated struct ProjectMetadata: Equatable, Sendable {
         let selectors: [Declaration]
         let engines: [ManagedToolchain.Tool: Declaration]
         let manager: Declaration?
-        let managerEvidence: [Declaration]
+        var managerEvidence: [Declaration]
     }
 
     let registeredFolder: URL
     let recognized: Bool
-    let package: Scope?
-    let workspace: Scope?
+    var package: Scope?
+    var workspace: Scope?
     let membershipSources: [String]
     let scripts: [String]
     let scriptBodies: [String: String]
@@ -348,10 +348,9 @@ nonisolated enum ProjectMetadataReader {
         return patterns
     }
 
-    private static func matches(_ patterns: [String], segments: ArraySlice<String>, source: String) throws -> Bool {
+    private static func workspacePatterns(_ patterns: [String], source: String) throws -> [[String]] {
         guard patterns.count <= declarationLimit else { throw problem("Too many workspace declarations in \(source).") }
-        var matched = false
-        for pattern in patterns {
+        return try patterns.map { pattern in
             guard pattern.utf8.count <= tokenLimit else { throw problem("Workspace pattern too long in \(source).") }
             var parts = pathComponents(pattern, omittingEmpty: false)[...]
             if parts.first == ".", parts.count > 1 { parts = parts.dropFirst() }
@@ -361,11 +360,14 @@ nonisolated enum ProjectMetadataReader {
             }) else {
                 throw problem("Unsupported workspace pattern \(String(reflecting: pattern)) in \(source); only relative literals and * within a segment are supported (no exclusions or **).")
             }
-            if parts.count == segments.count, zip(parts, segments).allSatisfy({ pattern, segment in
-                matchesSegment(pattern, segment)
-            }) { matched = true }
+            return Array(parts)
         }
-        return matched
+    }
+
+    private static func matches(_ patterns: [String], segments: ArraySlice<String>, source: String) throws -> Bool {
+        try workspacePatterns(patterns, source: source).contains { parts in
+            parts.count == segments.count && zip(parts, segments).allSatisfy { matchesSegment($0, $1) }
+        }
     }
 
     private static func matchesSegment(_ pattern: String, _ segment: String) -> Bool {
@@ -398,4 +400,186 @@ nonisolated enum ProjectMetadataReader {
         return glob[g...].allSatisfy { $0 == 42 }
     }
 
+}
+
+extension ProjectMetadataReader {
+    private static func dependencyMembers(_ patterns: [[String]], root: Directory) throws -> [String: DependencyFileStamp] {
+        // Charge each enumerated entry once, even when several declarations match.
+        // Keep one stamp pair per member.
+        var remainingEntries = 4096
+        let memberLimit = 256
+        var members: [String: DependencyFileStamp] = [:]
+
+        func walk(_ directory: Directory, _ patterns: [ArraySlice<String>]) throws {
+            guard !patterns.isEmpty else { return }
+            let groups = Dictionary(grouping: patterns, by: { $0.first! })
+            let heads = groups.map { pattern, matches in
+                (pattern: pattern, folded: pattern.lowercased(), suffixes: matches.map { $0.dropFirst() })
+            }
+            let fd = openat(directory.fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw problem("Cannot enumerate workspace directory \(directory.path).") }
+            guard let stream = fdopendir(fd) else {
+                close(fd)
+                throw problem("Cannot enumerate workspace directory \(directory.path).")
+            }
+            defer { closedir(stream) }
+            var before = stat()
+            guard fstat(fd, &before) == 0 else { throw problem("Cannot inspect workspace directory \(directory.path).") }
+            while true {
+                errno = 0
+                guard let item = readdir(stream) else {
+                    guard errno == 0 else { throw problem("Cannot enumerate workspace directory \(directory.path).") }
+                    break
+                }
+                remainingEntries -= 1
+                guard remainingEntries >= 0 else { throw problem("Dependency approval reached the 4096-entry workspace limit.") }
+                let length = Int(item.pointee.d_namlen)
+                guard let name = withUnsafeBytes(of: &item.pointee.d_name, { String(bytes: $0.prefix(length), encoding: .utf8) }) else {
+                    throw problem("Unsupported workspace path in \(directory.path).")
+                }
+                if name == "." || name == ".." { continue }
+                // Do not infer a manager's case/normalization rules from this filesystem.
+                let folded = name.precomposedStringWithCanonicalMapping.lowercased()
+                var suffixes: [ArraySlice<String>] = []
+                for head in heads {
+                    if matchesSegment(head.pattern, name) {
+                        suffixes.append(contentsOf: head.suffixes)
+                    } else if matchesSegment(head.folded, folded) {
+                        throw problem("Ambiguous workspace path \(directory.path)/\(name).")
+                    }
+                }
+                guard !suffixes.isEmpty else { continue }
+                let path = directory.path + "/" + name
+                guard let entry = try directory.entry(name, directoryAllowed: true) else {
+                    throw problem("Changed workspace path \(path).")
+                }
+                if entry.st_mode & S_IFMT == S_IFREG { continue }
+                guard name.range(of: #"\A[A-Za-z0-9_.@-]+\z"#, options: .regularExpression) != nil else {
+                    throw problem("Unsupported workspace path \(path).")
+                }
+                let child = try Directory(parent: directory.fd, name: name, path: path)
+                var opened = stat()
+                guard fstat(child.fd, &opened) == 0, opened.st_dev == entry.st_dev, opened.st_ino == entry.st_ino else {
+                    throw problem("Workspace directory changed: \(path).")
+                }
+                if suffixes.contains(where: \.isEmpty), let manifest = try child.entry("package.json") {
+                    guard manifest.st_nlink == 1 else { throw problem("Unsafe hard-linked workspace manifest at \(path).") }
+                    members[path] = .init(opened, identityOnly: true)
+                    members[path + "/package.json"] = .init(manifest)
+                    guard members.count <= 2 * memberLimit else { throw problem("Dependency approval reached the \(memberLimit)-member workspace limit.") }
+                }
+                try walk(child, suffixes.filter { !$0.isEmpty })
+                guard let current = try directory.entry(name, directoryAllowed: true),
+                      current.st_dev == opened.st_dev, current.st_ino == opened.st_ino else {
+                    throw problem("Workspace directory changed: \(path).")
+                }
+            }
+            var after = stat()
+            guard fstat(fd, &after) == 0, DependencyFileStamp(after) == DependencyFileStamp(before) else {
+                throw problem("Workspace directory changed during inspection: \(directory.path).")
+            }
+        }
+
+        try walk(root, patterns.map { $0[...] })
+        return members
+    }
+
+    /// Bounded install-only policy. Never open a lockfile or a repository config
+    /// file. Only the selected package or a proven, manager-specific root can
+    /// supply a lock. Other workspace declarations may change manager discovery.
+    static func dependencyInputs(_ metadata: ProjectMetadata, tool: ManagedToolchain.Tool) throws -> DependencyInputs {
+        guard let package = metadata.package, metadata.uncertainWorkspace == nil else {
+            throw problem("Cannot establish the dependency install workspace.")
+        }
+        let root = metadata.workspace?.folder ?? package.folder
+        let (paths, _) = try directories(for: metadata.registeredFolder)
+        guard paths.first?.path == package.folder, paths.last?.path == "/", paths.contains(where: { $0.path == root }) else {
+            throw problem("Cannot verify all dependency configuration locations.")
+        }
+        var stamps: [String: DependencyFileStamp] = [:]
+        var locks: [String: DependencyFileStamp] = [:]
+        var members: [String: DependencyFileStamp] = [:]
+        let lockNames = tool == .npm ? ["npm-shrinkwrap.json", "package-lock.json"] : ["pnpm-lock.yaml"]
+        for directory in paths {
+            let selected = directory.path == package.folder
+            let isRoot = directory.path == root
+            // Both managers load project .npmrc at their effective root, not
+            // throughout the ancestor chain. User/global config is private.
+            if isRoot, try directory.entry(".npmrc") != nil {
+                throw problem("Dependency installation does not support repository configuration at \(directory.path)/.npmrc.")
+            }
+            // Ancestor manifests, workspace declarations and boundaries still
+            // affect root discovery. Only the selected package and root supply selectors.
+            let stampNames = ["package.json", "pnpm-workspace.yaml", ".git"]
+                + (selected || isRoot ? [".nvmrc", ".node-version"] : [])
+            for name in stampNames {
+                if let entry = try directory.entry(name, directoryAllowed: name == ".git") {
+                    // Changes to the contents of a .git directory aren't install inputs.
+                    stamps[directory.path + "/" + name] = .init(entry, identityOnly: name == ".git")
+                }
+            }
+            let manifest = try directory.manifest() ?? [:]
+            if (tool == .npm && isRoot && manifest["devEngines"] != nil)
+                || (tool == .pnpm && (selected || isRoot) && (manifest["pnpm"] != nil || manifest["configDependencies"] != nil)) {
+                throw problem("Dependency installation cannot verify manager configuration in \(directory.path)/package.json.")
+            }
+            if let workspaces = manifest["workspaces"] {
+                guard isRoot, tool == .npm, let patterns = workspaces as? [String] else {
+                    throw problem("Cannot verify npm workspace effects at \(directory.path).")
+                }
+                members = try dependencyMembers(workspacePatterns(patterns, source: directory.path + "/package.json"), root: directory)
+            } else if isRoot && !selected && tool == .npm {
+                throw problem("No proven npm workspace root.")
+            }
+            if let yaml = try directory.bytes("pnpm-workspace.yaml") {
+                guard isRoot, tool == .pnpm else { throw problem("Cannot verify pnpm workspace effects at \(directory.path).") }
+                let source = directory.path + "/pnpm-workspace.yaml"
+                members = try dependencyMembers(workspacePatterns(pnpmPatterns(yaml, source: source), source: source), root: directory)
+            } else if isRoot && !selected && tool == .pnpm {
+                throw problem("No proven pnpm workspace root.")
+            }
+            // Do not even inspect locks at unrelated ancestors.
+            if selected || isRoot {
+                for name in lockNames {
+                    guard let entry = try directory.entry(name) else { continue }
+                    guard isRoot, entry.st_nlink == 1 else {
+                        throw problem("Ambiguous or unsafe dependency lockfile at \(directory.path)/\(name).")
+                    }
+                    locks[directory.path + "/" + name] = .init(entry)
+                }
+            }
+        }
+        return .init(root: root, stamps: stamps, members: members, locks: locks, lockfile: lockNames.map { root + "/" + $0 }.first { locks[$0] != nil })
+    }
+}
+
+nonisolated struct DependencyInputs: Equatable, Sendable {
+    let root: String
+    let stamps: [String: DependencyFileStamp]
+    let members: [String: DependencyFileStamp]
+    var locks: [String: DependencyFileStamp]
+    var lockfile: String?
+}
+
+/// Cheap identity + change stamp, not a lockfile parser or adversarial filesystem snapshot.
+nonisolated struct DependencyFileStamp: Equatable, Sendable {
+    let identity: WorkspaceScope.Directory.Identity
+    let size: Int64
+    let times: [Int]
+
+    init(_ info: stat, identityOnly: Bool = false) {
+        identity = .init(device: info.st_dev, inode: info.st_ino)
+        size = identityOnly ? 0 : info.st_size
+        times = identityOnly ? [] : [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
+                                     info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
+    }
+
+    static func executables(_ selection: ManagedToolchain.Selection) throws -> [Self] {
+        try [selection.nodeExecutable, selection.managerEntry].map { path in
+            var info = stat()
+            guard path.path.hasPrefix("/"), lstat(path.path, &info) == 0,
+                  info.st_mode & S_IFMT == S_IFREG, access(path.path, X_OK) == 0 else { throw ManagedStoreError.stale }
+            return Self(info)
+        }
+    }
 }

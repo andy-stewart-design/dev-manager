@@ -46,6 +46,41 @@ actor ManagedToolchain {
         var supported: Bool { tool != .pnpm || ManagedToolchain.supportedPnpmMajors.contains(components[0]) }
     }
 
+    /// The complete literal command to disclose, before any preparation or launch.
+    nonisolated struct DependencyInstallCommand: Equatable, Sendable {
+        let selection: Selection
+        let executable: URL
+        let arguments: [String]
+
+        fileprivate init(selection: Selection, executable: URL, arguments: [String]) {
+            self.selection = selection
+            self.executable = executable
+            self.arguments = arguments
+        }
+    }
+
+    nonisolated static func dependencyInstallCommand(for selection: Selection, locked: Bool) throws -> DependencyInstallCommand {
+        let pin = selection.manager
+        switch pin.tool {
+        case .npm:
+            return .init(selection: selection, executable: selection.nodeExecutable,
+                         arguments: [selection.managerEntry.path, locked ? "ci" : "install"])
+        case .pnpm:
+            var arguments = ["install", "--pm-on-fail=ignore", "--no-runtime", "--ignore-pnpmfile",
+                             locked ? "--frozen-lockfile" : "--no-frozen-lockfile"]
+            // v11 has a generic config override. v12 startup must see no
+            // config dependencies; the caller enforces the packages-only boundary.
+            switch pin.components[0] {
+            case 11: arguments.append("--config.config-dependencies=false")
+            case 12: break
+            default: throw Attention.unsupported(pin.name)
+            }
+            return .init(selection: selection, executable: selection.managerEntry, arguments: arguments)
+        case .node:
+            throw Attention.unsupported(pin.name)
+        }
+    }
+
     nonisolated struct ExactApproval: Hashable, Codable, Sendable {
         let pin: Pin
         let node: Pin  // Bind a manager installation to the Node used to verify it.
@@ -733,17 +768,39 @@ actor ManagedToolchain {
 
     func prepareScript(node: Pin, manager: Manager, registeredFolder: URL, script: String,
                        managerRequirement: ProjectResolution.Requirement? = nil) async throws -> PreparedScript {
-        guard registeredFolder.isFileURL, registeredFolder.path.hasPrefix("/"), !registeredFolder.path.contains("\0"),
-              Self.supportsScriptName(script) else { throw Attention.workloadBlocked }
+        guard Self.supportsScriptName(script) else { throw Attention.workloadBlocked }
+        return try await prepareWorkload(node: node, manager: manager, folder: registeredFolder,
+                                         managerRequirement: managerRequirement, workload: .script(script))
+    }
+
+    /// Reverify the approved pairing offline. No acquisition or default selection.
+    /// The caller must revalidate approval inputs and reject unsupported repository
+    /// config (including config dependencies and lockfile-root overrides).
+    func prepareDependencyInstall(_ command: DependencyInstallCommand, manager: Manager, registeredFolder: URL,
+                                  target: WorkspaceScope.Directory.Identity,
+                                  managerRequirement: ProjectResolution.Requirement? = nil) async throws -> PreparedDependencyInstall {
+        let prepared = try await prepareWorkload(node: command.selection.node, manager: manager, folder: registeredFolder,
+                                                 managerRequirement: managerRequirement, workload: .install(command))
+        return .init(prepared: prepared, target: target)
+    }
+
+    private enum Workload {
+        case script(String)
+        case install(DependencyInstallCommand)
+    }
+
+    private func prepareWorkload(node: Pin, manager: Manager, folder: URL,
+                                 managerRequirement: ProjectResolution.Requirement?, workload: Workload) async throws -> PreparedScript {
+        guard folder.isFileURL, folder.path.hasPrefix("/"), !folder.path.contains("\0") else { throw Attention.workloadBlocked }
         var info = stat()
-        guard let path = Self.canonicalPath(registeredFolder.path), lstat(path, &info) == 0,
+        guard let path = Self.canonicalPath(folder.path), lstat(path, &info) == 0,
               info.st_mode & S_IFMT == S_IFDIR else { throw Attention.workloadBlocked }
-        let folder = registeredFolder
         try validate(node: node, manager: manager)
         try requireReadable(node: node, manager: manager)
         forget(node: node, manager: manager)
         let (mise, context) = try await provider(create: false, validating: node)
         let selection = try await resolve(node: node, manager: manager, mise: mise, context: context)
+        if case .install(let install) = workload, install.selection != selection { throw ManagedStoreError.stale }
         if let managerRequirement, !managerRequirement.matches(selection.manager) {
             throw Attention.unverified(selection.manager.name)
         }
@@ -762,18 +819,37 @@ actor ManagedToolchain {
             if !npm { env["pnpm_config_script_shell"] = shell.path }
             var controls = try managerArguments(pin, entry: selection.managerEntry)
             if npm { controls.append("--script-shell=" + shell.path) }
-            let projectContext = (cwd: folder, environment: env)
+            // Install approval never runs a probe in the mutable checkout.
+            // Run retains its existing project-context verification.
+            let probeFolder: URL
+            switch workload {
+            case .script: probeFolder = folder
+            case .install: probeFolder = context.cwd
+            }
+            let projectContext = (cwd: probeFolder, environment: env)
             _ = try await version(executable: executable, arguments: controls + ["--version"], expected: pin.version,
                                       name: pin.name, context: projectContext)
             guard try await resolve(node: node, manager: manager, mise: mise, context: context) == selection else {
+                if case .install = workload { throw ManagedStoreError.stale }
                 throw Attention.unverified(pin.name)
             }
             try requireReadable(node: node, manager: manager)
             facts.selections.append(selection)
             try Task.checkCancellation()
+            let arguments: [String]
+            switch workload {
+            case .install(let install):
+                // Only this literal launch gets network access. Probes and Run
+                // still use the original offline controls and private config.
+                env["npm_config_offline"] = "false"
+                if !npm { env["pnpm_config_offline"] = "false" }
+                arguments = install.arguments
+            case .script(let script):
+                arguments = controls + [npm ? "run-script" : "run", "--", script]
+            }
             cleanup = false
-            return .init(invocation: .init(executable: executable, arguments: controls + [npm ? "run-script" : "run", "--", script],
-                                           folder: folder, environment: env), launchDirectory: launch)
+            return .init(invocation: .init(executable: executable, arguments: arguments, folder: folder,
+                                           environment: env), launchDirectory: launch)
         } catch Attention.cleanupUnconfirmed(let phase) {
             cleanup = false
             throw Attention.cleanupUnconfirmed(phase)

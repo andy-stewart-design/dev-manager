@@ -16,13 +16,16 @@ nonisolated struct StructuredInvocation: Sendable {
               environment.allSatisfy({ !$0.key.isEmpty && !$0.key.contains("=") && !$0.key.contains("\0") && !$0.value.contains("\0") })
     }
 
-    func run(timeout: TimeInterval) async -> ProvisioningProcessResult {
+    /// Optionally deliver up to 64 KiB per stream without changing final capture.
+    func run(timeout: TimeInterval, target: WorkspaceScope.Directory.Identity? = nil,
+             onOutput: ProvisioningOutputCallback? = nil) async -> ProvisioningProcessResult {
         guard isValid, timeout.isFinite, timeout > 0 else {
             return .init(succeeded: false, stdout: "", stderr: "Invalid structured invocation.",
                          terminationStatus: -1, timedOut: false)
         }
         return await ProvisioningCommandRunner.runCancellable(executable, arguments: arguments,
-            environment: environment, timeout: timeout, isolatedWorkingDirectory: folder, stdoutCapture: stdoutCapture)
+            environment: environment, timeout: timeout, isolatedWorkingDirectory: folder, stdoutCapture: stdoutCapture,
+            target: target, onOutput: onOutput)
     }
 }
 
@@ -34,5 +37,18 @@ nonisolated struct PreparedScript: Sendable {
         guard let launchDirectory else { return }
         do { try FileManager.default.removeItem(at: launchDirectory) }
         catch let error as CocoaError where error.code == .fileNoSuchFile { }
+    }
+}
+
+/// Owns a private lifecycle wrapper for one approved finite launch. If abandoned
+/// before launch, the caller can remove the wrapper through `prepared`.
+nonisolated struct PreparedDependencyInstall: Sendable {
+    let prepared: PreparedScript
+    let target: WorkspaceScope.Directory.Identity
+
+    func run(timeout: TimeInterval, onOutput: ProvisioningOutputCallback? = nil) async -> ProvisioningProcessResult {
+        let result = await prepared.invocation.run(timeout: timeout, target: target, onOutput: onOutput)
+        if !result.cleanupUnconfirmed { try? prepared.removeLaunchDirectory() }
+        return result
     }
 }

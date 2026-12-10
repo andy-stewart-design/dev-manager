@@ -206,10 +206,10 @@ Requirements / acceptance: R4/R6/R7; AC11–AC14 (backend portions; integrated a
 
 **Do**
 
-- [ ] Add a proposed dependency operation in `Projects/` using the managed invocation/owned process seams. Implement the install policy in [R6](spec.md#r6--separate-dependency-approval): resolve the operation for approval and pass that same command, exact toolchain, registered cwd and workspace scope to execution after revalidation. Stream bounded output with a finite install deadline independent of dev-server readiness and no interactive stdin.
+- [x] Add a proposed dependency operation in `Projects/` using the managed invocation/owned process seams. Implement the install policy in [R6](spec.md#r6--separate-dependency-approval): resolve the operation for approval and pass that same command, exact toolchain, registered cwd and workspace scope to execution after revalidation. Stream bounded output with a finite install deadline independent of dev-server readiness and no interactive stdin.
 **Done when**
 
-- [ ] Proposed `DependencyInstallTests` capture argv, manager, exact tool version and cwd at the launch seam for npm and pnpm with and without applicable lockfiles, and compare them with R6 and the approved operation. Inject a locked failure and verify the launch trace contains no unlocked retry; benign local processes exercise output, long-running timeout, nonzero, EOF/input-required failure and cancellation with owned cleanup or explicit uncertainty. No implicit install on Run.
+- [x] Proposed `DependencyInstallTests` capture argv, manager, exact tool version and cwd at the launch seam for npm and pnpm with and without applicable lockfiles, and compare them with R6 and the approved operation. Inject a locked failure and verify the launch trace contains no unlocked retry; benign local processes exercise output, long-running timeout, nonzero, EOF/input-required failure and cancellation with owned cleanup or explicit uncertainty. No implicit install on Run.
 
 Evidence location: [evidence/step-4.1.md](evidence/step-4.1.md)
 

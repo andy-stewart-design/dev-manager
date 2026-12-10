@@ -301,6 +301,71 @@ struct ManagedToolchainTests {
         }
     }
 
+    @Test func dependencyPreparationPreservesApprovedCommandAndKeepsProbesOffline() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = fixture.store()
+        try await store.installAfterApproval(.init(pin: node, node: node))
+        try await fixture.addInstalled(npm)
+        let setupCalls = await fixture.cliCalls.count
+        let folder = fixture.base.appendingPathComponent("registered")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let target = try #require(WorkspaceScope.Directory(folder).ancestry.last)
+        let versions = ["11.28.3", "11.29.1", "12.18.0", "12.28.0", "12.29.1"]
+        var managers: [ManagedToolchain.Manager] = [.bundledNpm, .exact(npm)]
+        for version in versions {
+            let pin = try #require(Pin(tool: .pnpm, version: version))
+            try await fixture.addInstalled(pin)
+            managers.append(.exact(pin))
+        }
+        for manager in managers {
+            let selection = try await store.preflight(node: node, manager: manager)
+            for locked in [true, false] {
+                let command = try ManagedToolchain.dependencyInstallCommand(for: selection, locked: locked)
+                let count = await fixture.calls.count
+                let install = try await store.prepareDependencyInstall(command, manager: manager, registeredFolder: folder, target: target)
+                defer { try? install.prepared.removeLaunchDirectory() }
+                let invocation = install.prepared.invocation
+                let env = invocation.environment
+                #expect(invocation.arguments == command.arguments)
+                #expect(invocation.executable == command.executable)
+                #expect(invocation.folder == folder)
+                #expect(env["npm_config_offline"] == "false")
+                let bin = try #require(install.prepared.launchDirectory).appendingPathComponent("bin/node")
+                #expect(try FileManager.default.destinationOfSymbolicLink(atPath: bin.path) == selection.nodeExecutable.path)
+                if selection.manager.tool == .npm {
+                    #expect(command.arguments == [selection.managerEntry.path, locked ? "ci" : "install"])
+                    #expect(command.executable == selection.nodeExecutable)
+                } else {
+                    let expected = ["install", "--pm-on-fail=ignore", "--no-runtime", "--ignore-pnpmfile",
+                                    locked ? "--frozen-lockfile" : "--no-frozen-lockfile"]
+                    #expect(command.arguments == expected + (selection.manager.version.hasPrefix("11.") ? ["--config.config-dependencies=false"] : []))
+                    #expect(command.executable == selection.managerEntry)
+                    #expect(env["pnpm_config_offline"] == "false")
+                    #expect(env["pnpm_config_runtime_on_fail"] == "ignore")
+                    #expect(env["pnpm_config_pm_on_fail"] == "ignore")
+                    #expect(env["pnpm_config_script_shell"] == env["npm_config_script_shell"])
+                }
+                let probes = await fixture.calls.dropFirst(count)
+                #expect(probes.allSatisfy { $0.folder != folder })
+                let wrappedProbe = try #require(probes.first { $0.environment["npm_config_script_shell"] != nil })
+                #expect(wrappedProbe.arguments.last == "--version")
+                #expect(wrappedProbe.environment["npm_config_offline"] == "true")
+                #expect(probes.allSatisfy { $0.environment["MISE_OFFLINE"] == "1" })
+            }
+        }
+        let selected = try await store.preflight(node: node)
+        let unknown = ManagedToolchain.Selection(node: selected.node, nodeExecutable: selected.nodeExecutable,
+            manager: try #require(Pin(tool: .pnpm, version: "13.0.0")), managerEntry: selected.managerEntry, bundledNpm: false)
+        #expect(throws: Attention.self) { try ManagedToolchain.dependencyInstallCommand(for: unknown, locked: false) }
+        let command = try ManagedToolchain.dependencyInstallCommand(for: selected, locked: true)
+        await fixture.overrideVersion(for: selected.managerEntry.path, to: "11.0.3")
+        await #expect(throws: ManagedStoreError.stale) {
+            try await store.prepareDependencyInstall(command, manager: .bundledNpm, registeredFolder: folder, target: target)
+        }
+        #expect(await fixture.cliCalls.dropFirst(setupCalls).allSatisfy { $0.first != "install" })
+    }
+
     @Test func inventoryPathsAndEffectiveVersionsFailClosed() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

@@ -51,6 +51,33 @@ nonisolated enum ProvisioningStdoutCapture: Sendable {
     static let managedJSONLimit = 4 * 1024 * 1024
 }
 
+/// Synchronous delivery on the pipe drain workers, serialized across streams.
+/// The callback must return promptly; don't enqueue a separate actor task per chunk.
+typealias ProvisioningOutputCallback = @Sendable (ProvisioningOwnedProcess.Stream, Data) -> Void
+
+nonisolated private final class ProvisioningOutputPreview: @unchecked Sendable {
+    private let lock = NSLock()
+    private let callback: ProvisioningOutputCallback
+    private var stdoutRemaining = 64 * 1024
+    private var stderrRemaining = 64 * 1024
+
+    init(_ callback: @escaping ProvisioningOutputCallback) { self.callback = callback }
+
+    func append(_ data: Data, stream: ProvisioningOwnedProcess.Stream) {
+        lock.lock(); defer { lock.unlock() }
+        let count: Int
+        switch stream {
+        case .stdout:
+            count = min(stdoutRemaining, data.count)
+            stdoutRemaining -= count
+        case .stderr:
+            count = min(stderrRemaining, data.count)
+            stderrRemaining -= count
+        }
+        if count > 0 { callback(stream, data.prefix(count)) }
+    }
+}
+
 nonisolated private final class ProvisioningOutputCollector: @unchecked Sendable {
     private static let maximumBytes = 12_000
     private let lock = NSLock()
@@ -159,7 +186,9 @@ nonisolated enum ProvisioningCommandRunner {
         _ executableURL: URL, arguments: [String], environment: [String: String] = [:],
         timeout: TimeInterval = ProvisioningConfiguration.commandTimeout,
         isolatedWorkingDirectory: URL? = nil,
-        stdoutCapture: ProvisioningStdoutCapture = .diagnosticTail
+        stdoutCapture: ProvisioningStdoutCapture = .diagnosticTail,
+        target: WorkspaceScope.Directory.Identity? = nil,
+        onOutput: ProvisioningOutputCallback? = nil
     ) async -> ProvisioningProcessResult {
         let state = ProvisioningDrainCancellation()
         let childEnvironment = isolatedWorkingDirectory == nil
@@ -171,7 +200,8 @@ nonisolated enum ProvisioningCommandRunner {
                     continuation.resume(returning: runSynchronously(
                         executableURL: executableURL, arguments: arguments, environment: childEnvironment,
                         label: nil, timeout: timeout, commandCancellation: state,
-                        workingDirectory: isolatedWorkingDirectory, stdoutCapture: stdoutCapture))
+                        workingDirectory: isolatedWorkingDirectory, stdoutCapture: stdoutCapture,
+                        target: target, preview: onOutput.map(ProvisioningOutputPreview.init)))
                 }
             }
         } onCancel: { state.cancel() }
@@ -206,7 +236,9 @@ nonisolated enum ProvisioningCommandRunner {
         streaming: ProvisioningStreamingState? = nil,
         commandCancellation: ProvisioningDrainCancellation? = nil,
         workingDirectory: URL? = nil,
-        stdoutCapture: ProvisioningStdoutCapture = .diagnosticTail
+        stdoutCapture: ProvisioningStdoutCapture = .diagnosticTail,
+        target: WorkspaceScope.Directory.Identity? = nil,
+        preview: ProvisioningOutputPreview? = nil
     ) -> ProvisioningProcessResult {
         if commandCancellation?.isCancelled == true {
             return .init(succeeded: false, stdout: "", stderr: "", terminationStatus: -1, timedOut: false, cancelled: true)
@@ -217,7 +249,7 @@ nonisolated enum ProvisioningCommandRunner {
                 executableURL: executableURL,
                 arguments: arguments,
                 environment: environment,
-                workingDirectory: workingDirectory
+                workingDirectory: workingDirectory, target: target
             )
         } catch {
             return ProvisioningProcessResult(
@@ -234,12 +266,12 @@ nonisolated enum ProvisioningCommandRunner {
         let drains = DispatchGroup()
         drains.enter()
         DispatchQueue.global(qos: .utility).async {
-            drain(spawned.stdout, into: collector, stream: .stdout, cancellation: cancellation)
+            drain(spawned.stdout, into: collector, stream: .stdout, cancellation: cancellation, preview: preview)
             drains.leave()
         }
         drains.enter()
         DispatchQueue.global(qos: .utility).async {
-            drain(spawned.stderr, into: collector, stream: .stderr, cancellation: cancellation)
+            drain(spawned.stderr, into: collector, stream: .stderr, cancellation: cancellation, preview: preview)
             drains.leave()
         }
 
@@ -351,7 +383,8 @@ nonisolated enum ProvisioningCommandRunner {
         executableURL: URL,
         arguments: [String],
         environment: [String: String],
-        workingDirectory: URL?
+        workingDirectory: URL?,
+        target: WorkspaceScope.Directory.Identity?
     ) throws -> ProvisioningSpawn {
         let stdoutPipe = try makePipe()
         let stderrPipe: (read: Int32, write: Int32)
@@ -422,11 +455,6 @@ nonisolated enum ProvisioningCommandRunner {
             throw ProvisioningProcessError.spawnFailed("could not configure the provisioning process group or output streams")
         }
 
-        if let workingDirectory, posix_spawn_file_actions_addchdir_np(&actions, workingDirectory.path) != 0 {
-            closeParentDescriptors()
-            throw ProvisioningProcessError.spawnFailed("could not set the provisioning working directory")
-        }
-
         let commandArguments = [executableURL.path] + arguments
         var argv = commandArguments.map { strdup($0) }
         argv.append(nil)
@@ -439,6 +467,34 @@ nonisolated enum ProvisioningCommandRunner {
         guard setNonBlocking(stdoutPipe.read), setNonBlocking(stderrPipe.read) else {
             closeParentDescriptors()
             throw ProvisioningProcessError.spawnFailed("could not configure nonblocking output streams")
+        }
+
+        var folderFD: Int32 = -1
+        defer { if folderFD >= 0 { close(folderFD) } }
+        do {
+            if let target {
+                guard let workingDirectory else { throw WorkspaceLeaseError.changed }
+                let opened = open(workingDirectory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                guard opened >= 0 else { throw WorkspaceLeaseError.changed }
+                do { folderFD = try normalizeDescriptor(opened) }
+                catch { close(opened); throw error }
+                var info = stat()
+                guard fstat(folderFD, &info) == 0, info.st_dev == target.device, info.st_ino == target.inode else {
+                    throw WorkspaceLeaseError.changed
+                }
+                let status: Int32
+                if #available(macOS 26, *) {
+                    status = posix_spawn_file_actions_addfchdir(&actions, folderFD)
+                } else {
+                    status = posix_spawn_file_actions_addfchdir_np(&actions, folderFD)
+                }
+                guard status == 0 else { throw WorkspaceLeaseError.changed }
+            } else if let workingDirectory, posix_spawn_file_actions_addchdir_np(&actions, workingDirectory.path) != 0 {
+                throw ProvisioningProcessError.spawnFailed("could not set the provisioning working directory")
+            }
+        } catch {
+            closeParentDescriptors()
+            throw error
         }
 
         let result = argv.withUnsafeMutableBufferPointer { argvBuffer in
@@ -560,7 +616,8 @@ nonisolated enum ProvisioningCommandRunner {
         _ descriptor: Int32,
         into collector: ProvisioningOutputCollector,
         stream: ProvisioningOutputCollector.OutputStream,
-        cancellation: ProvisioningDrainCancellation
+        cancellation: ProvisioningDrainCancellation,
+        preview: ProvisioningOutputPreview?
     ) {
         defer { close(descriptor) }
         var buffer = [UInt8](repeating: 0, count: 4096)
@@ -580,7 +637,9 @@ nonisolated enum ProvisioningCommandRunner {
             while !cancellation.isCancelled {
                 let count = read(descriptor, &buffer, buffer.count)
                 if count > 0 {
-                    collector.append(Data(buffer.prefix(count)), stream: stream)
+                    let data = Data(buffer.prefix(count))
+                    collector.append(data, stream: stream)
+                    preview?.append(data, stream: stream == .stdout ? .stdout : .stderr)
                     continue
                 }
                 if count == 0 { return }
