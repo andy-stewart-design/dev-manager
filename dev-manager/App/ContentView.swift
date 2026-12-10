@@ -9,6 +9,7 @@ struct ContentView: View {
     var managedStore: ManagedStoreOperations? = nil
     var managedStoreIssue: String? = nil
     @State private var selectedProjectID: UUID?
+    @State private var outputSources: [UUID: ProjectOutputSource] = [:]
     @State private var isShowingFolderPicker = false
     @State private var sheet: Sheet?
     @State private var reselectFolder = false
@@ -23,8 +24,17 @@ struct ContentView: View {
         let missing: [ManagedToolchain.Pin]
     }
 
+    private struct DependencyReview: Equatable {
+        let projectID: UUID
+        let disclosure: ProjectWorkflow.DependencyDisclosure
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.projectID == rhs.projectID && lhs.disclosure.id == rhs.disclosure.id
+        }
+    }
+
     private enum Sheet: Identifiable {
-        case add(URL), folderError(String), settings(Project), setup, install(InstallReview)
+        case add(URL), folderError(String), settings(Project), setup, install(InstallReview), dependencies(DependencyReview)
 
         var id: String {
             switch self {
@@ -32,6 +42,7 @@ struct ContentView: View {
             case .settings: "settings"
             case .setup: "setup"
             case .install(let review): "install-\(review.approvalID)"
+            case .dependencies(let review): "dependencies-\(review.disclosure.id)"
             }
         }
     }
@@ -50,6 +61,7 @@ struct ContentView: View {
             if let selectedProjectID,
                let project = store.projects.first(where: { $0.id == selectedProjectID }) {
                 ProjectDetailView(project: project, runner: runner, workflow: workflow,
+                                  outputSource: outputSource(for: project.id),
                                   openSettings: { present(.settings(project)) }, openSetup: { present(.setup) })
                     .id(project.id)
             } else {
@@ -73,9 +85,10 @@ struct ContentView: View {
         )
         .onChange(of: isShowingFolderPicker) { _, _ in
             presentPendingAdd()
-            updateInstallReview()
+            updateApprovalSheets()
         }
-        .onChange(of: selectedReview, initial: true) { _, _ in updateInstallReview() }
+        .onChange(of: selectedReview, initial: true) { _, _ in updateApprovalSheets() }
+        .onChange(of: selectedDependencyReview, initial: true) { _, _ in updateApprovalSheets() }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -91,13 +104,16 @@ struct ContentView: View {
             if case .install(let review) = presentedSheet {
                 workflow.declineSetup(projectID: review.projectID, approvalID: review.approvalID)
             }
+            if case .dependencies(let review) = presentedSheet {
+                workflow.declineDependencyInstall(projectID: review.projectID, approvalID: review.disclosure.id)
+            }
             presentedSheet = nil
             if reselectFolder {
                 reselectFolder = false
                 isShowingFolderPicker = true
             } else {
                 presentPendingAdd()
-                updateInstallReview()
+                updateApprovalSheets()
             }
         }) { item in
             switch item {
@@ -119,9 +135,30 @@ struct ContentView: View {
                     .onDisappear { workflow.warmInstalledVersions() }
             case .install(let review):
                 installSheet(review)
+            case .dependencies(let review):
+                DependencyInstallReviewView(
+                    projectName: dependencyProjectName(review),
+                    disclosure: review.disclosure, canConfirm: canConfirmDependencies(review),
+                    onCancel: {
+                        if case .dependencies(let displayed) = sheet, displayed == review { sheet = nil }
+                    }, onConfirm: {
+                        guard canConfirmDependencies(review) else { return }
+                        workflow.confirmDependencyInstall(projectID: review.projectID, approvalID: review.disclosure.id)
+                        if workflow.dependencyStates[review.projectID]?.phase == .pending {
+                            outputSources[review.projectID] = .dependencies
+                        }
+                        sheet = nil
+                    })
+            }
+        }
+        .onChange(of: runner.states.mapValues(\.id)) { previous, current in
+            for (id, run) in current where run != previous[id] {
+                outputSources[id] = .run
             }
         }
         .onChange(of: store.projects) { _, projects in
+            let ids = Set(projects.map(\.id))
+            outputSources = outputSources.filter { ids.contains($0.key) }
             if let selectedProjectID, projects.contains(where: { $0.id == selectedProjectID }) {
                 return
             }
@@ -130,6 +167,14 @@ struct ContentView: View {
         .onAppear {
             selectedProjectID = selectedProjectID ?? store.projects.first?.id
         }
+    }
+
+    private func outputSource(for id: UUID) -> Binding<ProjectOutputSource> {
+        Binding(get: { outputSources[id] ?? .run }, set: { outputSources[id] = $0 })
+    }
+
+    private func dependencyProjectName(_ review: DependencyReview) -> String {
+        store.projects.first(where: { $0.id == review.projectID })?.name ?? review.disclosure.folder.lastPathComponent
     }
 
     private var canPresentSheet: Bool {
@@ -144,13 +189,31 @@ struct ContentView: View {
         return InstallReview(projectID: id, approvalID: approvalID, missing: missing.sorted { $0.name < $1.name })
     }
 
-    private func updateInstallReview() {
+    private var selectedDependencyReview: DependencyReview? {
+        guard let id = selectedProjectID,
+              store.projects.contains(where: { $0.id == id && $0.guidedScript != nil }),
+              let state = workflow.dependencyStates[id], state.phase == .approval,
+              let disclosure = state.disclosure else { return nil }
+        return DependencyReview(projectID: id, disclosure: disclosure)
+    }
+
+    private func canConfirmDependencies(_ review: DependencyReview) -> Bool {
+        guard case .dependencies(let displayed) = sheet, displayed == review else { return false }
+        return selectedDependencyReview == review && runner.canStart(projectID: review.projectID)
+    }
+
+    private func updateApprovalSheets() {
         let review = selectedReview
         if case .install(let displayed) = presentedSheet {
             if review != displayed { sheet = nil }
             return
         }
+        if case .dependencies(let displayed) = presentedSheet {
+            if selectedDependencyReview != displayed { sheet = nil }
+            return
+        }
         if let review { present(.install(review)) }
+        else if let dependencyReview = selectedDependencyReview { present(.dependencies(dependencyReview)) }
     }
 
     private func installSheet(_ review: InstallReview) -> some View {

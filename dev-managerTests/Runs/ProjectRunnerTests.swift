@@ -5,6 +5,87 @@ import Testing
 @Suite(.serialized)
 struct ProjectRunnerTests {
 
+@Test @MainActor
+func dependencyClaimSurvivesSameBootAndOnlyVerifiedRebootRetiresIt() async throws {
+    let root = try makeRunnerTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let project = try makeProject(in: root, command: "exit 0")
+    let alias = root.appendingPathComponent("alias")
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: project.folderURL)
+    let aliasScope = try WorkspaceScope(folder: alias, metadata: ProjectMetadataReader.inspect(alias))
+    let scope = try WorkspaceScope(folder: project.folderURL, metadata: ProjectMetadataReader.inspect(project.folderURL))
+    let independent = root.appendingPathComponent("independent")
+    try FileManager.default.createDirectory(at: independent, withIntermediateDirectories: false)
+    let independentScope = try WorkspaceScope(folder: independent, metadata: ProjectMetadataReader.inspect(independent))
+    let boot = UUID(), nextBoot = UUID(), owner = UUID()
+    let url = root.appendingPathComponent("runs.json")
+    let journal = RunJournal(url: url, bootSession: { boot })
+    do {
+        let runner = ProjectRunner(journal: journal)
+        await runner.recoverStaleRuns()
+        try runner.claimDependencyInstall(projectID: project.id, scope: scope, owner: owner)
+        try runner.checkSetup(projectID: project.id, scope: scope, owner: owner)
+        runner.releaseSetup(projectID: project.id, owner: owner)
+        #expect(!runner.finishDependencyInstall(projectID: project.id, owner: UUID(), cleanupConfirmed: true))
+        #expect(!runner.canRemove(projectID: project.id))
+        #expect(!(await runner.stopAll()))
+        #expect(!runner.finishDependencyInstall(projectID: project.id, owner: owner, cleanupConfirmed: false))
+    }
+
+    let relaunched = ProjectRunner(journal: journal)
+    await relaunched.recoverStaleRuns()
+    #expect(relaunched.recoveryIssue?.contains("dependency installation") == true)
+    let otherID = UUID()
+    #expect(throws: WorkspaceLeaseError.conflict) { try relaunched.claimSetup(projectID: otherID, scope: aliasScope, owner: UUID()) }
+    // An unrelated operation can record and clear alongside the unresolved one.
+    let otherOwner = UUID()
+    try relaunched.claimDependencyInstall(projectID: otherID, scope: independentScope, owner: otherOwner)
+    await relaunched.recoverStaleRuns()
+    #expect(relaunched.finishDependencyInstall(projectID: otherID, owner: otherOwner, cleanupConfirmed: true))
+    #expect(relaunched.canRemove(projectID: otherID))
+    #expect(!relaunched.canRemove(projectID: project.id))
+
+    let unknownBoot = ProjectRunner(journal: RunJournal(url: url, bootSession: { throw CocoaError(.fileReadUnknown) }))
+    await unknownBoot.recoverStaleRuns()
+    #expect(!unknownBoot.canRemove(projectID: project.id))
+
+    let rebooted = ProjectRunner(journal: RunJournal(url: url, bootSession: { nextBoot }))
+    await rebooted.recoverStaleRuns()
+    #expect(rebooted.recoveryIssue == nil)
+    #expect(rebooted.canRemove(projectID: project.id))
+    try rebooted.claimSetup(projectID: otherID, scope: aliasScope, owner: UUID())
+}
+
+@Test @MainActor
+func dependencyClaimFailsClosedOnJournalErrors() async throws {
+    let root = try makeRunnerTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let project = try makeProject(in: root, command: "exit 0")
+    let scope = try WorkspaceScope(folder: project.folderURL, metadata: ProjectMetadataReader.inspect(project.folderURL))
+    let url = root.appendingPathComponent("runs.json")
+    let backup = root.appendingPathComponent("prior-runs.json")
+    let boot = UUID(), owner = UUID()
+    let runner = ProjectRunner(journal: RunJournal(url: url, bootSession: { boot }))
+    await runner.recoverStaleRuns()
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+    #expect(throws: ProjectRunnerError.dependencyOwnershipNotRecorded) {
+        try runner.claimDependencyInstall(projectID: project.id, scope: scope, owner: owner)
+    }
+    #expect(runner.canStart(projectID: project.id))
+    try FileManager.default.removeItem(at: url)
+
+    try runner.claimDependencyInstall(projectID: project.id, scope: scope, owner: owner)
+    try FileManager.default.moveItem(at: url, to: backup)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+    #expect(!runner.finishDependencyInstall(projectID: project.id, owner: owner, cleanupConfirmed: true))
+    #expect(!runner.canStart(projectID: project.id))
+    try FileManager.default.removeItem(at: url)
+    try FileManager.default.moveItem(at: backup, to: url)
+    let relaunched = ProjectRunner(journal: RunJournal(url: url, bootSession: { boot }))
+    await relaunched.recoverStaleRuns()
+    #expect(!relaunched.canStart(projectID: project.id))
+}
+
 @Test("real run captures cwd and both streams and blocks duplicate start")
 @MainActor
 func realRunCapturesOutputAndBlocksDuplicateStart() async throws {

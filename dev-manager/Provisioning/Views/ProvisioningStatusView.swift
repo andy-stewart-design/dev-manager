@@ -281,7 +281,7 @@ struct ProvisioningStatusView: View {
     }
 
     @ViewBuilder
-    fileprivate static func statusRow<TrailingAction: View>(
+    static func statusRow<TrailingAction: View>(
         title: String,
         state: ProvisioningCheck.State,
         detail: String,
@@ -290,27 +290,39 @@ struct ProvisioningStatusView: View {
         showDetails: Bool = true,
         bottomPadding: CGFloat? = nil,
         subtitle: String? = nil,
+        statusLabel: String? = nil,
+        showsProgress: Bool = false,
+        verticalPadding: CGFloat = Layout.rowVerticalPadding,
         @ViewBuilder trailingAction: () -> TrailingAction
     ) -> some View {
         Self.rowLayout(
             leadingStatus: {
-                statusIcon(for: state)
-                    .foregroundStyle(color(for: state))
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(accessibilityLabel(for: state))
+                Group {
+                    if showsProgress {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        statusIcon(for: state).foregroundStyle(color(for: state))
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(statusLabel ?? accessibilityLabel(for: state))
+                .help(statusLabel ?? accessibilityLabel(for: state))
             },
             titleInfo: {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text(title)
                         .fontWeight(.medium)
+                        .layoutPriority(1)
                     if let subtitle {
                         Text(subtitle)
                             .font(.callout)
                             .fontWeight(.regular)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                     if showInfo {
                         ProvisioningInfoButton(title: title, detail: detail)
+                            .layoutPriority(1)
                     }
                 }
             },
@@ -324,7 +336,8 @@ struct ProvisioningStatusView: View {
             },
             trailingAction: trailingAction,
             leadingInset: indented ? Layout.childIndent : 0,
-            bottomPadding: bottomPadding
+            bottomPadding: bottomPadding,
+            verticalPadding: verticalPadding
         )
     }
 
@@ -355,7 +368,8 @@ struct ProvisioningStatusView: View {
         @ViewBuilder details: () -> Details,
         @ViewBuilder trailingAction: () -> TrailingAction,
         leadingInset: CGFloat = 0,
-        bottomPadding: CGFloat? = nil
+        bottomPadding: CGFloat? = nil,
+        verticalPadding: CGFloat = Layout.rowVerticalPadding
     ) -> some View {
         HStack(alignment: .center, spacing: Layout.itemSpacing) {
             HStack(alignment: .center, spacing: Layout.itemSpacing) {
@@ -371,8 +385,8 @@ struct ProvisioningStatusView: View {
             trailingAction()
         }
         .frame(maxWidth: .infinity, minHeight: Layout.rowMinimumHeight, alignment: .center)
-        .padding(.top, Layout.rowVerticalPadding)
-        .padding(.bottom, bottomPadding ?? Layout.rowVerticalPadding)
+        .padding(.top, verticalPadding)
+        .padding(.bottom, bottomPadding ?? verticalPadding)
     }
 
     @ViewBuilder

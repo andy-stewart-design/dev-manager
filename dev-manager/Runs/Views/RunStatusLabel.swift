@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Shared process-phase presentation for the Execution section and project rows.
+/// Shared process-phase presentation for the Run section and project rows.
 struct RunStatusLabel: View {
     let phase: RunPhase?
     let colorOverride: Color?

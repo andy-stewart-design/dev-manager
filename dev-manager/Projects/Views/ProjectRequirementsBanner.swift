@@ -10,20 +10,38 @@ struct ProjectRequirementsBanner: View {
     var body: some View {
         let state = workflow.states[project.id]
         let phase = state?.phase ?? .unchecked
-        Section("Project tools") {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(status(phase, pairing: state?.summary?.pairing))
-                    if let summary = state?.summary, let values = values(in: summary) {
-                        Text(values).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .accessibilityElement(children: .combine)
-                Spacer()
-                actions(phase)
-                ProvisioningInfoButton(title: "Project tools", detail: details(phase, summary: state?.summary))
-            }
-            .frame(minHeight: 32)
+        let label = status(phase, pairing: state?.summary?.pairing)
+        ProvisioningStatusView.statusRow(
+            title: "Project tools", state: iconState(phase, ready: state?.summary?.pairing != nil),
+            detail: label + "\n\n" + details(phase, summary: state?.summary),
+            showDetails: false, subtitle: blockingReason(phase) ?? state?.summary.flatMap { values(in: $0) }, statusLabel: label,
+            showsProgress: isChecking(phase), verticalPadding: 0
+        ) {
+            HStack { actions(phase) }
+        }
+    }
+
+    private func blockingReason(_ phase: ProjectWorkflow.Phase) -> String? {
+        switch phase {
+        case .attention(let reason), .failed(let reason), .unresolved(let reason): reason
+        default: nil
+        }
+    }
+
+    private func isChecking(_ phase: ProjectWorkflow.Phase) -> Bool {
+        switch phase {
+        case .inspecting, .discovering, .waiting, .working, .reinspecting: true
+        default: false
+        }
+    }
+
+    private func iconState(_ phase: ProjectWorkflow.Phase, ready: Bool) -> ProvisioningCheck.State {
+        switch phase {
+        case .ready where ready: .ready("")
+        case .developmentSetup, .deferred, .missing: .missing("")
+        case .attention, .failed, .unresolved: .attention("")
+        case .approval: .waiting("")
+        default: .unverified("")
         }
     }
 
@@ -36,7 +54,6 @@ struct ProjectRequirementsBanner: View {
         case .approval:
             EmptyView()
         case .inspecting, .discovering, .waiting, .working, .reinspecting:
-            ProgressView().controlSize(.small).accessibilityHidden(true)
             cancel
         case .unresolved:
             if !workflow.ownedProjectIDs.contains(project.id) { checkAgainIcon }

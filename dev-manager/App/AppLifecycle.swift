@@ -1,8 +1,13 @@
 import AppKit
 
 @MainActor
-func prepareForApplicationTermination(loginCoordinator: GitHubLoginCoordinator?, managedStore: ManagedStoreOperations? = nil, workflow: ProjectWorkflow? = nil, stopProjects: @escaping @MainActor () async -> Bool) async -> Bool {
-    // Mark termination and cancel auth before waiting for project recovery/cleanup.
+func prepareForApplicationTermination(
+    loginCoordinator: GitHubLoginCoordinator?, managedStore: ManagedStoreOperations? = nil,
+    workflow: ProjectWorkflow? = nil, recoverProjects: (@MainActor () async -> Bool)? = nil,
+    stopProjects: @MainActor () async -> Bool
+) async -> Bool {
+    // Cancel all operations before joining live runs. Recovery is separate:
+    // it reads and writes the same journal as dependency jobs.
     loginCoordinator?.beginTermination()
     if let workflow { workflow.beginTermination() } else { managedStore?.beginTermination() }
     let projectsStopped = await stopProjects()
@@ -10,7 +15,8 @@ func prepareForApplicationTermination(loginCoordinator: GitHubLoginCoordinator?,
     let storeStopped: Bool
     if let workflow { storeStopped = await workflow.cancelAndWait() }
     else { storeStopped = await managedStore?.cancelAndWait() ?? true }
-    let succeeded = projectsStopped && authStopped && storeStopped
+    let recoverySettled = projectsStopped ? await recoverProjects?() ?? true : false
+    let succeeded = recoverySettled && authStopped && storeStopped
     if !succeeded {
         loginCoordinator?.resume()
         if let workflow { workflow.resume() } else { managedStore?.resume() }
@@ -32,8 +38,10 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
         loginCoordinator?.beginTermination()
         if let workflow { workflow.beginTermination() } else { managedStore?.beginTermination() }
         Task { @MainActor [weak self, weak runner, weak loginCoordinator, workflow, managedStore] in
-            let succeeded = await prepareForApplicationTermination(loginCoordinator: loginCoordinator, managedStore: managedStore, workflow: workflow) {
-                return await runner?.stopAll() ?? true
+            let succeeded = await prepareForApplicationTermination(loginCoordinator: loginCoordinator, managedStore: managedStore, workflow: workflow, recoverProjects: {
+                await runner?.finishStoppingRuns() ?? true
+            }) {
+                await runner?.stopLiveRuns() ?? true
             }
             runner?.finishTermination(success: succeeded)
             self?.terminationRequested = false

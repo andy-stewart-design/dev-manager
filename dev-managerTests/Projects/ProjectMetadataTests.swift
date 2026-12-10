@@ -62,6 +62,27 @@ struct ProjectMetadataTests {
         #expect(ProjectMetadataReader.inspect(member).workspace == nil)
     }
 
+    @Test func pnpmReleaseAgeExclusionsAreNotWorkspacePatterns() throws {
+        let fixture = try MetadataFixture()
+        defer { fixture.remove() }
+        try fixture.write("{}", "package.json")
+        try fixture.write("{}", "apps/member/package.json")
+        try fixture.write("{}", "@scope/excluded/package.json")
+        try fixture.write("""
+            packages:
+              - apps/*
+            minimumReleaseAgeExclude:
+              - '@scope/excluded' # not a workspace member
+              - "@scope/other@0.0.2"
+            """, "pnpm-workspace.yaml")
+        let member = ProjectMetadataReader.inspect(fixture.url("apps/member"))
+        #expect(member.membershipSources.first?.hasSuffix("pnpm-workspace.yaml") == true)
+        #expect(member.diagnostics.isEmpty)
+        let excluded = ProjectMetadataReader.inspect(fixture.url("@scope/excluded"))
+        #expect(excluded.workspace == nil)
+        #expect(excluded.diagnostics.isEmpty)
+    }
+
     @Test(arguments: [true, false])
     func combiningMarkDoesNotHidePhysicalPathSeparator(gitBoundary: Bool) throws {
         let fixture = try MetadataFixture()

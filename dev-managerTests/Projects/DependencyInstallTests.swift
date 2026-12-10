@@ -19,6 +19,7 @@ struct DependencyInstallTests {
         let effectRoot = try fixture.physicalPath(fixture.effectRoot)
         let lockfile = locked ? try fixture.physicalPath(fixture.lock) : nil
         #expect(review.effectRoot == effectRoot)
+        #expect(review.affectsWorkspace == locked)
         #expect(review.lockfile == lockfile)
         #expect(review.lifecycleWarning.contains("lifecycle scripts"))
         let expected: [String] = tool == .npm
@@ -37,6 +38,61 @@ struct DependencyInstallTests {
         #expect(fixture.wrappers.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
         await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: review) { _, _ in } }
         #expect(fixture.launches.count == 1)
+    }
+
+    @Test(arguments: ["", "packages: []\n"])
+    func pnpmReleaseAgeConfigKeepsLockedReviewRootOnly(packages: String) async throws {
+        let fixture = try Fixture(tool: .pnpm)
+        defer { fixture.remove() }
+        let yaml = "minimumReleaseAgeExclude:\n  - app-mcp@0.0.2\n" + packages
+        try Data(yaml.utf8).write(to: fixture.folder.appendingPathComponent("pnpm-workspace.yaml"))
+        try fixture.writeLock()
+        let unrelated = fixture.folder.appendingPathComponent("app-mcp@0.0.2")
+        try FileManager.default.createDirectory(at: unrelated, withIntermediateDirectories: false)
+        try Data("{}".utf8).write(to: unrelated.appendingPathComponent("package.json"))
+        let metadata = ProjectMetadataReader.inspect(fixture.folder)
+        #expect(try ProjectMetadataReader.dependencyInputs(metadata, tool: .pnpm).members.isEmpty)
+        #expect(ProjectMetadataReader.inspect(unrelated).workspace == nil)
+        let review = try await fixture.backend().review(projectID: fixture.project.id)
+        #expect(review.effectRoot == (try fixture.physicalPath(fixture.folder)))
+        #expect(!review.affectsWorkspace)
+        #expect(review.lockfile == (try fixture.physicalPath(fixture.lock)))
+        #expect(review.command.arguments.contains("--frozen-lockfile"))
+        #expect(fixture.launches.isEmpty)
+    }
+
+    @Test func workspaceRootReviewWarnsWhenItIncludesMemberPackages() async throws {
+        let fixture = try Fixture(tool: .npm, workspace: true)
+        defer { fixture.remove() }
+        let manifest = #"{"scripts":{"dev":"echo dev"},"workspaces":["selected"]}"#
+        try Data(manifest.utf8).write(to: fixture.effectRoot.appendingPathComponent("package.json"))
+        let rootProject = try fixture.projects.addProject(folderURL: fixture.effectRoot, guidedScript: "dev",
+                                                          guidedVersions: .init(node: fixture.selection.node))
+        let review = try await fixture.backend().review(projectID: rootProject.id)
+        #expect(review.workingFolderIsEffectRoot)
+        #expect(review.affectsWorkspace)
+    }
+
+    @Test(arguments: ["lockfileDir: elsewhere", "configDependencies: []", "<<: *defaults",
+                      "minimumReleaseAgeExclude: []", "packages: *alias", "packages:\n  - !tag package",
+                      "packages:\n  - &anchor package", "packages:\n  - [package]",
+                      "packages:\n  - -", "packages:\n  - .5"])
+    func unsupportedPnpmConfigExplainsReviewFailure(unsupported: String) async throws {
+        let fixture = try Fixture(tool: .pnpm)
+        defer { fixture.remove() }
+        let yaml = "minimumReleaseAgeExclude:\n  - app-mcp@0.0.2\n" + unsupported + "\n"
+        try Data(yaml.utf8).write(to: fixture.folder.appendingPathComponent("pnpm-workspace.yaml"))
+        try fixture.writeLock()
+        do {
+            _ = try await fixture.backend().review(projectID: fixture.project.id)
+            Issue.record("Unsupported pnpm configuration was accepted")
+        } catch {
+            let diagnostic = try #require(error as? ProjectMetadata.Diagnostic)
+            #expect(error.localizedDescription == diagnostic.message)
+            #expect(error.localizedDescription.contains("pnpm-workspace.yaml"))
+            #expect(error.localizedDescription.hasPrefix("Unsupported "))
+        }
+        #expect(fixture.launches.isEmpty)
     }
 
     @Test func lockedFailureNeverRetriesAndMissingApprovalDoesNotLaunch() async throws {

@@ -11,7 +11,9 @@ final class DependencyInstall {
         let scope: WorkspaceScope
         let lockfile: String?
         let effectRoot: String
-        let lifecycleWarning = "Installation can run project and dependency lifecycle scripts with your privileges. Changes are not rolled back."
+        var workingFolderIsEffectRoot: Bool { binding.metadata.package?.folder == effectRoot }
+        var affectsWorkspace: Bool { !workingFolderIsEffectRoot || !binding.inputs.members.isEmpty }
+        let lifecycleWarning = "Installation can run project and dependency lifecycle scripts with your privileges. Changes are not rolled back. Deliberately detached or external processes may escape cleanup."
 
         fileprivate weak var issuer: DependencyInstall?
         fileprivate let binding: Binding
@@ -93,7 +95,8 @@ final class DependencyInstall {
     private let dispatch: Dispatch
     private let timeout: TimeInterval
 
-    convenience init(projects: ProjectStore, store: ManagedStoreOperations) {
+    convenience init(projects: ProjectStore, store: ManagedStoreOperations,
+                     dispatch: @escaping Dispatch = { await $0.run(timeout: $1, onOutput: $2) }) {
         self.init(projects: projects, select: { node, manager in
             try await store.withProjectInspection { try await $0.preflight(node: node, manager: manager) }
         }, prepare: { review, target in
@@ -101,7 +104,7 @@ final class DependencyInstall {
                 try await $0.prepareDependencyInstall(review.command, manager: review.manager, registeredFolder: review.folder,
                                                        target: target, managerRequirement: review.requirement)
             }
-        })
+        }, dispatch: dispatch)
     }
 
     init(projects: ProjectStore, select: @escaping Select, prepare: @escaping Prepare,
@@ -113,15 +116,19 @@ final class DependencyInstall {
         self.dispatch = dispatch
     }
 
-    func review(projectID: UUID) async throws -> Review {
+    func review(projectID: UUID, verifiedPairing: ManagedToolchain.Selection? = nil) async throws -> Review {
         try Task.checkCancellation()
         guard let project = projects.currentProjectForLaunch(projectID), let script = project.guidedScript else {
             throw attention("Dependency installation requires a Guided project with verified tools.")
         }
         let target = try WorkspaceScope.Directory(project.folderURL)
         let metadata = ProjectMetadataReader.inspect(project.folderURL)
-        // No legacy flexible defaults, cached candidate substitution, or acquisition.
-        let resolution = ProjectResolution.resolve(metadata, using: .init(), preferences: project.guidedVersions, policy: .exactOnly)
+        // Legacy Guided rows may use only the pairing already verified for display.
+        // Never fill a deferred field in an actual saved preference container.
+        let preferences = try project.guidedVersions ?? verifiedPairing.map {
+            try GuidedVersions(node: $0.node, pnpm: $0.manager.tool == .pnpm ? $0.manager : nil)
+        }
+        let resolution = ProjectResolution.resolve(metadata, using: .init(), preferences: preferences, policy: .exactOnly)
         guard resolution.command(for: script) != nil, let node = resolution.node,
               let manager = resolution.manager, let requirement = resolution.managerRequirement else {
             throw resolution.diagnostics.last(where: { $0.level == .attention }) ?? attention("Set up compatible exact tool choices before reviewing an install.")
@@ -130,6 +137,7 @@ final class DependencyInstall {
         guard initial.scope.target == target else { throw ManagedStoreError.stale }
         let selection = try await select(node, manager)
         try Task.checkCancellation()
+        guard verifiedPairing == nil || verifiedPairing == selection else { throw ManagedStoreError.stale }
         guard selection.node == node, requirement.matches(selection.manager),
               (manager == .bundledNpm ? selection.bundledNpm : manager == .exact(selection.manager) && !selection.bundledNpm) else {
             throw attention("The verified package manager does not match the project requirements.")
@@ -140,18 +148,26 @@ final class DependencyInstall {
         return Review(issuer: self, binding: initial, command: command, tools: tools, manager: manager, requirement: requirement)
     }
 
+    func validateApproval(_ review: Review) throws {
+        guard review.issuer === self else { throw ManagedStoreError.stale }
+        try validate(review.binding, tool: review.command.selection.manager.tool)
+        guard try DependencyFileStamp.executables(review.command.selection) == review.tools else { throw ManagedStoreError.stale }
+    }
+
     /// A nil, foreign or already used review cannot dispatch. The caller supplies
     /// a synchronous check of its already-held claim (including stop/shutdown).
     func execute(approved review: Review?, checkClaim: CheckClaim,
-                 onOutput: ProvisioningOutputCallback? = nil) async throws -> Outcome {
-        guard let review, review.issuer === self else { throw ManagedStoreError.stale }
-        review.issuer = nil
+                 onDispatch: () -> Void = {}, onOutput: ProvisioningOutputCallback? = nil) async throws -> Outcome {
+        guard let review else { throw ManagedStoreError.stale }
+        guard review.issuer === self else { throw ManagedStoreError.stale }
+        do {
+            defer { review.issuer = nil }
+            try validateApproval(review)
+        }
         try Task.checkCancellation()
         let selection = review.command.selection
         let tool = selection.manager.tool
-        try validate(review.binding, tool: tool)
-        guard try DependencyFileStamp.executables(selection) == review.tools,
-              let target = review.scope.target.ancestry.last else { throw ManagedStoreError.stale }
+        guard let target = review.scope.target.ancestry.last else { throw ManagedStoreError.stale }
         try checkClaim(review.projectID, review.scope)
         let prepared = try await prepare(review, target)
         var dispatched = false
@@ -166,6 +182,7 @@ final class DependencyInstall {
         try checkClaim(review.projectID, review.scope)
         try Task.checkCancellation()
         dispatched = true
+        onDispatch()
         let process = await dispatch(prepared, timeout, onOutput)
         let fresh = try? currentBinding(review.projectID, tool: tool)
         let old = review.binding

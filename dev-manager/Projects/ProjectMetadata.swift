@@ -3,10 +3,11 @@ import Foundation
 
 /// Declarative inspection only. The selected URL is never replaced by a physical or workspace path.
 nonisolated struct ProjectMetadata: Equatable, Sendable {
-    struct Diagnostic: Error, Equatable, Sendable {
+    struct Diagnostic: LocalizedError, Equatable, Sendable {
         enum Level: Equatable, Sendable { case warning, attention }
         let level: Level
         let message: String
+        var errorDescription: String? { message }
     }
 
     struct Declaration: Equatable, Sendable {
@@ -307,12 +308,15 @@ nonisolated enum ProjectMetadataReader {
     }
 
     private static func pnpmPatterns(_ data: Data, source: String) throws -> [String] {
-        let unsupported = problem("Unsupported \(source): expected a packages: block with simple dash-list entries.")
+        let unsupported = problem("Unsupported \(source): only simple packages and minimumReleaseAgeExclude lists are supported.")
         guard let text = String(data: data, encoding: .utf8),
               text.utf8.allSatisfy({ $0 == 9 || $0 == 10 || $0 == 13 || (32...126).contains($0) }) else { throw unsupported }
-        var header = false
+        enum List: String, Hashable { case packages, minimumReleaseAgeExclude }
+        var seen: Set<List> = []
+        var active: List?
         var empty = false
         var indentation: Int?
+        var count = 0
         var patterns: [String] = []
         let lines = text.split(maxSplits: 1024, omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         guard lines.count <= 1024 else { throw unsupported }
@@ -321,15 +325,22 @@ nonisolated enum ProjectMetadataReader {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") { continue }
             let content = line.replacingOccurrences(of: #"[ \t]+#.*$"#, with: "", options: .regularExpression)
-            if !header, raw.first != " ", raw.first != "\t", content == "packages:" || content == "packages: []" {
-                header = true
-                empty = content == "packages: []"
+            let spaces = raw.prefix(while: { $0 == " " }).count
+            if spaces == 0, raw.first != "\t", let colon = content.firstIndex(of: ":"),
+               let key = List(rawValue: String(content[..<colon])) {
+                let value = content[content.index(after: colon)...]
+                guard active == nil || empty || count > 0,
+                      value.isEmpty || value == " []", seen.insert(key).inserted else { throw unsupported }
+                active = key
+                empty = value == " []"
+                indentation = nil
+                count = 0
                 continue
             }
-            let spaces = raw.prefix(while: { $0 == " " }).count
-            guard header, !empty, indentation == nil || spaces == indentation,
+            guard let active, !empty, indentation == nil || spaces == indentation,
                   raw.dropFirst(spaces).hasPrefix("- "), content.hasPrefix("- "),
-                  patterns.count < declarationLimit else { throw unsupported }
+                  count < declarationLimit else { throw unsupported }
+            count += 1
             indentation = spaces
             var pattern = content.dropFirst(2).trimmingCharacters(in: .whitespaces)
             if let quote = pattern.first, quote == "'" || quote == "\"" {
@@ -341,10 +352,23 @@ nonisolated enum ProjectMetadataReader {
                 guard pattern.first != "*", pattern.first != "@", pattern.first != "!",
                       !scalars.contains(pattern.lowercased()),
                       pattern.range(of: #"\A-?[0-9]"#, options: .regularExpression) == nil else { throw unsupported }
+                guard pattern.first != "|", pattern.first != ">", !pattern.hasPrefix("- "),
+                      pattern != "-", pattern != "~", pattern.lowercased() != "+.inf",
+                      pattern.range(of: #"\A(?:\+[0-9]|[+-]?\.[0-9])"#, options: .regularExpression) == nil else { throw unsupported }
             }
-            patterns.append(pattern)
+            if active == .packages {
+                patterns.append(pattern)
+            } else {
+                // Release-age exclusions are dependency selectors, not workspace paths.
+                // Accept simple literals only, without interpreting YAML escapes or structures.
+                guard pattern.range(of: #"\A[A-Za-z0-9_@./*^~<>=|+ -]+\z"#, options: .regularExpression) != nil else {
+                    throw unsupported
+                }
+            }
         }
-        guard header, empty || !patterns.isEmpty else { throw unsupported }
+        guard active != nil, empty || count > 0 else { throw unsupported }
+        // pnpm includes the root independently of package patterns. No patterns
+        // (omitted packages or explicit []) means no descendant members to scan.
         return patterns
     }
 

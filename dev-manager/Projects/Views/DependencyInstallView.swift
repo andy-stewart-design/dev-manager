@@ -1,0 +1,145 @@
+import SwiftUI
+
+struct DependencyInstallRow: View {
+    let projectID: UUID
+    let toolsVerified: Bool
+    @ObservedObject var workflow: ProjectWorkflow
+
+    private var phase: ProjectWorkflow.DependencyPhase? { workflow.dependencyStates[projectID]?.phase }
+    private var canCancel: Bool { phase == .reviewing || phase == .pending || phase == .working }
+    private var isActive: Bool { canCancel || phase == .cancelling }
+
+    var body: some View {
+        ProvisioningStatusView.statusRow(
+            title: "Dependencies", state: iconState, detail: [status, detail].compactMap { $0 }.joined(separator: "\n\n"),
+            showDetails: false, subtitle: blockingReason, statusLabel: status, showsProgress: isActive, verticalPadding: 0
+        ) {
+            if canCancel {
+                Button("Cancel") { workflow.cancelDependencyInstall(projectID: projectID) }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("Cancel dependency installation")
+            } else if toolsVerified && workflow.canReviewDependencies(projectID: projectID) {
+                Button("Install") { workflow.requestDependencyReview(projectID: projectID) }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("Install dependencies")
+            }
+        }
+    }
+
+    private var iconState: ProvisioningCheck.State {
+        switch phase {
+        case .approval: .waiting("")
+        case .failed, .unresolved: .attention("")
+        // The checkmark describes the last install, not current dependency readiness.
+        case .succeeded: .ready("")
+        default: .unverified("")
+        }
+    }
+
+    private var status: String {
+        switch phase {
+        case nil: toolsVerified ? "Not checked" : "Waiting for verified project tools"
+        case .reviewing: "Checking install plan…"
+        case .approval: "Waiting for approval"
+        case .pending: "Preparing install…"
+        case .working: "Installing…"
+        case .cancelling: "Cancelling…"
+        case .succeeded: "Last install succeeded"
+        case .failed where workflow.dependencyStates[projectID]?.scope == nil: "Install not started"
+        case .failed: "Last install failed"
+        case .cancelled: "Cancelled"
+        case .unresolved: "Cleanup unconfirmed"
+        }
+    }
+
+    private var blockingReason: String? {
+        switch phase {
+        case .failed(let reason), .unresolved(let reason): reason
+        default: nil
+        }
+    }
+
+    private var detail: String? {
+        switch phase {
+        case .succeeded(let message): message
+        case .cancelled where workflow.dependencyStates[projectID]?.scope != nil:
+            "Changes may remain; nothing was rolled back."
+        default: blockingReason
+        }
+    }
+}
+
+struct DependencyInstallReviewView: View {
+    let projectName: String
+    let disclosure: ProjectWorkflow.DependencyDisclosure
+    let canConfirm: Bool
+    let onCancel: () -> Void
+    let onConfirm: () -> Void
+    @State private var showsDetails = false
+
+    var body: some View {
+        let command = disclosure.command
+        let manager = command.selection.manager
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Install dependencies").font(.title2)
+            Text("\(projectName) · \(manager.tool.rawValue) \(manager.version)")
+                .foregroundStyle(.secondary)
+            Label("Install scripts may run", systemImage: "exclamationmark.triangle")
+            if disclosure.affectsWorkspace {
+                Text("This install may change shared dependencies and lockfiles for other packages in the workspace.")
+            }
+            DisclosureGroup("Details", isExpanded: $showsDetails) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        reviewValue("Command", ([command.executable.path] + command.arguments).map(shellArgument).joined(separator: " "))
+                        reviewValue("Verified tools", "Node \(command.selection.node.version) · \(manager.tool.rawValue) \(manager.version)")
+                        if manager.tool == .pnpm {
+                            reviewValue("Node executable", command.selection.nodeExecutable.path)
+                        }
+                        let sameFolder = disclosure.workingFolderIsEffectRoot
+                        reviewValue(sameFolder ? "Working folder and install root" : "Working folder", disclosure.folder.path)
+                        if !sameFolder {
+                            reviewValue("Workspace or package root", disclosure.effectRoot)
+                        }
+                        if let lockfile = disclosure.lockfile {
+                            reviewValue("Lockfile", lockfile)
+                        }
+                        Text(disclosure.lifecycleWarning)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
+                }
+                .frame(maxHeight: 300)
+            }
+            if !canConfirm {
+                Text("Stop the project or wait for cleanup before installing.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
+                Button("Install", action: onConfirm).buttonStyle(.borderedProminent).disabled(!canConfirm)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+
+    private func reviewValue(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.body.monospaced()).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// For display only; the workflow launches the original executable and literal arguments.
+    private func shellArgument(_ value: String) -> String {
+        let unquoted = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_/.:=+@"
+        if !value.isEmpty && value.allSatisfy({ unquoted.contains($0) }) { return value }
+        return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+}

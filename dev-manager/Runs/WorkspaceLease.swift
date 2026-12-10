@@ -46,6 +46,14 @@ nonisolated struct WorkspaceScope: Codable, Equatable, Sendable {
         }
     }
 
+    var hasPhysicalIdentity: Bool {
+        func valid(_ directory: Directory) -> Bool {
+            guard directory.path.first == "/", directory.path.count == directory.ancestry.count else { return false }
+            return directory.path.dropFirst().allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") }
+        }
+        return registeredPath.hasPrefix("/") && valid(target) && (workspace.map(valid) ?? true)
+    }
+
     func overlaps(_ other: Self) -> Bool {
         let lhs = URL(fileURLWithPath: registeredPath).pathComponents
         let rhs = URL(fileURLWithPath: other.registeredPath).pathComponents
@@ -65,12 +73,13 @@ nonisolated enum WorkspaceLeaseError: LocalizedError {
     }
 }
 
-/// The same acquire/release seam can be used by a future workspace mutation.
+/// Shared run and workspace mutation claims.
 @MainActor
 final class WorkspaceLeaseRegistry {
     private var claims: [UUID: WorkspaceScope] = [:]
 
     func acquire(_ scope: WorkspaceScope, owner: UUID) throws {
+        guard claims[owner] == nil else { throw WorkspaceLeaseError.conflict }
         try check(scope, owner: owner)
         claims[owner] = scope
     }

@@ -4,6 +4,7 @@ struct ProjectDetailView: View {
     let project: Project
     @ObservedObject var runner: ProjectRunner
     @ObservedObject var workflow: ProjectWorkflow
+    @Binding var outputSource: ProjectOutputSource
     let openSettings: () -> Void
     let openSetup: () -> Void
 
@@ -23,8 +24,11 @@ struct ProjectDetailView: View {
     var body: some View {
         Form {
             if let script = project.guidedScript {
-                ProjectRequirementsBanner(project: project, script: script, workflow: workflow,
-                                          canStart: runner.canStart(projectID: project.id), openSetup: openSetup)
+                Section("Environment") {
+                    ProjectRequirementsBanner(project: project, script: script, workflow: workflow,
+                                              canStart: runner.canStart(projectID: project.id), openSetup: openSetup)
+                    DependencyInstallRow(projectID: project.id, toolsVerified: readyPairing != nil, workflow: workflow)
+                }
             }
             executionSection
             outputSection
@@ -49,7 +53,7 @@ struct ProjectDetailView: View {
     @ViewBuilder
     private var executionSection: some View {
         let state = runner.state(for: project.id)
-        Section("Execution") {
+        Section("Run") {
             HStack {
                 RunStatusLabel(phase: state?.phase)
                 if let message = state?.message {
@@ -101,8 +105,30 @@ struct ProjectDetailView: View {
     @ViewBuilder
     private var outputSection: some View {
         let state = runner.state(for: project.id)
+        let install = project.guidedScript == nil ? nil : workflow.dependencyStates[project.id]
         Section("Output") {
-            ProjectOutputView(state: state)
+            if let install, install.hasOutputHistory {
+                VStack(alignment: .leading, spacing: 8) {
+                    if state != nil {
+                        Picker("Output source", selection: $outputSource) {
+                            Text("Run").tag(ProjectOutputSource.run)
+                            Text("Dependency install").tag(ProjectOutputSource.dependencies)
+                        }
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                    } else {
+                        Text("Dependency install").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if state == nil || outputSource == .dependencies {
+                        DependencyInstallOutputView(projectID: project.id, workflow: workflow,
+                                                    isInstalling: install.isProducingOutput)
+                    } else {
+                        ProjectOutputView(state: state)
+                    }
+                }
+            } else {
+                ProjectOutputView(state: state)
+            }
         }
     }
 }

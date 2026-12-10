@@ -5,8 +5,8 @@ import Testing
 @MainActor
 @Suite(.timeLimit(.minutes(1)))
 struct ProjectWorkflowTests {
-    private typealias ToolFixture = ManagedToolchainTests.Fixture
-    private typealias Phase = ProjectWorkflow.Phase
+    typealias ToolFixture = ManagedToolchainTests.Fixture
+    typealias Phase = ProjectWorkflow.Phase
     private let node = ManagedToolchain.Pin(tool: .node, version: "24.2.0")!
     private let npm = ManagedToolchain.Pin(tool: .npm, version: "11.9.0")!
 
@@ -426,6 +426,14 @@ struct ProjectWorkflowTests {
         let gate = Gate()
         let h = try await Harness(beforeInstall: { _ in await gate.pause(); return nil })
         defer { gate.open(); h.fixture.remove() }
+        let localNode = try #require(ManagedToolchain.Pin(tool: .node, version: "24.5.0"))
+        _ = try await h.tools.discoverForSetup(.node) { _ in true }
+        try await h.fixture.addInstalled(localNode)
+        let local = try await h.add("local", selector: localNode.version)
+        h.workflow.refresh(projectID: local.id)
+        let ready = try await h.until(local.id, .ready)
+        let pairing = try #require(ready.summary?.pairing)
+        try Data("#!/bin/sh\nprintf guided-local > marker\n".utf8).write(to: pairing.nodeExecutable)
         let first = try await h.add("first")
         let second = try await h.add("second", selector: "24.3.0")
         let third = try await h.add("third", selector: "24.4.0")
@@ -446,6 +454,10 @@ struct ProjectWorkflowTests {
         _ = try await h.until(second.id, .cancelled)
         #expect(h.runner.canRemove(projectID: second.id))
         #expect(h.workflow.canEditMode(projectID: second.id))
+        _ = try #require(h.runner.start(project: local, preferredPairing: pairing))
+        try await h.waitForRunToFinish(local.id)
+        #expect(FileManager.default.fileExists(atPath: local.folderURL.appendingPathComponent("marker").path))
+        #expect(h.workflow.ownedProjectIDs.contains(first.id))
         try h.projects.updateCommand(for: first.id, command: "changed")
         try FileManager.default.moveItem(at: third.folderURL, to: h.fixture.base.appendingPathComponent("previous-third"))
         _ = try h.folder("third", selector: "24.4.0")
@@ -585,14 +597,16 @@ struct ProjectWorkflowTests {
         #expect(await h.installs() == ["core:node@24.2.0", "aqua:pnpm/pnpm@11.3.0", "core:node@24.10.0", "aqua:pnpm/pnpm@11.9.0"])
     }
 
-    @MainActor private final class Harness {
+    @MainActor final class Harness {
         let fixture: ToolFixture
         let tools: ManagedToolchain
         let projects: ProjectStore
         let runner: ProjectRunner
+        let journal: RunJournal
         let workflow: ProjectWorkflow
 
         init(providerReady: Bool = true, boot: @escaping @Sendable () throws -> UUID = { try PrivateMiseProvisioning.bootSession() },
+             dependencyBackend: ((ProjectStore, ManagedStoreOperations) -> DependencyInstall)? = nil,
              beforeInstall: @escaping @Sendable (String) async -> ProvisioningProcessResult? = { _ in nil }) async throws {
             let fixture = try ToolFixture()
             self.fixture = fixture
@@ -606,10 +620,11 @@ struct ProjectWorkflowTests {
                 providerReady ? .ready(fixture.base.appendingPathComponent("fake-mise")) : .missing
             })
             let shell = ShellEnvironment(shellURL: URL(fileURLWithPath: "/bin/zsh"), environment: ["ZDOTDIR": fixture.base.path])
-            runner = ProjectRunner(shellEnvironment: shell, journal: RunJournal(url: fixture.base.appendingPathComponent("runs.json")),
+            journal = RunJournal(url: fixture.base.appendingPathComponent("runs.json"))
+            runner = ProjectRunner(shellEnvironment: shell, journal: journal,
                                    prepareGuided: { try await store.prepareGuided($0, script: $1, preferredPairing: $2, preferredVersions: $3) },
                                    currentProject: { projects.currentProjectForLaunch($0) })
-            workflow = ProjectWorkflow(projects: projects, runner: runner, store: store)
+            workflow = ProjectWorkflow(projects: projects, runner: runner, store: store, dependencyInstall: dependencyBackend?(projects, store))
             await runner.recoverStaleRuns()
         }
 
@@ -657,7 +672,7 @@ struct ProjectWorkflowTests {
         func installs() async -> [String] { await fixture.cliCalls.filter { $0[0] == "install" }.map { $0[1] } }
     }
 
-    @MainActor private final class Gate {
+    @MainActor final class Gate {
         private var continuation: CheckedContinuation<Void, Never>?
         func pause() async { await withCheckedContinuation { continuation = $0 } }
         func wait() async throws {

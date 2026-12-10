@@ -3,11 +3,16 @@ import Foundation
 import OSLog
 
 /// A deliberately small recovery journal for the one supported app instance.
-/// Concurrent app instances are unsupported; this is not a lock or an ownership marker.
+/// Concurrent app instances are unsupported; this is not an interprocess lock.
 nonisolated struct RunJournalEntry: Codable, Sendable, Equatable {
     nonisolated struct ProcessStartTime: Codable, Sendable, Equatable {
         let seconds: UInt64
         let microseconds: UInt32
+    }
+
+    struct DependencyInstall: Codable, Sendable, Equatable {
+        let owner: UUID
+        let boot: UUID
     }
 
     let projectID: String
@@ -16,12 +21,51 @@ nonisolated struct RunJournalEntry: Codable, Sendable, Equatable {
     let OSprocessStartTime: ProcessStartTime
     var scope: WorkspaceScope? = nil
     var observedDescendantGroups: [Int32]? = nil
+    var dependencyInstall: DependencyInstall? = nil
+
+    static func dependencyInstall(projectID: UUID, scope: WorkspaceScope, owner: UUID, boot: UUID) -> Self {
+        .init(projectID: projectID.uuidString, pid: 0, pgid: 0,
+              OSprocessStartTime: .init(seconds: 0, microseconds: 0), scope: scope,
+              dependencyInstall: .init(owner: owner, boot: boot))
+    }
+
+    var hasValidDependencyOwnership: Bool {
+        dependencyInstall != nil && UUID(uuidString: projectID) != nil && scope?.hasPhysicalIdentity == true
+            && pid == 0 && pgid == 0 && OSprocessStartTime == .init(seconds: 0, microseconds: 0)
+            && observedDescendantGroups == nil
+    }
 }
 
 nonisolated struct RunJournal: Sendable {
     let url: URL
 
-    init(url: URL = Self.journalURL()) { self.url = url }
+    private let bootSession: @Sendable () throws -> UUID
+
+    init(url: URL = Self.journalURL(), bootSession: @escaping @Sendable () throws -> UUID = PrivateMiseProvisioning.bootSession) {
+        self.url = url
+        self.bootSession = bootSession
+    }
+
+    func dependencyEntry(projectID: UUID, scope: WorkspaceScope, owner: UUID) -> RunJournalEntry? {
+        guard let boot = try? bootSession() else { return nil }
+        return .dependencyInstall(projectID: projectID, scope: scope, owner: owner, boot: boot)
+    }
+
+    func recordDependencyInstall(_ entry: RunJournalEntry) -> Bool {
+        guard entry.hasValidDependencyOwnership, let marker = entry.dependencyInstall,
+              var entries = load(), !entries.contains(where: { $0.dependencyInstall?.owner == marker.owner }) else { return false }
+        entries.append(entry)
+        return save(entries)
+    }
+
+    func removeDependencyInstall(_ entry: RunJournalEntry) -> Bool {
+        guard entry.hasValidDependencyOwnership, let marker = entry.dependencyInstall,
+              var entries = load(requireJournal: true) else { return false }
+        let matches = entries.indices.filter { entries[$0].dependencyInstall?.owner == marker.owner }
+        guard matches.count == 1, let index = matches.first, entries[index] == entry else { return false }
+        entries.remove(at: index)
+        return save(entries)
+    }
 
     private static let logger = Logger(subsystem: "design.andystew.dev-manager", category: "RunJournal")
 
@@ -56,7 +100,7 @@ nonisolated struct RunJournal: Sendable {
     func remove(projectID: UUID, identity: ProcessIdentity) -> Bool {
         update { entries in
             entries.removeAll {
-                $0.projectID == projectID.uuidString &&
+                $0.dependencyInstall == nil && $0.projectID == projectID.uuidString &&
                 $0.pid == identity.processID && $0.pgid == identity.processGroupID &&
                 $0.OSprocessStartTime == identity.startTime
             }
@@ -66,13 +110,14 @@ nonisolated struct RunJournal: Sendable {
     /// Performs all recovery inspection and bounded signaling away from the main actor.
     func recover(retaining retained: [RunJournalEntry] = [], requireJournal: Bool = false) -> [RunJournalEntry]? {
         guard var entries = load(requireJournal: requireJournal) else { return nil }
-        // A missing record is not evidence that a previously unresolved group
-        // disappeared. Recheck its recorded identity and every known group.
+        // A missing record is not evidence of cleanup. Retain the exact install
+        // marker or recheck the run identity and every known group.
         let loaded = entries
         for entry in retained {
             if let index = entries.firstIndex(where: {
                 $0.projectID == entry.projectID && $0.pid == entry.pid && $0.pgid == entry.pgid &&
-                    $0.OSprocessStartTime == entry.OSprocessStartTime && $0.scope == entry.scope
+                    $0.OSprocessStartTime == entry.OSprocessStartTime && $0.scope == entry.scope &&
+                    $0.dependencyInstall == entry.dependencyInstall
             }) {
                 if let groups = entry.observedDescendantGroups {
                     entries[index].observedDescendantGroups = Set(entries[index].observedDescendantGroups ?? [])
@@ -83,8 +128,21 @@ nonisolated struct RunJournal: Sendable {
             }
         }
         if entries != loaded, !save(entries) { return nil }
+        let dependencyMarkers = entries.compactMap(\.dependencyInstall)
+        let dependencyOwners = Dictionary(grouping: dependencyMarkers, by: \.owner)
+        let currentBoot = dependencyMarkers.isEmpty ? nil : try? bootSession()
         for index in entries.indices.reversed() {
             let entry = entries[index]
+            if let marker = entry.dependencyInstall {
+                // A boot change proves the command from that boot is no longer
+                // running, not that installation succeeded. Never signal from a marker.
+                if entry.hasValidDependencyOwnership, dependencyOwners[marker.owner]?.count == 1,
+                   let currentBoot, currentBoot != marker.boot {
+                    entries.remove(at: index)
+                    guard save(entries) else { return nil }
+                }
+                continue
+            }
             guard entry.pid > 0, entry.pid == entry.pgid else { continue }
             switch identityMatches(entry) {
             case .stale:
