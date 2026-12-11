@@ -69,7 +69,7 @@ actor ManagedToolchain {
             var arguments = ["install", "--pm-on-fail=ignore", "--no-runtime", "--ignore-pnpmfile",
                              locked ? "--frozen-lockfile" : "--no-frozen-lockfile"]
             // v11 has a generic config override. v12 startup must see no
-            // config dependencies; the caller enforces the packages-only boundary.
+            // config dependencies; dependency review rejects that setting.
             switch pin.components[0] {
             case 11: arguments.append("--config.config-dependencies=false")
             case 12: break

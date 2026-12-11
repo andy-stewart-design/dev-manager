@@ -62,18 +62,24 @@ struct ProjectMetadataTests {
         #expect(ProjectMetadataReader.inspect(member).workspace == nil)
     }
 
-    @Test func pnpmReleaseAgeExclusionsAreNotWorkspacePatterns() throws {
+    @Test(arguments: ["packages:\n  - apps/*", #"'packages': ["apps/*",] # members"#])
+    func pnpmOnlyReadsWorkspaceMembership(packages: String) throws {
         let fixture = try MetadataFixture()
         defer { fixture.remove() }
         try fixture.write("{}", "package.json")
         try fixture.write("{}", "apps/member/package.json")
         try fixture.write("{}", "@scope/excluded/package.json")
         try fixture.write("""
-            packages:
-              - apps/*
+            allowBuilds: { esbuild: true }
             minimumReleaseAgeExclude:
-              - '@scope/excluded' # not a workspace member
-              - "@scope/other@0.0.2"
+            - '@scope/excluded' # not a workspace member
+            - "@scope/other@0.0.2"
+            catalogs:
+              examples:
+                quoted: "café # not a comment"
+                packages: ["@scope/excluded"]
+            \(packages)
+            overrides: { 'example': '1.0.0' }
             """, "pnpm-workspace.yaml")
         let member = ProjectMetadataReader.inspect(fixture.url("apps/member"))
         #expect(member.membershipSources.first?.hasSuffix("pnpm-workspace.yaml") == true)

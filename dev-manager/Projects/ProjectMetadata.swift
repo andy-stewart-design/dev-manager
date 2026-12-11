@@ -296,7 +296,7 @@ nonisolated enum ProjectMetadataReader {
             }
             if let yaml = try directory.bytes("pnpm-workspace.yaml") {
                 let source = directory.path + "/pnpm-workspace.yaml"
-                answers.append((try matches(pnpmPatterns(yaml, source: source), segments: segments, source: source), source))
+                answers.append((try matches(pnpmWorkspace(yaml, source: source).patterns, segments: segments, source: source), source))
             }
             if answers.contains(where: \.matches) {
                 guard answers.allSatisfy(\.matches) else { throw problem("Workspace declarations disagree on membership in \(directory.path).") }
@@ -307,69 +307,98 @@ nonisolated enum ProjectMetadataReader {
         return nil
     }
 
-    private static func pnpmPatterns(_ data: Data, source: String) throws -> [String] {
-        let unsupported = problem("Unsupported \(source): only simple packages and minimumReleaseAgeExclude lists are supported.")
-        guard let text = String(data: data, encoding: .utf8),
-              text.utf8.allSatisfy({ $0 == 9 || $0 == 10 || $0 == 13 || (32...126).contains($0) }) else { throw unsupported }
-        enum List: String, Hashable { case packages, minimumReleaseAgeExclude }
-        var seen: Set<List> = []
-        var active: List?
-        var empty = false
-        var indentation: Int?
-        var count = 0
+    // Read membership, not pnpm settings. Other values are opaque, including
+    // nested maps and lists. Require a simple top-level block mapping so a
+    // merge, alias, escaped key or second document cannot hide membership.
+    private static func pnpmWorkspace(_ data: Data, source: String) throws -> (patterns: [String], keys: Set<String>) {
+        let unsupported = problem("Unsupported workspace membership in \(source): expected simple top-level keys and a simple packages list.")
+        guard let text = String(data: data, encoding: .utf8), !data.contains(0) else { throw unsupported }
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")
+        let horizontal = CharacterSet(charactersIn: " \t")
+        func uncomment(_ line: String) -> String {
+            // Only used for membership values, where paths cannot contain # or spaces.
+            var separated = true
+            for index in line.indices {
+                let character = line[index]
+                if character == "#", separated { return line[..<index].trimmingCharacters(in: horizontal) }
+                separated = character == " " || character == "\t"
+            }
+            return line.trimmingCharacters(in: horizontal)
+        }
+        func pattern(_ token: String) throws -> String {
+            guard token.utf8.count <= tokenLimit + 2 else { throw unsupported }
+            let quoted = token.first == "'" || token.first == "\""
+            if quoted {
+                guard token.count >= 2, token.last == token.first else { throw unsupported }
+            } else {
+                // Avoid interpreting aliases, tags and YAML implicit scalars as paths.
+                let scalars = ["null", "true", "false", "yes", "no", "on", "off", "y", "n", ".inf", "-.inf", ".nan", "-"]
+                guard token.first != "*", token.first != "@", !scalars.contains(token.lowercased()),
+                      token.range(of: #"\A-?\.?[0-9]"#, options: .regularExpression) == nil else { throw unsupported }
+            }
+            let value = quoted ? String(token.dropFirst().dropLast()) : token
+            guard value.range(of: #"\A[A-Za-z0-9_./@*-]+\z"#, options: .regularExpression) != nil else { throw unsupported }
+            return value
+        }
+
+        var keys: Set<String> = []
+        var active: String?
         var patterns: [String] = []
-        let lines = text.split(maxSplits: 1024, omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-        guard lines.count <= 1024 else { throw unsupported }
+        var blockPackages = false
+        var indentation: Int?
+        var emptyMapping = false
         for raw in lines {
-            guard raw.utf8.count <= 1024 else { throw unsupported }
-            let line = raw.trimmingCharacters(in: .whitespaces)
+            let line = raw.trimmingCharacters(in: horizontal)
             if line.isEmpty || line.hasPrefix("#") { continue }
-            let content = line.replacingOccurrences(of: #"[ \t]+#.*$"#, with: "", options: .regularExpression)
-            let spaces = raw.prefix(while: { $0 == " " }).count
-            if spaces == 0, raw.first != "\t", let colon = content.firstIndex(of: ":"),
-               let key = List(rawValue: String(content[..<colon])) {
-                let value = content[content.index(after: colon)...]
-                guard active == nil || empty || count > 0,
-                      value.isEmpty || value == " []", seen.insert(key).inserted else { throw unsupported }
-                active = key
-                empty = value == " []"
-                indentation = nil
-                count = 0
+            guard !emptyMapping else { throw unsupported }
+            let sequenceItem = line == "-" || line.hasPrefix("- ") || line.hasPrefix("-\t")
+            if raw.first == " " || raw.first == "\t" || sequenceItem {
+                guard let active else { throw unsupported }
+                if active == "packages" {
+                    let spaces = raw.prefix(while: { $0 == " " }).count
+                    guard blockPackages, sequenceItem, raw.dropFirst(spaces).first == "-",
+                          indentation == nil || indentation == spaces, patterns.count < declarationLimit else { throw unsupported }
+                    indentation = spaces
+                    patterns.append(try pattern(uncomment(String(line.dropFirst()))))
+                }
                 continue
             }
-            guard let active, !empty, indentation == nil || spaces == indentation,
-                  raw.dropFirst(spaces).hasPrefix("- "), content.hasPrefix("- "),
-                  count < declarationLimit else { throw unsupported }
-            count += 1
-            indentation = spaces
-            var pattern = content.dropFirst(2).trimmingCharacters(in: .whitespaces)
-            if let quote = pattern.first, quote == "'" || quote == "\"" {
-                guard pattern.count >= 2, pattern.last == quote else { throw unsupported }
-                pattern = String(pattern.dropFirst().dropLast())
-            } else {
-                // Alias, tag, and implicit scalar-looking inputs must be quoted as literals.
-                let scalars = ["null", "true", "false", "yes", "no", "on", "off", "y", "n", ".inf", "-.inf", ".nan"]
-                guard pattern.first != "*", pattern.first != "@", pattern.first != "!",
-                      !scalars.contains(pattern.lowercased()),
-                      pattern.range(of: #"\A-?[0-9]"#, options: .regularExpression) == nil else { throw unsupported }
-                guard pattern.first != "|", pattern.first != ">", !pattern.hasPrefix("- "),
-                      pattern != "-", pattern != "~", pattern.lowercased() != "+.inf",
-                      pattern.range(of: #"\A(?:\+[0-9]|[+-]?\.[0-9])"#, options: .regularExpression) == nil else { throw unsupported }
+            guard active != "packages" || !blockPackages || !patterns.isEmpty else { throw unsupported }
+            if keys.isEmpty, line.hasPrefix("{"), uncomment(line) == "{}" {
+                emptyMapping = true
+                continue
             }
-            if active == .packages {
-                patterns.append(pattern)
-            } else {
-                // Release-age exclusions are dependency selectors, not workspace paths.
-                // Accept simple literals only, without interpreting YAML escapes or structures.
-                guard pattern.range(of: #"\A[A-Za-z0-9_@./*^~<>=|+ -]+\z"#, options: .regularExpression) != nil else {
-                    throw unsupported
-                }
+            guard let colon = line.firstIndex(of: ":") else { throw unsupported }
+            let spelling = line[..<colon].trimmingCharacters(in: horizontal)
+            let quoted = spelling.first == "'" || spelling.first == "\""
+            if quoted {
+                guard spelling.count >= 2, spelling.last == spelling.first else { throw unsupported }
+            }
+            let key = quoted ? String(spelling.dropFirst().dropLast()) : spelling
+            let value = line[line.index(after: colon)...]
+            guard key.range(of: #"\A[A-Za-z_$][A-Za-z0-9_.-]*\z"#, options: .regularExpression) != nil,
+                  quoted || value.isEmpty || value.first == " " || value.first == "\t" else { throw unsupported }
+            let inserted = keys.insert(key).inserted
+            active = key
+            guard key == "packages" else { continue }
+            guard inserted else { throw unsupported }
+            let list = uncomment(String(value))
+            blockPackages = list.isEmpty
+            if blockPackages { continue }
+            guard list.first == "[", list.last == "]" else { throw unsupported }
+            let items = list.dropFirst().dropLast().trimmingCharacters(in: horizontal)
+            if !items.isEmpty {
+                let content = items.hasSuffix(",") ? items.dropLast() : items[...]
+                let tokens = content.split(separator: ",", maxSplits: declarationLimit, omittingEmptySubsequences: false)
+                guard !tokens.isEmpty, tokens.count <= declarationLimit else { throw unsupported }
+                patterns = try tokens.map { try pattern($0.trimmingCharacters(in: horizontal)) }
             }
         }
-        guard active != nil, empty || count > 0 else { throw unsupported }
-        // pnpm includes the root independently of package patterns. No patterns
-        // (omitted packages or explicit []) means no descendant members to scan.
-        return patterns
+        guard active != "packages" || !blockPackages || !patterns.isEmpty else { throw unsupported }
+        // pnpm adds the root itself. Missing packages defaults to root only;
+        // an explicit [] likewise selects no descendants.
+        return (patterns, keys)
     }
 
     private static func workspacePatterns(_ patterns: [String], source: String) throws -> [[String]] {
@@ -508,9 +537,28 @@ extension ProjectMetadataReader {
         return members
     }
 
-    /// Bounded install-only policy. Never open a lockfile or a repository config
-    /// file. Only the selected package or a proven, manager-specific root can
-    /// supply a lock. Other workspace declarations may change manager discovery.
+    // These settings can change the lock reviewed, the workspace affected, or
+    // load other tooling before the approved install. Leave ordinary settings
+    // (including dependency build policy) to pnpm, as well as its diagnostics.
+    private static let pnpmInstallOverrides: [(key: String, kebab: String)] = [
+        ("configDependencies", "config-dependencies"),
+        ("lockfileDir", "lockfile-dir"), ("sharedWorkspaceLockfile", "shared-workspace-lockfile"),
+        ("lockfile", "lockfile"), ("packageLock", "package-lock"),
+        ("gitBranchLockfile", "git-branch-lockfile"), ("mergeGitBranchLockfiles", "merge-git-branch-lockfiles"),
+        ("mergeGitBranchLockfilesBranchPattern", "merge-git-branch-lockfiles-branch-pattern"),
+        ("workspacePackagePatterns", "workspace-package-patterns"), ("global", "global"),
+        ("modulesDir", "modules-dir")
+    ]
+
+    private static func rejectPnpmInstallOverrides(_ keys: Set<String>, source: String) throws {
+        if let setting = pnpmInstallOverrides.first(where: { keys.contains($0.key) || keys.contains($0.kebab) }) {
+            throw problem("Cannot review dependency installation with \(setting.key) in \(source).")
+        }
+    }
+
+    /// Bounded install-only policy. Never open a lockfile or .npmrc. Only the
+    /// selected package or a proven, manager-specific root can supply a lock.
+    /// Other workspace declarations may change manager discovery.
     static func dependencyInputs(_ metadata: ProjectMetadata, tool: ManagedToolchain.Tool) throws -> DependencyInputs {
         guard let package = metadata.package, metadata.uncertainWorkspace == nil else {
             throw problem("Cannot establish the dependency install workspace.")
@@ -543,9 +591,17 @@ extension ProjectMetadataReader {
                 }
             }
             let manifest = try directory.manifest() ?? [:]
-            if (tool == .npm && isRoot && manifest["devEngines"] != nil)
-                || (tool == .pnpm && (selected || isRoot) && (manifest["pnpm"] != nil || manifest["configDependencies"] != nil)) {
+            if tool == .npm && isRoot && manifest["devEngines"] != nil {
                 throw problem("Dependency installation cannot verify manager configuration in \(directory.path)/package.json.")
+            }
+            if tool == .pnpm && (selected || isRoot) {
+                let source = directory.path + "/package.json"
+                if manifest["configDependencies"] != nil {
+                    try rejectPnpmInstallOverrides(["configDependencies"], source: source)
+                }
+                if let settings = manifest["pnpm"] as? [String: Any] {
+                    try rejectPnpmInstallOverrides(Set(settings.keys), source: source + " (pnpm)")
+                }
             }
             if let workspaces = manifest["workspaces"] {
                 guard isRoot, tool == .npm, let patterns = workspaces as? [String] else {
@@ -558,7 +614,9 @@ extension ProjectMetadataReader {
             if let yaml = try directory.bytes("pnpm-workspace.yaml") {
                 guard isRoot, tool == .pnpm else { throw problem("Cannot verify pnpm workspace effects at \(directory.path).") }
                 let source = directory.path + "/pnpm-workspace.yaml"
-                members = try dependencyMembers(workspacePatterns(pnpmPatterns(yaml, source: source), source: source), root: directory)
+                let workspace = try pnpmWorkspace(yaml, source: source)
+                try rejectPnpmInstallOverrides(workspace.keys, source: source)
+                members = try dependencyMembers(workspacePatterns(workspace.patterns, source: source), root: directory)
             } else if isRoot && !selected && tool == .pnpm {
                 throw problem("No proven pnpm workspace root.")
             }

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ProjectDetailView: View {
     let project: Project
+    let store: ProjectStore
     @ObservedObject var runner: ProjectRunner
     @ObservedObject var workflow: ProjectWorkflow
     @Binding var outputSource: ProjectOutputSource
@@ -33,8 +34,13 @@ struct ProjectDetailView: View {
                 outputSection
             } else {
                 Section {
-                    Label(Project.legacySetupMessage, systemImage: "info.circle")
-                        .foregroundStyle(.secondary)
+                    HStack {
+                        Label(Project.legacySetupMessage, systemImage: "info.circle")
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 12)
+                        ProjectRemoveButton(project: project, store: store, runner: runner, workflow: workflow)
+                            .fixedSize()
+                    }
                 }
             }
         }

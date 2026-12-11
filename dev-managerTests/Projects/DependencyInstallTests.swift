@@ -40,12 +40,24 @@ struct DependencyInstallTests {
         #expect(fixture.launches.count == 1)
     }
 
-    @Test(arguments: ["", "packages: []\n"])
-    func pnpmReleaseAgeConfigKeepsLockedReviewRootOnly(packages: String) async throws {
-        let fixture = try Fixture(tool: .pnpm)
+    @Test(arguments: [false, true], ["", "packages: []\n"])
+    func pnpmBuildPolicyKeepsLockedReviewRootOnly(usePnpm12: Bool, packages: String) async throws {
+        let fixture = try Fixture(tool: .pnpm, pnpmVersion: usePnpm12 ? "12.6.0" : "11.29.1")
         defer { fixture.remove() }
-        let yaml = "minimumReleaseAgeExclude:\n  - app-mcp@0.0.2\n" + packages
+        let yaml = """
+            allowBuilds: { esbuild: true, sharp: false }
+            minimumReleaseAgeExclude:
+            - 'app-mcp@0.0.2'
+            catalog:
+              'a-package': ^1.0.0
+            packageExtensions:
+              '@scope/tool@*':
+                dependencies: { 'configDependencies': '1.0.0', 'packages': '2.0.0' }
+            \(packages)
+            """
         try Data(yaml.utf8).write(to: fixture.folder.appendingPathComponent("pnpm-workspace.yaml"))
+        let manifest = #"{"scripts":{"dev":"echo dev"},"packageManager":"pnpm@\#(fixture.selection.manager.version)","pnpm":{"onlyBuiltDependencies":["esbuild","sharp"]}}"#
+        try Data(manifest.utf8).write(to: fixture.folder.appendingPathComponent("package.json"))
         try fixture.writeLock()
         let unrelated = fixture.folder.appendingPathComponent("app-mcp@0.0.2")
         try FileManager.default.createDirectory(at: unrelated, withIntermediateDirectories: false)
@@ -53,12 +65,18 @@ struct DependencyInstallTests {
         let metadata = ProjectMetadataReader.inspect(fixture.folder)
         #expect(try ProjectMetadataReader.dependencyInputs(metadata, tool: .pnpm).members.isEmpty)
         #expect(ProjectMetadataReader.inspect(unrelated).workspace == nil)
-        let review = try await fixture.backend().review(projectID: fixture.project.id)
+        let install = fixture.backend()
+        let review = try await install.review(projectID: fixture.project.id)
         #expect(review.effectRoot == (try fixture.physicalPath(fixture.folder)))
         #expect(!review.affectsWorkspace)
         #expect(review.lockfile == (try fixture.physicalPath(fixture.lock)))
         #expect(review.command.arguments.contains("--frozen-lockfile"))
+        #expect(review.command.arguments.contains("--config.config-dependencies=false") == !usePnpm12)
         #expect(fixture.launches.isEmpty)
+        let outcome = try await install.execute(approved: review) { _, _ in }
+        #expect(outcome.succeeded)
+        #expect(fixture.launches.map(\.arguments) == [review.command.arguments])
+        #expect(fixture.launches.map(\.folder) == [fixture.folder])
     }
 
     @Test func workspaceRootReviewWarnsWhenItIncludesMemberPackages() async throws {
@@ -73,25 +91,47 @@ struct DependencyInstallTests {
         #expect(review.affectsWorkspace)
     }
 
-    @Test(arguments: ["lockfileDir: elsewhere", "configDependencies: []", "<<: *defaults",
-                      "minimumReleaseAgeExclude: []", "packages: *alias", "packages:\n  - !tag package",
+    @Test(arguments: ["<<: *defaults", "packages: *alias", "packages:\n  - !tag package",
                       "packages:\n  - &anchor package", "packages:\n  - [package]",
-                      "packages:\n  - -", "packages:\n  - .5"])
-    func unsupportedPnpmConfigExplainsReviewFailure(unsupported: String) async throws {
+                      "packages:\n  - -", "packages:\n  - .5", "packages: []\n'packages': [selected]",
+                      #""pack\u0061ges": [selected]"#, "{packages: [selected]}"])
+    func unprovablePnpmMembershipPreventsReview(unsupported: String) async throws {
         let fixture = try Fixture(tool: .pnpm)
         defer { fixture.remove() }
-        let yaml = "minimumReleaseAgeExclude:\n  - app-mcp@0.0.2\n" + unsupported + "\n"
-        try Data(yaml.utf8).write(to: fixture.folder.appendingPathComponent("pnpm-workspace.yaml"))
-        try fixture.writeLock()
+        try Data(unsupported.utf8).write(to: fixture.folder.appendingPathComponent("pnpm-workspace.yaml"))
+        await #expect(throws: ProjectMetadata.Diagnostic.self) { try await fixture.backend().review(projectID: fixture.project.id) }
+        #expect(fixture.launches.isEmpty)
+    }
+
+    @Test(arguments: ["lockfileDir: elsewhere", "'config-dependencies': {}", "sharedWorkspaceLockfile: false",
+                      "lockfile: false", "gitBranchLockfile: true", "workspacePackagePatterns: ['**']",
+                      "modulesDir: ../external"])
+    func pnpmOverridesDoNotAffectRecognitionButPreventInstallReview(setting: String) async throws {
+        let fixture = try Fixture(tool: .pnpm, workspace: true)
+        defer { fixture.remove() }
+        let yaml = "packages: [selected]\nallowBuilds: { esbuild: true }\n" + setting + "\n"
+        try Data(yaml.utf8).write(to: fixture.root.appendingPathComponent("pnpm-workspace.yaml"))
+        let metadata = ProjectMetadataReader.inspect(fixture.folder)
+        let root = try fixture.physicalPath(fixture.root)
+        #expect(metadata.workspace?.folder == root)
+        #expect(metadata.diagnostics.isEmpty)
         do {
             _ = try await fixture.backend().review(projectID: fixture.project.id)
-            Issue.record("Unsupported pnpm configuration was accepted")
+            Issue.record("An install override was accepted")
         } catch {
-            let diagnostic = try #require(error as? ProjectMetadata.Diagnostic)
-            #expect(error.localizedDescription == diagnostic.message)
+            #expect(error.localizedDescription.contains("Cannot review dependency installation"))
             #expect(error.localizedDescription.contains("pnpm-workspace.yaml"))
-            #expect(error.localizedDescription.hasPrefix("Unsupported "))
         }
+        #expect(fixture.launches.isEmpty)
+    }
+
+    @Test(arguments: ["\"configDependencies\": {}", "\"pnpm\": {\"configDependencies\": {}}"])
+    func pnpmManifestConfigDependenciesPreventReview(setting: String) async throws {
+        let fixture = try Fixture(tool: .pnpm, pnpmVersion: "12.6.0")
+        defer { fixture.remove() }
+        let manifest = #"{"scripts":{"dev":"echo dev"},"packageManager":"pnpm@12.6.0",\#(setting)}"#
+        try Data(manifest.utf8).write(to: fixture.folder.appendingPathComponent("package.json"))
+        await #expect(throws: ProjectMetadata.Diagnostic.self) { try await fixture.backend().review(projectID: fixture.project.id) }
         #expect(fixture.launches.isEmpty)
     }
 
@@ -314,7 +354,7 @@ struct DependencyInstallTests {
         var launches: [StructuredInvocation] = []
         var wrappers: [URL] = []
 
-        init(tool: ManagedToolchain.Tool, workspace: Bool = false, body: String = #"printf '%s\n' "$0" "$PWD" "$@""#) throws {
+        init(tool: ManagedToolchain.Tool, workspace: Bool = false, pnpmVersion: String = "11.29.1", body: String = #"printf '%s\n' "$0" "$PWD" "$@""#) throws {
             let base = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
             let folder = base.appendingPathComponent("selected", isDirectory: true)
             let effectRoot = workspace ? base : folder
@@ -327,7 +367,7 @@ struct DependencyInstallTests {
                     try Data(source.utf8).write(to: base.appendingPathComponent(name))
                 }
                 let node = try #require(ManagedToolchain.Pin(tool: .node, version: "24.22.2"))
-                let version = tool == .npm ? "11.0.2" : "11.29.1"
+                let version = tool == .npm ? "11.0.2" : pnpmVersion
                 let manager = try #require(ManagedToolchain.Pin(tool: tool, version: version))
                 let manifest = tool == .npm ? #"{"scripts":{"dev":"echo dev"}}"#
                     : #"{"scripts":{"dev":"echo dev"},"packageManager":"pnpm@\#(version)"}"#

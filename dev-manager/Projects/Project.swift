@@ -8,7 +8,7 @@ struct Project: Identifiable, Codable, Equatable, Sendable {
 
     static let legacySetupMessage = "This project uses the old setup. Remove it and add its folder again to set it up."
 
-    var commandSummary: String { guidedScript ?? "Needs re-adding" }
+    var commandSummary: String { guidedScript ?? "Needs attention" }
 
     init(id: UUID, folderPath: String, guidedScript: String? = nil, guidedVersions: GuidedVersions? = nil) {
         self.id = id

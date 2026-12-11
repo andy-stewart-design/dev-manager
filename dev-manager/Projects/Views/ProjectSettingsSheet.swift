@@ -12,7 +12,6 @@ struct ProjectSettingsSheet: View {
     @State private var draftError: String?
     @State private var versionError: String?
     @State private var errorMessage: String?
-    @State private var isShowingRemoveConfirmation = false
 
     private var canSave: Bool {
         guard canChangeProject, versionError == nil, let draft, let scriptDraft else { return false }
@@ -28,10 +27,6 @@ struct ProjectSettingsSheet: View {
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: project.folderURL.path, isDirectory: &isDirectory)
             && isDirectory.boolValue
-    }
-
-    private var canRemove: Bool {
-        canChangeProject && runner.canRemove(projectID: project.id)
     }
 
     var body: some View {
@@ -91,14 +86,8 @@ struct ProjectSettingsSheet: View {
             Divider()
 
             HStack(alignment: .center, spacing: 12) {
-                Button("Remove Project…", role: .destructive) {
-                    isShowingRemoveConfirmation = true
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .disabled(!canRemove)
-                .help(store.isReadOnly ? "Project settings are read-only." : "Stop this project and wait for cleanup before removing it.")
-                .accessibilityHint(store.isReadOnly ? "Project settings are read-only." : "Stop this project and wait for cleanup before removing it.")
+                ProjectRemoveButton(project: project, store: store, runner: runner, workflow: workflow,
+                                    onRemoved: { dismiss() }, onError: { errorMessage = $0 })
 
                 Spacer(minLength: 16)
 
@@ -114,12 +103,7 @@ struct ProjectSettingsSheet: View {
         }
         .frame(minWidth: 580, minHeight: 500)
         .task { if project.guidedScript != nil { await loadSettings() } }
-        .alert("Remove \(project.name)?", isPresented: $isShowingRemoveConfirmation) {
-            Button("Cancel", role: .cancel) {}
-            Button("Remove Project", role: .destructive, action: removeProject)
-        } message: {
-            Text("This removes only the saved project entry from Dev Manager. The folder and all files on disk will be left untouched.")
-        }
+
     }
 
     private var scriptSection: some View {
@@ -212,14 +196,49 @@ struct ProjectSettingsSheet: View {
             draftError = "\(error.localizedDescription) Close and reopen Project Settings to review again."
         }
     }
+}
+
+struct ProjectRemoveButton: View {
+    let project: Project
+    @ObservedObject var store: ProjectStore
+    @ObservedObject var runner: ProjectRunner
+    @ObservedObject var workflow: ProjectWorkflow
+    var onRemoved: () -> Void = {}
+    var onError: (String) -> Void = { _ in }
+    @State private var isShowingRemoveConfirmation = false
+
+    private var canRemove: Bool {
+        !store.isReadOnly && workflow.canChangeProject(projectID: project.id) && runner.canRemove(projectID: project.id)
+    }
+
+    private var removalHint: String {
+        store.isReadOnly ? "Project settings are read-only." : "Stop this project and wait for cleanup before removing it."
+    }
+
+    var body: some View {
+        Button("Remove Project", role: .destructive) {
+            isShowingRemoveConfirmation = true
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(.red)
+        .disabled(!canRemove)
+        .help(removalHint)
+        .accessibilityHint(removalHint)
+        .alert("Remove \(project.name)?", isPresented: $isShowingRemoveConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Remove Project", role: .destructive, action: removeProject)
+        } message: {
+            Text("This removes only the saved project entry from Dev Manager. The folder and all files on disk will be left untouched.")
+        }
+    }
 
     private func removeProject() {
         // Confirmation can outlive a run or setup state change; recheck ownership in the workflow.
         do {
             try workflow.removeProject(project)
-            dismiss()
+            onRemoved()
         } catch {
-            errorMessage = error.localizedDescription
+            onError(error.localizedDescription)
             store.report(error: error)
         }
     }

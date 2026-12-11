@@ -247,6 +247,11 @@ Requirements / acceptance: R1–R9, R11; AC1–AC17, AC20 where affected by the 
 
 Evidence location: [evidence/step-4.3.md](evidence/step-4.3.md)
 
+**Approved follow-up — pnpm dependency review (R6/AC12)**
+
+- [ ] Read pnpm workspace membership without validating unrelated settings. Let pnpm own ordinary install settings and build policy; keep only install-review checks needed for the approved tools, folder, scope and lock mode. Leave npm, the `.npmrc` boundary and Start unchanged.
+- [ ] Exercise normal review and approval with an unchanged bill-split-shaped fixture, ancestor membership with ordinary settings, and targeted scope/lock/tooling rejections. Run isolated hosted Debug tests and an unsigned Release build; no live installs or Phase 5 work.
+
 ## Phase 5 — Verify the complete app
 
 **Do:** Verify the complete, production-composed app as the single rollout candidate. Start after Step 4.3 passes. Normal setup wiring and setup cleanup are already complete from Steps 2.3 and 2.5.

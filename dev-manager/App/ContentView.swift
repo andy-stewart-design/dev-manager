@@ -60,7 +60,7 @@ struct ContentView: View {
         } detail: {
             if let selectedProjectID,
                let project = store.projects.first(where: { $0.id == selectedProjectID }) {
-                ProjectDetailView(project: project, runner: runner, workflow: workflow,
+                ProjectDetailView(project: project, store: store, runner: runner, workflow: workflow,
                                   outputSource: outputSource(for: project.id),
                                   openSettings: { present(.settings(project)) }, openSetup: { present(.setup) })
                     .id(project.id)

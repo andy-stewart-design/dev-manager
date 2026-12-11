@@ -226,7 +226,7 @@ func legacySettingsRoundTrip(schemaVersion: Int) throws {
     #expect(first.id == id && first.folderPath == folder.path)
     #expect(first.guidedScript == (schemaVersion == 2 ? "dev" : nil))
     #expect(first.guidedVersions?.node?.version == (schemaVersion == 2 ? "24.2.0" : nil))
-    #expect(inert.guidedScript == nil && inert.guidedVersions == nil && inert.commandSummary == "Needs re-adding")
+    #expect(inert.guidedScript == nil && inert.guidedVersions == nil && inert.commandSummary == "Needs attention")
     #expect(throws: ProjectStoreError.invalidFormat) { try store.selectGuidedScript("dev", for: inert.id) }
     #expect(throws: ProjectStoreError.invalidFormat) { try store.updateGuidedVersions(.init(), for: inert.id) }
     #expect(try Data(contentsOf: url) == bytes)

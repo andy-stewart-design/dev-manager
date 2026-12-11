@@ -182,7 +182,7 @@ struct ProjectWorkflowTests {
         let workflow = ProjectWorkflow(projects: projects, runner: h.runner, store: h.store)
         let old = try #require(projects.currentProjectForLaunch(id))
         #expect(old.id == id && old.folderPath == folder.path)
-        #expect(old.guidedScript == nil && old.commandSummary == "Needs re-adding")
+        #expect(old.guidedScript == nil && old.commandSummary == "Needs attention")
         await workflow.openSelectedProject(projectID: id)
         workflow.requestSetup(projectID: id)
         workflow.requestDependencyReview(projectID: id)
