@@ -249,8 +249,8 @@ Evidence location: [evidence/step-4.3.md](evidence/step-4.3.md)
 
 **Approved follow-up — pnpm dependency review (R6/AC12)**
 
-- [ ] Read pnpm workspace membership without validating unrelated settings. Let pnpm own ordinary install settings and build policy; keep only install-review checks needed for the approved tools, folder, scope and lock mode. Leave npm, the `.npmrc` boundary and Start unchanged.
-- [ ] Exercise normal review and approval with an unchanged bill-split-shaped fixture, ancestor membership with ordinary settings, and targeted scope/lock/tooling rejections. Run isolated hosted Debug tests and an unsigned Release build; no live installs or Phase 5 work.
+- [x] Read pnpm workspace membership without validating unrelated settings. Let pnpm own ordinary install settings and build policy; keep only install-review checks needed for the approved tools, folder, scope and lock mode. Leave npm, the `.npmrc` boundary and Start unchanged.
+- [x] Exercise normal review and approval with an unchanged bill-split-shaped fixture, ancestor membership with ordinary settings, and targeted scope/lock/tooling rejections. Run isolated hosted Debug tests and an unsigned Release build; no live installs or Phase 5 work.
 
 ## Phase 5 — Verify the complete app
 
@@ -266,10 +266,10 @@ Requirements / acceptance: R1–R11; full deterministic regression after composi
 
 **Do**
 
-- [ ] Verify managed project routes, provider/tool and dependency approval, ownership and quit, unsupported Add and inert legacy registrations. Rerun unaffected Step 2.5 setup presentation/operation checks and Step 4.3 regressions against the full app; confirm tool readiness remains separate from dependency status and no legacy files are migrated or removed. Review README for accurate supported-project, remove/re-add and separate approval instructions.
+- [x] Verify managed project routes, provider/tool and dependency approval, ownership and quit, unsupported Add and inert legacy registrations. Rerun unaffected Step 2.5 setup presentation/operation checks and Step 4.3 regressions against the full app; confirm tool readiness remains separate from dependency status and no legacy files are migrated or removed. Review README for accurate supported-project, remove/re-add and separate approval instructions.
 **Done when**
 
-- [ ] `xb test`, `xb build`, and `CONFIGURATION=Release xb build` pass with intended deterministic coverage. Record full app regression and both build results before Step 5.2.
+- [x] `xb test`, `xb build`, and `CONFIGURATION=Release xb build` pass with intended deterministic coverage. Record full app regression and both build results before Step 5.2.
 
 Evidence location: [evidence/step-5.1.md](evidence/step-5.1.md)
 
