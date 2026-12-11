@@ -3,6 +3,7 @@ import SwiftUI
 struct DependencyInstallRow: View {
     let projectID: UUID
     let toolsVerified: Bool
+    let history: DependencyInstallHistory.Record?
     @ObservedObject var workflow: ProjectWorkflow
 
     private var phase: ProjectWorkflow.DependencyPhase? { workflow.dependencyStates[projectID]?.phase }
@@ -32,12 +33,18 @@ struct DependencyInstallRow: View {
         case .failed, .unresolved: .attention("")
         // The checkmark describes the last install, not current dependency readiness.
         case .succeeded: .ready("")
+        case nil where history?.result == .succeeded: .ready("")
+        case nil where history?.result == .failed: .attention("")
         default: .unverified("")
         }
     }
 
     private var status: String {
-        switch phase {
+        if phase == nil, let history {
+            let date = history.finishedAt.formatted(.dateTime.month(.abbreviated).day())
+            return "Last install \(history.result.rawValue) · \(date)"
+        }
+        return switch phase {
         case nil: toolsVerified ? "Not checked" : "Waiting for verified project tools"
         case .reviewing: "Checking install plan…"
         case .approval: "Waiting for approval"

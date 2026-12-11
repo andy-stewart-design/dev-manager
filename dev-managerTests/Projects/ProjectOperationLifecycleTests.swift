@@ -60,6 +60,50 @@ struct ProjectOperationLifecycleTests {
         _ = try await h.until(project.id, .ready)
         #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions == nil)
         #expect(entries(in: h.journal)?.isEmpty == true)
+
+        let url = DependencyInstallHistory.fileURL(settingsURL: h.projects.settingsURL)
+        let historyBytes = try Data(contentsOf: url)
+        func reopen() -> ProjectWorkflow {
+            ProjectWorkflow(projects: ProjectStore(settingsURL: h.projects.settingsURL), runner: h.runner, store: h.store)
+        }
+        let reopened = reopen()
+        let record = try #require(reopened.lastDependencyInstall(projectID: project.id))
+        #expect(record.result == .succeeded)
+        #expect(record.finishedAt <= Date())
+        #expect(reopened.dependencyStates.isEmpty)
+        #expect(reopened.dependencyOutputSnapshot(projectID: project.id).stdout.isEmpty)
+        #expect(reopened.dependencyOutputSnapshot(projectID: project.id).stderr.isEmpty)
+        #expect(!String(decoding: historyBytes, as: UTF8.self).contains("install"))
+        await reopened.openSelectedProject(projectID: project.id)
+        #expect(launches.count == 1)
+        #expect(h.runner.activeProjectIDs.isEmpty)
+        #expect(await h.installs().isEmpty)
+
+        let declined = try await review(project, in: h)
+        h.workflow.declineDependencyInstall(projectID: project.id, approvalID: declined.id)
+        #expect(h.workflow.lastDependencyInstall(projectID: project.id) == nil)
+        #expect(reopen().lastDependencyInstall(projectID: project.id) == record)
+
+        let stale = try await review(project, in: h)
+        try Data().write(to: project.folderURL.appendingPathComponent("package-lock.json"))
+        h.workflow.confirmDependencyInstall(projectID: project.id, approvalID: stale.id)
+        _ = try await h.until(project.id, .ready)
+        #expect(launches.count == 1)
+        #expect(reopen().lastDependencyInstall(projectID: project.id) == record)
+
+        // The fake provider still reports the expected versions, but the finite
+        // runner cannot spawn an executable with a nonexistent interpreter.
+        try Data("#!/nonexistent/dev-manager-test-interpreter\n".utf8).write(to: pairing.nodeExecutable)
+        let noSpawn = try await review(project, in: h)
+        h.workflow.confirmDependencyInstall(projectID: project.id, approvalID: noSpawn.id)
+        try await until { if case .failed = h.workflow.dependencyStates[project.id]?.phase { true } else { false } }
+        #expect(launches.count == 2)
+        #expect(try Data(contentsOf: url) == historyBytes)
+        #expect(reopen().lastDependencyInstall(projectID: project.id) == record)
+        #expect(entries(in: h.journal)?.isEmpty == true)
+        _ = try await h.until(project.id, .ready)
+        try h.workflow.removeProject(project)
+        #expect(reopen().lastDependencyInstall(projectID: project.id) == nil)
     }
 
     @Test func aliasConflictsInBothDirectionsAndPendingCancelNeverDispatches() async throws {
@@ -72,7 +116,7 @@ struct ProjectOperationLifecycleTests {
                 output?(.stderr, Data(repeating: 0x78, count: 70 * 1024))
                 await active.pause()
                 try? prepared.prepared.removeLaunchDirectory()
-                return .init(succeeded: true, stdout: "", stderr: "", terminationStatus: 0, timedOut: false)
+                return .init(succeeded: true, stdout: "", stderr: "", terminationStatus: 0, timedOut: false, didStart: true)
             })
         })
         defer { active.open(); h.fixture.remove() }
@@ -156,7 +200,7 @@ struct ProjectOperationLifecycleTests {
                 launches += 1
                 await gate.pause()
                 try? prepared.prepared.removeLaunchDirectory()
-                return .init(succeeded: true, stdout: "", stderr: "", terminationStatus: 0, timedOut: false)
+                return .init(succeeded: true, stdout: "", stderr: "", terminationStatus: 0, timedOut: false, didStart: true)
             })
         })
         defer { gate.open(); h.fixture.remove() }
@@ -179,6 +223,8 @@ struct ProjectOperationLifecycleTests {
         guard case .failed = h.workflow.dependencyStates[project.id]?.phase else {
             Issue.record("Stale inputs must not inherit success"); return
         }
+        let history = ProjectWorkflow(projects: h.projects, runner: h.runner, store: nil)
+        #expect(history.lastDependencyInstall(projectID: project.id)?.result == (duringDispatch ? .failed : nil))
         #expect(launches == (duringDispatch ? 1 : 0))
         #expect(h.workflow.states[project.id]?.summary?.pairing == nil)
         #expect(entries(in: h.journal)?.isEmpty == true)
@@ -192,7 +238,7 @@ struct ProjectOperationLifecycleTests {
                 #expect(Task.isCancelled)
                 try? prepared.prepared.removeLaunchDirectory()
                 return .init(succeeded: false, stdout: "", stderr: "", terminationStatus: 1, timedOut: false,
-                             cancelled: true, cleanupUnconfirmed: uncertain)
+                             cancelled: true, cleanupUnconfirmed: uncertain, didStart: true)
             })
         })
         defer { active.open(); h.fixture.remove() }
@@ -221,6 +267,8 @@ struct ProjectOperationLifecycleTests {
         #expect(reopened.canStart(projectID: project.id) == !uncertain)
         #expect((reopened.recoveryIssue != nil) == uncertain)
         #expect(reopened.canRemove(projectID: project.id) == !uncertain)
+        let history = ProjectWorkflow(projects: h.projects, runner: reopened, store: nil)
+        #expect(history.lastDependencyInstall(projectID: project.id)?.result == (uncertain ? nil : .cancelled))
         if uncertain {
             #expect(h.workflow.dependencyStates[project.id]?.scope == entries(in: h.journal)?.first?.scope)
             #expect(!h.workflow.canEditMode(projectID: project.id))

@@ -11,14 +11,18 @@ nonisolated struct ProvisioningProcessResult: Sendable {
     let stderrTruncated: Bool
     let cleanupUnconfirmed: Bool
     let cancelled: Bool
+    /// True only after a successful spawn, even if the command was later killed.
+    let didStart: Bool
 
     init(succeeded: Bool, stdout: String, stderr: String, terminationStatus: Int32, timedOut: Bool,
-         stdoutTruncated: Bool = false, stderrTruncated: Bool = false, cancelled: Bool = false, cleanupUnconfirmed: Bool = false) {
+         stdoutTruncated: Bool = false, stderrTruncated: Bool = false, cancelled: Bool = false, cleanupUnconfirmed: Bool = false,
+         didStart: Bool = false) {
         self.succeeded = succeeded && !cancelled && !cleanupUnconfirmed
         self.stdout = stdout; self.stderr = stderr; self.terminationStatus = terminationStatus
         self.cleanupUnconfirmed = cleanupUnconfirmed
         self.timedOut = timedOut; self.stdoutTruncated = stdoutTruncated
         self.stderrTruncated = stderrTruncated; self.cancelled = cancelled
+        self.didStart = didStart
     }
 }
 
@@ -329,7 +333,8 @@ nonisolated enum ProvisioningCommandRunner {
                 stdout: output.stdout,
                 stderr: output.stderr,
                 terminationStatus: -1,
-                timedOut: timedOut, stdoutTruncated: output.stdoutTruncated, stderrTruncated: output.stderrTruncated, cancelled: commandCancellation?.isCancelled == true, cleanupUnconfirmed: true
+                timedOut: timedOut, stdoutTruncated: output.stdoutTruncated, stderrTruncated: output.stderrTruncated, cancelled: commandCancellation?.isCancelled == true,
+                cleanupUnconfirmed: true, didStart: true
             )
         }
 
@@ -345,7 +350,8 @@ nonisolated enum ProvisioningCommandRunner {
             stdout: output.stdout,
             stderr: output.stderr,
             terminationStatus: terminationStatus,
-            timedOut: timedOut, stdoutTruncated: output.stdoutTruncated, stderrTruncated: output.stderrTruncated, cancelled: commandCancellation?.isCancelled == true, cleanupUnconfirmed: cleanupUnconfirmed
+            timedOut: timedOut, stdoutTruncated: output.stdoutTruncated, stderrTruncated: output.stderrTruncated, cancelled: commandCancellation?.isCancelled == true,
+            cleanupUnconfirmed: cleanupUnconfirmed, didStart: true
         )
     }
 

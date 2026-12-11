@@ -56,6 +56,44 @@ struct ProjectWorkflowTests {
         #expect(await h.fixture.calls.isEmpty)
     }
 
+    @Test func selectedReopenVerifiesSavedToolsOfflineOnceDespiteCorruptHistory() async throws {
+        let h = try await Harness()
+        defer { h.fixture.remove() }
+        let versions = try GuidedVersions(node: node)
+        let selected = try h.projects.addProject(folderURL: h.folder("selected", selector: nil), guidedScript: "dev", guidedVersions: versions)
+        let other = try await h.add("other")
+        let url = DependencyInstallHistory.fileURL(settingsURL: h.projects.settingsURL)
+        try Data("{invalid".utf8).write(to: url)
+        _ = try await h.tools.discoverForSetup(.node) { _ in true } // Initialize the fake store context.
+        try await h.fixture.addInstalled(node)
+        let before = await h.fixture.calls.count
+
+        let projects = ProjectStore(settingsURL: h.projects.settingsURL)
+        let reopened = ProjectWorkflow(projects: projects, runner: h.runner, store: h.store)
+        reopened.warmInstalledVersions()
+        await reopened.openSelectedProject(projectID: selected.id)
+        #expect(reopened.states[selected.id]?.phase == .ready)
+        #expect(reopened.states[selected.id]?.summary?.pairing?.node == node)
+        #expect(reopened.states[other.id] == nil)
+        #expect(reopened.lastDependencyInstall(projectID: selected.id) == nil)
+        #expect(reopened.dependencyStates.isEmpty)
+        #expect(h.runner.activeProjectIDs.isEmpty)
+        let calls = await h.fixture.calls
+        #expect(calls.dropFirst(before).contains { $0.arguments == ["--version"] && $0.executable.lastPathComponent == "node" })
+        #expect(calls.dropFirst(before).allSatisfy { $0.environment["MISE_OFFLINE"] != "0" })
+        await reopened.openSelectedProject(projectID: selected.id)
+        #expect(await h.fixture.calls.count == calls.count)
+
+        try await h.fixture.removeInstalled(node)
+        let nextSession = ProjectWorkflow(projects: projects, runner: h.runner, store: h.store)
+        await nextSession.openSelectedProject(projectID: selected.id)
+        #expect(nextSession.states[selected.id]?.phase == .missing)
+        #expect(nextSession.states[selected.id]?.summary?.pairing == nil)
+        #expect(projects.currentProjectForLaunch(selected.id) == selected)
+        #expect(await h.installs().isEmpty)
+        #expect(await h.fixture.cliCalls.dropFirst().allSatisfy { !["latest", "ls-remote", "install"].contains($0[0]) })
+    }
+
     @Test func quitDiscardsApprovalBeforeAwaitAndVetoResumesWorkflowAndStore() async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
@@ -600,6 +638,7 @@ struct ProjectWorkflowTests {
     @MainActor final class Harness {
         let fixture: ToolFixture
         let tools: ManagedToolchain
+        let store: ManagedStoreOperations
         let projects: ProjectStore
         let runner: ProjectRunner
         let journal: RunJournal
@@ -619,6 +658,7 @@ struct ProjectWorkflowTests {
             let store = ManagedStoreOperations(mise: mise, tools: tools, inspectProvider: {
                 providerReady ? .ready(fixture.base.appendingPathComponent("fake-mise")) : .missing
             })
+            self.store = store
             let shell = ShellEnvironment(shellURL: URL(fileURLWithPath: "/bin/zsh"), environment: ["ZDOTDIR": fixture.base.path])
             journal = RunJournal(url: fixture.base.appendingPathComponent("runs.json"))
             runner = ProjectRunner(shellEnvironment: shell, journal: journal,

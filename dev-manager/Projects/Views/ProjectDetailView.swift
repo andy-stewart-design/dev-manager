@@ -27,7 +27,8 @@ struct ProjectDetailView: View {
                 Section("Environment") {
                     ProjectRequirementsBanner(project: project, script: script, workflow: workflow,
                                               canStart: runner.canStart(projectID: project.id), openSetup: openSetup)
-                    DependencyInstallRow(projectID: project.id, toolsVerified: readyPairing != nil, workflow: workflow)
+                    DependencyInstallRow(projectID: project.id, toolsVerified: readyPairing != nil,
+                                         history: workflow.lastDependencyInstall(projectID: project.id), workflow: workflow)
                 }
             }
             executionSection
@@ -46,7 +47,7 @@ struct ProjectDetailView: View {
             }
         }
         .task(id: project.guidedScript) {
-            if project.guidedScript != nil { await workflow.seedIfNeeded(projectID: project.id) }
+            if project.guidedScript != nil { await workflow.openSelectedProject(projectID: project.id) }
         }
     }
 

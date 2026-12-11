@@ -66,6 +66,7 @@ final class ProjectWorkflow: ObservableObject {
 
     @Published private(set) var dependencyStates: [UUID: DependencyState] = [:]
     private let dependencyInstall: DependencyInstall?
+    private var dependencyHistory: DependencyInstallHistory
     private var dependencyReviews: [UUID: DependencyInstall.Review] = [:]
     private var dependencyOutput: [UUID: DependencyOutput] = [:]
     private var verifiedBindings: [UUID: Binding] = [:]
@@ -105,12 +106,15 @@ final class ProjectWorkflow: ObservableObject {
     private var jobs: [UUID: Job] = [:]
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private var retainedUncertain: Set<UUID> = []
+    private var unopenedGuidedProjects: Set<UUID>
     private var inventoryWarm: Task<Void, Never>?
     private var stopping = false
     private var subscription: AnyCancellable?
 
     init(projects: ProjectStore, runner: ProjectRunner, store: Store?, storeIssue: String? = nil, dependencyInstall: DependencyInstall? = nil) {
         self.projects = projects
+        unopenedGuidedProjects = Set(projects.projects.filter { $0.guidedScript != nil }.map(\.id))
+        dependencyHistory = DependencyInstallHistory(settingsURL: projects.settingsURL)
         self.runner = runner
         self.store = store
         self.storeIssue = storeIssue
@@ -230,6 +234,8 @@ final class ProjectWorkflow: ObservableObject {
         guard runner.canRemove(projectID: project.id) else { throw ProjectRunnerError.projectBusy }
         guard projects.currentProjectForLaunch(project.id) == project else { throw ManagedStoreError.stale }
         try projects.removeProject(id: project.id)
+        dependencyHistory.remove(project.id)
+        unopenedGuidedProjects.remove(project.id)
         reviews[project.id] = nil
         resetDependencyState(project.id)
         publishCleared(project.id)
@@ -242,7 +248,20 @@ final class ProjectWorkflow: ObservableObject {
         }
     }
 
-    /// Reopened projects get an advisory display without starting provider processes.
+    /// Only the selected, previously saved Guided project receives an automatic check.
+    func openSelectedProject(projectID id: UUID) async {
+        await seedIfNeeded(projectID: id)
+        guard unopenedGuidedProjects.contains(id) else { return }
+        await inventoryWarm?.value
+        guard !Task.isCancelled, !stopping, projects.currentProjectForLaunch(id)?.guidedScript != nil,
+              unopenedGuidedProjects.remove(id) != nil,
+              tasks[id] == nil, jobs[id] == nil, reviews[id] == nil, dependencyStates[id] == nil,
+              !runner.hasDependencyOwnership(projectID: id), states[id]?.phase == .unchecked else { return }
+        refresh(projectID: id)
+        await tasks[id]?.value
+    }
+
+    /// Cache-only advisory display, without starting provider processes.
     func seedIfNeeded(projectID id: UUID) async {
         guard !stopping, states[id] == nil,
               let project = projects.currentProjectForLaunch(id), project.guidedScript != nil else { return }
@@ -364,6 +383,7 @@ final class ProjectWorkflow: ObservableObject {
             var cleanupConfirmed = true
             var unresolvedDetail: String?
             var dispatched = false
+            var completedResult: DependencyInstallHistory.Record.Result?
             let noRollback = " Changes may remain; nothing was rolled back."
             do {
                 try Task.checkCancellation()
@@ -375,6 +395,9 @@ final class ProjectWorkflow: ObservableObject {
                 }, onOutput: { stream, data in output.append(data, stream: stream) })
                 cleanupConfirmed = !result.requiresRetainedClaim
                 if !cleanupConfirmed { unresolvedDetail = result.message }
+                if result.process.didStart {
+                    completedResult = result.cancelled ? .cancelled : result.succeeded ? .succeeded : .failed
+                }
                 if result.cancelled { phase = .cancelled }
                 else { phase = result.succeeded ? .succeeded(result.message) : .failed(result.message + noRollback) }
             } catch {
@@ -383,6 +406,7 @@ final class ProjectWorkflow: ObservableObject {
                 phase = Task.isCancelled || error is CancellationError ? .cancelled : .failed(error.localizedDescription)
             }
             let cleared = runner.finishDependencyInstall(projectID: id, owner: owner, cleanupConfirmed: cleanupConfirmed)
+            if cleared, let completedResult { dependencyHistory.record(completedResult, for: id) }
             if !cleared {
                 let message = unresolvedDetail ?? "Dependency installation ownership could not be cleared from the operation journal."
                 phase = .unresolved(message + (dispatched ? noRollback : ""))
@@ -407,6 +431,12 @@ final class ProjectWorkflow: ObservableObject {
             dependencyStates[id] = .init(phase: .cancelling, disclosure: state.disclosure, scope: state.scope)
         default: break
         }
+    }
+
+    /// Historical display only. It never supplies live state, output, or approval.
+    func lastDependencyInstall(projectID id: UUID) -> DependencyInstallHistory.Record? {
+        guard dependencyStates[id] == nil, !runner.isRecovering, !runner.hasDependencyOwnership(projectID: id) else { return nil }
+        return dependencyHistory[id]
     }
 
     /// Poll while pending/working for live output; final output remains readable until the next review.

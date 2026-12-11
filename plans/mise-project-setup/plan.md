@@ -227,6 +227,10 @@ Requirements / acceptance: R5–R9; AC10–AC15/AC17 (composed deterministic por
 
 Evidence location: [evidence/step-4.2.md](evidence/step-4.2.md)
 
+**Approved follow-up — Dashboard continuity**
+
+- [x] Check only the selected reopened Guided project once per session via the offline requirements flow, joining startup inventory warm if in progress. Show the last launched, settled dependency install result and date in the existing Dependencies icon/Info when no live state takes precedence. Verify with the existing local workflow and operation fixtures; no live work or Phase 5 checks.
+
 ## Phase 5 — Verify the complete app
 
 **Do:** Verify the complete, production-composed app as the single rollout candidate. Normal setup wiring and legacy cleanup are already complete from Steps 2.3 and 2.5.
