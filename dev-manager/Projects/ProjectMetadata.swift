@@ -63,7 +63,7 @@ nonisolated enum ProjectMetadataReader {
             }
             let selected = paths[0]
             guard let manifest = try selected.manifest() else {
-                throw problem("No package.json in the selected folder; use Custom if this is not a Node package.")
+                throw problem("No package.json in the selected folder.")
             }
             recognized = true
             names = try scripts(in: manifest, source: selected.path + "/package.json", diagnostics: &diagnostics)

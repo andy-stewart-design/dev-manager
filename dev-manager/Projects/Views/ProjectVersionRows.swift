@@ -72,10 +72,9 @@ struct CompactProjectNotice: View {
 
     var body: some View {
         if let attention = resolution.diagnostics.first(where: { $0.level == .attention }) {
-            Text(attention.message == "No package.json in the selected folder; use Custom if this is not a Node package."
-                 ? "No package.json in the selected folder." : attention.message)
+            Text(attention.message)
                 .font(.caption).foregroundStyle(.secondary)
-        } else if resolution.scripts.isEmpty {
+        } else if !resolution.scripts.contains(where: { resolution.command(for: $0) != nil }) {
             Text("No usable package scripts were found.")
                 .font(.caption).foregroundStyle(.secondary)
         } else {

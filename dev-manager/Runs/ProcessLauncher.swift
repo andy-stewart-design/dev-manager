@@ -6,7 +6,6 @@ nonisolated struct SpawnedProcess: Sendable {
     let processGroupID: Int32
     let stdout: FileHandle
     let stderr: FileHandle
-    let ready: FileHandle?
     let startTime: RunJournalEntry.ProcessStartTime
 }
 
@@ -46,40 +45,19 @@ enum ProcessLauncherError: LocalizedError, Sendable {
     }
 }
 
-enum ReadyResult: Sendable {
-    case ready
-    case closed
-    case timedOut
-}
-
 enum ProcessLauncher {
     private nonisolated static let minimumDescriptor = Int32(3)
-
-    nonisolated static func spawn(shell: ShellEnvironment, folder: URL, command: String,
-                                  target: WorkspaceScope.Directory.Identity? = nil) throws -> SpawnedProcess {
-        try spawn(folder: folder, executable: shell.shellURL, environment: shell.environment,
-                  customCommand: command, arguments: [], target: target)
-    }
 
     nonisolated static func spawn(_ invocation: StructuredInvocation,
                                   target: WorkspaceScope.Directory.Identity? = nil) throws -> SpawnedProcess {
         guard invocation.isValid else { throw ProcessLauncherError.spawnFailed("invalid structured invocation") }
-        return try spawn(folder: invocation.folder, executable: invocation.executable,
-                         environment: invocation.environment, customCommand: nil, arguments: invocation.arguments,
-                         target: target)
-    }
-
-    private nonisolated static func spawn(folder: URL, executable: URL, environment: [String: String],
-                                         customCommand: String?, arguments literalArguments: [String],
-                                         target: WorkspaceScope.Directory.Identity?) throws -> SpawnedProcess {
+        let folder = invocation.folder
+        let executable = invocation.executable
         var transferReaders = false
         let stdout = try makePipe()
         defer { close(stdout.write); if !transferReaders { close(stdout.read) } }
         let stderr = try makePipe()
         defer { close(stderr.write); if !transferReaders { close(stderr.read) } }
-        let ready = try customCommand.map { _ in try makePipe() }
-        defer { if let ready { close(ready.write); if !transferReaders { close(ready.read) } } }
-
         let openedStdin = open("/dev/null", O_RDONLY | O_CLOEXEC)
         guard openedStdin >= 0 else { throw ProcessLauncherError.pipeFailed("/dev/null: \(String(cString: strerror(errno)))") }
         let stdin = try normalizeDescriptor(openedStdin)
@@ -136,32 +114,14 @@ enum ProcessLauncher {
             throw ProcessLauncherError.spawnFailed("could not configure the project directory or output streams")
         }
 
-        var handshakeSource: Int32 = -1
-        defer { if handshakeSource >= 0 { close(handshakeSource) } }
-        let arguments: [String]
-        if let customCommand, let ready {
-            // Give only Custom zsh a private inherited readiness descriptor.
-            let maximum = max(stdin, folderFD, stdout.read, stdout.write, stderr.read, stderr.write, ready.read, ready.write)
-            handshakeSource = fcntl(ready.write, F_DUPFD_CLOEXEC, maximum + 1)
-            let fd = handshakeSource + 1
-            guard handshakeSource >= 0, posix_spawn_file_actions_adddup2(&actions, handshakeSource, fd) == 0 else {
-                throw ProcessLauncherError.spawnFailed("could not reserve shell readiness descriptor")
-            }
-            // Keep the command positional: startup files cannot replace it via the environment.
-            let script = "setopt no_monitor; print -nu \(fd) -- READY; _dev_manager_ready_fd=\(fd); exec {_dev_manager_ready_fd}>&-; unset _dev_manager_ready_fd; eval -- \"$1\""
-            arguments = [executable.path, "-l", "-i", "-c", script, "--", customCommand]
-        } else {
-            arguments = [executable.path] + literalArguments
-        }
-        let sources = [stdin, folderFD, stdout.read, stdout.write, stderr.read, stderr.write,
-                       ready?.read ?? -1, ready?.write ?? -1, handshakeSource]
+        let sources = [stdin, folderFD, stdout.read, stdout.write, stderr.read, stderr.write]
         for fd in sources where fd >= 0 {
             guard posix_spawn_file_actions_addclose(&actions, fd) == 0 else {
                 throw ProcessLauncherError.spawnFailed("could not close a private launch descriptor")
             }
         }
-        var argv = arguments.map { strdup($0) }
-        var envp = environment.map { strdup("\($0.key)=\($0.value)") }
+        var argv = ([executable.path] + invocation.arguments).map { strdup($0) }
+        var envp = invocation.environment.map { strdup("\($0.key)=\($0.value)") }
         defer {
             argv.compactMap { $0 }.forEach { free($0) }
             envp.compactMap { $0 }.forEach { free($0) }
@@ -198,7 +158,6 @@ enum ProcessLauncher {
             processGroupID: child,
             stdout: FileHandle(fileDescriptor: stdout.read, closeOnDealloc: true),
             stderr: FileHandle(fileDescriptor: stderr.read, closeOnDealloc: true),
-            ready: ready.map { FileHandle(fileDescriptor: $0.read, closeOnDealloc: true) },
             startTime: RunJournalEntry.ProcessStartTime(seconds: startSeconds, microseconds: startMicros)
         )
     }
@@ -214,27 +173,6 @@ enum ProcessLauncher {
             }
             usleep(50_000)
         }
-    }
-
-    nonisolated static func waitForReady(_ handle: FileHandle, timeout: TimeInterval) -> ReadyResult {
-        let fd = handle.fileDescriptor
-        let deadline = Date().addingTimeInterval(timeout)
-        var byte = UInt8.zero
-        while !Task.isCancelled && Date() < deadline {
-            var pollFD = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
-            let waitMilliseconds = Int32(max(1, min(100, Int((deadline.timeIntervalSinceNow * 1000).rounded(.up)))))
-            let result = poll(&pollFD, 1, waitMilliseconds)
-            if result < 0 {
-                if errno == EINTR { continue }
-                return .closed
-            }
-            guard result > 0 else { continue }
-            let readResult = read(fd, &byte, 1)
-            if readResult == 1 { return byte == 82 ? .ready : .closed }
-            if readResult == 0 { return .closed }
-            if errno != EINTR { return .closed }
-        }
-        return .timedOut
     }
 
     nonisolated static func stop(identity: ProcessIdentity) -> StopResult {

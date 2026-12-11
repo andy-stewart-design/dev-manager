@@ -10,7 +10,6 @@ struct ProjectDetailView: View {
 
     private var canRun: Bool {
         guard runner.canStart(projectID: project.id), project.validationError == nil else { return false }
-        if project.guidedScript == nil { return true }
         return readyPairing != nil
     }
 
@@ -30,9 +29,14 @@ struct ProjectDetailView: View {
                     DependencyInstallRow(projectID: project.id, toolsVerified: readyPairing != nil,
                                          history: workflow.lastDependencyInstall(projectID: project.id), workflow: workflow)
                 }
+                executionSection
+                outputSection
+            } else {
+                Section {
+                    Label(Project.legacySetupMessage, systemImage: "info.circle")
+                        .foregroundStyle(.secondary)
+                }
             }
-            executionSection
-            outputSection
         }
         .formStyle(.grouped)
         .padding()
@@ -82,10 +86,6 @@ struct ProjectDetailView: View {
             }
             .frame(minHeight: executionRowMinimumHeight)
 
-            if project.guidedScript == nil {
-                Text("Custom · Tools are controlled by your shell.").font(.caption).foregroundStyle(.secondary)
-            }
-
             if let issue = runner.recoveryIssue {
                 Text(issue).font(.caption).foregroundStyle(.secondary)
             }
@@ -106,7 +106,7 @@ struct ProjectDetailView: View {
     @ViewBuilder
     private var outputSection: some View {
         let state = runner.state(for: project.id)
-        let install = project.guidedScript == nil ? nil : workflow.dependencyStates[project.id]
+        let install = workflow.dependencyStates[project.id]
         Section("Output") {
             if let install, install.hasOutputHistory {
                 VStack(alignment: .leading, spacing: 8) {

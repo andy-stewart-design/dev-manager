@@ -19,10 +19,10 @@ final class ProjectRunner: ObservableObject {
     private var recoveryReadFailed = false
     private var recoveryBlocked: Bool { recoveryReadFailed || unresolvedEntries.contains { $0.scope == nil || ($0.dependencyInstall != nil && !$0.hasValidDependencyOwnership) } }
 
-    init(shellEnvironment: ShellEnvironment? = nil, journal: RunJournal = .init(), prepareGuided: ProcessSupervisor.GuidedPreparation? = nil,
+    init(journal: RunJournal = .init(), prepareGuided: ProcessSupervisor.GuidedPreparation? = nil,
          currentProject: (@MainActor (UUID) -> Project?)? = nil) {
         self.journal = journal
-        self.supervisor = ProcessSupervisor(shellEnvironment: shellEnvironment, journal: journal, prepareGuided: prepareGuided, currentProject: currentProject) { [weak self] projectID, state in
+        self.supervisor = ProcessSupervisor(journal: journal, prepareGuided: prepareGuided, currentProject: currentProject) { [weak self] projectID, state in
             self?.states[projectID] = state
         }
     }

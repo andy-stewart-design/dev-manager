@@ -131,28 +131,30 @@ struct ProjectOperationLifecycleTests {
         }
         let alias = h.fixture.base.appendingPathComponent("alias")
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: peer)
-        let custom = try h.projects.addProject(folderURL: alias, command: "exec /bin/sleep 20")
+        let peerProject = try h.projects.addProject(folderURL: alias, guidedScript: "dev")
         let guided = try h.projects.addProject(folderURL: target, guidedScript: "dev")
         _ = try await ready(guided, in: h)
+        let peerPairing = try #require(try await ready(peerProject, in: h).summary?.pairing)
+        try Data("#!/bin/sh\nexec /bin/sleep 20\n".utf8).write(to: peerPairing.nodeExecutable)
         let displayed = try await review(guided, in: h)
-        _ = try #require(h.runner.start(project: custom)) // owns scope before its launch task executes
+        _ = try #require(h.runner.start(project: peerProject, preferredPairing: peerPairing)) // owns scope before its launch task executes
         h.workflow.confirmDependencyInstall(projectID: guided.id, approvalID: displayed.id)
         guard case .failed(let conflict) = h.workflow.dependencyStates[guided.id]?.phase else {
             Issue.record("Expected a workspace conflict"); return
         }
         #expect(conflict.contains("overlap"))
         _ = try await review(guided, in: h)
-        try await until { h.runner.state(for: custom.id)?.phase == .running }
+        try await until { h.runner.state(for: peerProject.id)?.phase == .running }
         h.workflow.confirmDependencyInstall(projectID: guided.id, approvalID: try #require(h.workflow.dependencyStates[guided.id]?.disclosure?.id))
         #expect(h.workflow.dependencyStates[guided.id]?.phase == .failed(conflict))
-        h.runner.stop(projectID: custom.id)
-        try await h.waitForRunToFinish(custom.id)
+        h.runner.stop(projectID: peerProject.id)
+        try await h.waitForRunToFinish(peerProject.id)
 
         let next = try await review(guided, in: h)
         h.workflow.confirmDependencyInstall(projectID: guided.id, approvalID: next.id)
         #expect(h.workflow.dependencyStates[guided.id]?.phase == .pending)
-        #expect(h.runner.start(project: custom) == nil)
-        #expect(!h.workflow.canEditMode(projectID: guided.id))
+        #expect(h.runner.start(project: peerProject, preferredPairing: peerPairing) == nil)
+        #expect(!h.workflow.canChangeProject(projectID: guided.id))
         h.workflow.cancelDependencyInstall(projectID: guided.id)
         try await until { h.workflow.dependencyStates[guided.id]?.phase == .cancelled }
         #expect(launches == 0)
@@ -164,13 +166,15 @@ struct ProjectOperationLifecycleTests {
         let final = try await review(guided, in: h)
         h.workflow.confirmDependencyInstall(projectID: guided.id, approvalID: final.id)
         try await active.wait()
-        #expect(h.runner.start(project: custom) == nil)
+        #expect(h.runner.start(project: peerProject, preferredPairing: peerPairing) == nil)
         #expect(h.workflow.dependencyOutputSnapshot(projectID: guided.id).stdout == "active install")
         #expect(h.workflow.dependencyOutputSnapshot(projectID: guided.id).stderr.utf8.count == 64 * 1024)
-        let ambiguousRoot = try h.folder("ambiguous", extra: ",\"workspaces\":{}")
+        let ambiguousRoot = try h.folder("ambiguous")
         let ambiguousFolder = ambiguousRoot.appendingPathComponent("member")
         try FileManager.default.createDirectory(at: ambiguousFolder, withIntermediateDirectories: false)
-        let ambiguous = try h.projects.addProject(folderURL: ambiguousFolder, command: "exit 0")
+        try Data(#"{"scripts":{"dev":"false"}}"#.utf8).write(to: ambiguousFolder.appendingPathComponent("package.json"))
+        let ambiguous = try h.projects.addProject(folderURL: ambiguousFolder, guidedScript: "dev")
+        try Data(#"{"workspaces":{}}"#.utf8).write(to: ambiguousRoot.appendingPathComponent("package.json"))
         #expect(ProjectMetadataReader.inspect(ambiguousFolder).uncertainWorkspace != nil)
         #expect(h.runner.start(project: ambiguous) == nil)
         _ = try #require(h.runner.start(project: unrelated, preferredPairing: pairing))
@@ -271,7 +275,7 @@ struct ProjectOperationLifecycleTests {
         #expect(history.lastDependencyInstall(projectID: project.id)?.result == (uncertain ? nil : .cancelled))
         if uncertain {
             #expect(h.workflow.dependencyStates[project.id]?.scope == entries(in: h.journal)?.first?.scope)
-            #expect(!h.workflow.canEditMode(projectID: project.id))
+            #expect(!h.workflow.canChangeProject(projectID: project.id))
         }
     }
 

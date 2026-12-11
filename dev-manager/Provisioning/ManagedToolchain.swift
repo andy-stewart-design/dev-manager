@@ -169,10 +169,10 @@ actor ManagedToolchain {
             case .missing(let name): "\(name) is missing from the private store."
             case .unverified(let name): "\(name) has unverified or unsafe private store state."
             case .supplyBlocked: "Managed tools require verified private mise from Development Setup."
-            case .cliFailed(let phase): "Private mise could not complete \(phase). Reinspect before retrying, or use Custom."
+            case .cliFailed(let phase): "Private mise could not complete \(phase). Check project tools and try again."
             case .cleanupUnconfirmed(let phase): "Private tool operation did not confirm cleanup: \(phase)."
             case .malformedRemoteResponse(let tool): "Private mise returned malformed version data for \(tool.rawValue) (ls-remote)."
-            case .noCandidate(let name): "No compatible stable \(name) was found. Retry setup or use Custom."
+            case .noCandidate(let name): "No compatible stable \(name) was found. Review the project requirements and try again."
             case .probeFailed(let name): "The isolated version check did not verify \(name)."
             case .workloadBlocked: "Managed workload is blocked: unsupported script name or registered folder."
             }

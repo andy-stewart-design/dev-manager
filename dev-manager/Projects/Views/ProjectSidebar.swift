@@ -33,8 +33,14 @@ private struct ProjectRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            RunStatusLabel(phase: phase, colorOverride: .white)
-                .labelStyle(.iconOnly)
+            if project.guidedScript != nil {
+                RunStatusLabel(phase: phase, colorOverride: .white)
+                    .labelStyle(.iconOnly)
+            } else {
+                Image(systemName: "info.circle")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(project.name)
                     .lineLimit(1)

@@ -1,25 +1,25 @@
 # Dev Manager
 
-Dev Manager is a native SwiftUI macOS app for running local web projects without leaving one workspace. Add a project folder, choose a Guided script or enter a Custom command, and use Start/Stop to manage the actual process and its children. Live output is bounded for a useful log view. When a server starts, Dev Manager discovers its actual localhost URL and can open it in the browser.
+Dev Manager is a native SwiftUI macOS app for running local web projects without leaving one workspace. Add a supported Node project folder, choose a declared package script, and use Start/Stop to manage the process and its children. Live output is bounded for a useful log view. When a server starts, Dev Manager discovers its actual localhost URL and can open it in the browser.
 
-The settings gear exposes project metadata, the command, and entry removal (removal does not delete anything from disk). Normal Quit stops managed processes with best-effort cleanup and attempts recovery on the next launch. Closing the window is not the same as quitting: processes remain running. Only one app instance should be used at a time.
+The settings gear exposes the project folder, its script and versions, and entry removal (removal does not delete anything from disk). Normal Quit stops managed processes with best-effort cleanup and attempts recovery on the next launch. Closing the window is not the same as quitting: processes remain running. Only one app instance should be used at a time.
 
 ## Requirements
 
 - macOS 15 or later
 - Apple Silicon and a logged-in administrator for optional machine-changing setup
-- For Custom projects, the required tools in your shell and a command that runs in a zsh login/interactive environment
+- A readable `package.json` with a usable script and npm or pnpm support
 - Project dependencies installed separately from tool setup
 
 Open **Setup** to check Apple developer tools, Homebrew, and the optional GitHub CLI. Setup can hand off Command Line Tools to Apple’s graphical installer and Homebrew.pkg to macOS Installer; Dev Manager does not collect passwords. Check installation again after completing or cancelling either installer. GitHub CLI can be reused or explicitly installed through Homebrew; signing in is separate.
 
 Under **Project tools**, **Install** downloads only the pinned mise binary and verifies it for use in the app’s private store. This action does not require Apple developer tools or Homebrew. **Ready** means private mise is verified, not that Node, package managers, or project dependencies are installed. Setup does not read or edit shell profiles or migrate existing tools or projects.
 
-**Guided** uses repository metadata to suggest declared scripts and select Node and npm or pnpm. **Set up** checks project requirements and asks separately before installing missing tools through private mise. When project tools are verified, **Install dependencies** reviews the exact command, versions, working folder, and possible shared workspace changes. Approve that review only if you trust the project and its dependency scripts. Cancelling does not undo changes already made.
+**Add & Set Up** reads repository metadata, suggests a declared script and compatible Node and npm or pnpm versions, then saves the project and checks requirements. A compatible project can be added even when its tools are missing. Before installing missing tools through private mise, Dev Manager shows the exact versions and asks for separate approval. When project tools are verified, **Install dependencies** reviews the exact command, versions, working folder, and possible shared workspace changes. Approve that review only if you trust the project and its dependency scripts. Cancelling does not undo changes already made.
 
 Adding a project, setting up tools, and starting a project never install dependencies automatically. Start does not require a prior install through Dev Manager, and a successful install does not mean dependencies are still current. Conflicting work in the same workspace is blocked while an install owns it.
 
-**Custom** runs your command through the existing shell environment, without private mise as a fallback. Manage its tools and dependencies yourself.
+There is no arbitrary command editor or shell fallback. Previously saved projects with a declared script keep their selection, subject to the current project requirements. If a project says **Needs re-adding**, remove the saved entry and add its folder again if supported. Removing an entry does not change the repository, dependencies, or installed tools.
 
 Dev Manager is not a full interactive PTY terminal.
 
@@ -46,6 +46,6 @@ Do not commit private keys, `.p12` files, credentials, or build artifacts.
 
 - The initial baseline covers Vite, Next, and Astro HTTP projects, including delayed startup wrappers; multi-site projects, silent-server fallback, and HTTPS verification remain deferred.
 
-- Project settings that contain saved Guided version choices are still schema 2. Older builds that do not recognize `guidedVersions` leave the settings file untouched and open project settings read-only.
+- Existing project settings are read without rewriting them. Explicit saves write schema 3, which older builds reject without replacing the file.
 
 Plan evidence records are local-only and ignored; historical evidence links in archived plans are not available in a fresh clone. Never commit evidence, authentication transcripts, device codes, tokens, or private authentication JSON.

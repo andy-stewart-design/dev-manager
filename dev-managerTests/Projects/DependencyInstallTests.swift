@@ -142,13 +142,13 @@ struct DependencyInstallTests {
 
         let locked = try await install.review(projectID: fixture.project.id)
         let manifest = fixture.folder.appendingPathComponent("package.json")
-        try Data(#"{"scripts":{"dev":"echo dev"},"dependencies":{"fixture":"1.0.0"}}"#.utf8).write(to: manifest, options: .atomic)
+        try Data(#"{"scripts":{"dev":"echo dev","start":"echo start"},"dependencies":{"fixture":"1.0.0"}}"#.utf8).write(to: manifest, options: .atomic)
         await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: locked) { _, _ in } }
 
         let current = try await install.review(projectID: fixture.project.id)
         let other = fixture.backend()
         await #expect(throws: ManagedStoreError.stale) { try await other.execute(approved: current) { _, _ in } }
-        try fixture.projects.updateCommand(for: fixture.project.id, command: "custom")
+        try fixture.projects.selectGuidedScript("start", for: fixture.project.id)
         await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: current) { _, _ in } }
         #expect(fixture.launches.isEmpty)
     }

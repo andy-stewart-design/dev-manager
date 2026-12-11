@@ -147,7 +147,7 @@ struct ProjectRequirementsBanner: View {
         case .developmentSetup: lines.append("The private tool provider is missing. Open Development Setup, then check again.")
         case .deferred: lines.append("Set up to look up compatible versions.")
         case .attention(let reason):
-            lines += [reason, "If the project files or script changed, review them or change the command in Project Settings."]
+            lines += [reason, "If the project files or script changed, review them or change the script in Project Settings."]
         case .failed(let reason), .unresolved(let reason): lines.append(reason)
         case .cancelled: lines.append("Check again to see what is installed.")
         default: break

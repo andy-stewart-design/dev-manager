@@ -11,35 +11,37 @@ struct GuidedRunTests {
         let launch = folder.appendingPathComponent("private-launch")
         try FileManager.default.createDirectory(at: launch, withIntermediateDirectories: false)
         let argument = "$(not-evaluated); *"
+        let environmentValue = "literal env=; $(not-evaluated)"
         let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { metadata, script, _, _ in
             #expect(script == "dev")
             return .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/sh"), arguments: [
-                "-c", #"if read -r line; then exit 11; fi; /bin/pwd -P; printf '%s\n' "$1"; printf 'stderr-ok\n' >&2; exec /bin/sleep 30"#,
+                "-c", #"if read -r line; then exit 11; fi; test -z "${HOME+x}" || exit 12; /bin/pwd -P; printf '%s\n' "$1" "$FIXTURE_VALUE"; printf 'stderr-ok\n' >&2; exec /bin/sleep 30"#,
                 "fixture", argument
-            ], folder: metadata.registeredFolder, environment: [:]), launchDirectory: launch)
+            ], folder: metadata.registeredFolder, environment: ["FIXTURE_VALUE": environmentValue]), launchDirectory: launch)
         })
         #expect(runner.start(project: project) == nil) // Can't bypass startup recovery.
         await runner.recoverStaleRuns()
         let run = try #require(runner.start(project: project))
         #expect(runner.start(project: project) == nil)
         try await until {
-            runner.state(for: project.id)?.logs.contains { $0.text.contains("stderr-ok") } == true
+            guard let logs = runner.state(for: project.id)?.logs else { return false }
+            return logs.filter { $0.stream == .stdout }.count == 3 &&
+                logs.contains { $0.stream == .stderr && $0.text == "stderr-ok\n" }
         }
         let live = try #require(runner.state(for: project.id))
+        let stdout = live.logs.filter { $0.stream == .stdout }.map(\.text)
+        #expect(stdout.first?.contains(folder.resolvingSymlinksInPath().path) == true)
+        #expect(Array(stdout.dropFirst()) == [argument + "\n", environmentValue + "\n"])
         #expect(live.phase == .running)
         #expect(live.id == run)
-        #expect(live.logs.allSatisfy { $0.phase == .command })
-        #expect(live.logs.contains { $0.text.contains(argument) })
-        #expect(live.logs.contains { $0.text.contains(folder.resolvingSymlinksInPath().path) })
         #expect(FileManager.default.fileExists(atPath: launch.path))
         #expect(runner.beginTermination())
-        runner.stop(projectID: project.id)
         #expect(await runner.stopAll())
         #expect(runner.activeProjectIDs.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: launch.path))
     }
 
-    @Test(arguments: ["script", "target", "versions", "cancel"])
+    @Test(arguments: ["script", "selection", "target", "versions", "cancel"])
     func pendingRechecksInputsOrWaitsForCancelledPreparation(change: String) async throws {
         let (folder, project) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -63,6 +65,8 @@ struct GuidedRunTests {
             runner.stop(projectID: project.id)
             #expect(runner.activeProjectIDs.contains(project.id))
             #expect(runner.start(project: project) == nil)
+        } else if change == "selection" {
+            current.guidedScript = "preview"
         } else if change == "versions" {
             current.guidedVersions = try GuidedVersions(node: ManagedToolchain.Pin(tool: .node, version: "24.10.0"))
         } else if change == "target" {
@@ -75,7 +79,7 @@ struct GuidedRunTests {
                                              to: folder.appendingPathComponent("package.json"))
         } else {
             // Keep the script name and declarations identical; only its body changed.
-            try Data(#"{"scripts":{"dev":"echo changed"}}"#.utf8).write(to: folder.appendingPathComponent("package.json"))
+            try Data(#"{"scripts":{"dev":"echo changed","preview":"echo preview"}}"#.utf8).write(to: folder.appendingPathComponent("package.json"))
         }
         resume?.resume()
         try await until { runner.activeProjectIDs.isEmpty }
@@ -109,7 +113,7 @@ struct GuidedRunTests {
         #expect(journal.recover()?.isEmpty == true)
     }
 
-    @Test func earlyExitDoesNotUseShellReadinessOrRetry() async throws {
+    @Test func earlyExitPreservesStatusAndOutputWithoutRetry() async throws {
         let (folder, project) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }
         var preparations = 0
@@ -125,11 +129,11 @@ struct GuidedRunTests {
         let state = try #require(runner.state(for: project.id))
         #expect(state.phase == .failed)
         #expect(state.message?.contains("status 7") == true)
-        #expect(state.logs.contains { $0.stream == .stderr && $0.phase == .command && $0.text.contains("early stderr") })
+        #expect(state.logs.contains { $0.stream == .stderr && $0.text.contains("early stderr") })
         #expect(preparations == 1)
     }
 
-    @Test func missingManagedStoreDoesNotInstallOrFallBackAndCustomCanStillRun() async throws {
+    @Test func missingMiseDoesNotInstallOrFallBack() async throws {
         let (folder, project) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }
         let tools = ManagedToolchain(root: folder.appendingPathComponent("missing-tools"), verifiedProvider: { nil }, run: { _, _ in
@@ -140,31 +144,61 @@ struct GuidedRunTests {
             Issue.record("Run must not acquire a provider")
         })
         let managed = ManagedStoreOperations(mise: mise, tools: tools)
-        let shell = ShellEnvironment(shellURL: URL(fileURLWithPath: "/bin/zsh"), environment: ["ZDOTDIR": folder.path])
-        let runner = ProjectRunner(shellEnvironment: shell, journal: RunJournal(url: folder.appendingPathComponent("runs.json")),
+        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")),
                                    prepareGuided: { try await managed.prepareGuided($0, script: $1, preferredPairing: $2, preferredVersions: $3) })
         await runner.recoverStaleRuns()
         _ = try #require(runner.start(project: project))
         try await until { runner.activeProjectIDs.isEmpty }
         #expect(runner.state(for: project.id)?.phase == .failed)
+        #expect(runner.state(for: project.id)?.message?.contains("verified private mise") == true)
         #expect(runner.state(for: project.id)?.processID == nil)
         #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("missing-tools").path))
-        // No supported metadata (nor mise) is required for the explicit Custom path.
-        try Data("invalid metadata".utf8).write(to: folder.appendingPathComponent("package.json"))
-        var custom = project
-        custom.guidedScript = nil
-        custom.command = "printf 'custom-ok\\n'"
-        _ = try #require(runner.start(project: custom))
+        #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("missing-mise").path))
+        #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("runs.json").path))
+        #expect(await runner.stopAll())
+    }
+
+    @Test func guidedStartWithoutPreparationFailsWithoutLaunching() async throws {
+        let (folder, project) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let journal = RunJournal(url: folder.appendingPathComponent("runs.json"))
+        let runner = ProjectRunner(journal: journal)
+        await runner.recoverStaleRuns()
+        _ = try #require(runner.start(project: project))
         try await until { runner.activeProjectIDs.isEmpty }
-        #expect(runner.state(for: project.id)?.logs.contains { $0.text.contains("custom-ok") } == true)
+        let state = try #require(runner.state(for: project.id))
+        #expect(state.phase == .failed)
+        #expect(state.message?.contains("tool store is unavailable") == true)
+        #expect(state.processID == nil)
+        #expect(!FileManager.default.fileExists(atPath: journal.url.path))
+    }
+
+    @Test func legacyStartDoesNotSelectDefaultPrepareOrClaimWorkspace() async throws {
+        let (folder, guided) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let legacy = Project(id: UUID(), folderPath: folder.path)
+        let journal = RunJournal(url: folder.appendingPathComponent("runs.json"))
+        let runner = ProjectRunner(journal: journal, prepareGuided: { _, _, _, _ in
+            Issue.record("Scriptless registrations must not prepare a launch")
+            throw CancellationError()
+        })
+        await runner.recoverStaleRuns()
+        #expect(runner.start(project: legacy) == nil)
+        #expect(runner.states.isEmpty)
+        #expect(runner.activeProjectIDs.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: journal.url.path))
+        let owner = UUID()
+        let scope = try WorkspaceScope(folder: folder, metadata: ProjectMetadataReader.inspect(folder))
+        try runner.claimSetup(projectID: guided.id, scope: scope, owner: owner)
+        runner.releaseSetup(projectID: guided.id, owner: owner)
+        #expect(runner.canRemove(projectID: legacy.id))
     }
 
     private func fixture() throws -> (URL, Project) {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        try Data(#"{"scripts":{"dev":"echo original"}}"#.utf8).write(to: folder.appendingPathComponent("package.json"))
-        var project = try Project(folderURL: folder, command: "/usr/bin/false")
-        project.guidedScript = "dev"
+        try Data(#"{"scripts":{"dev":"echo original","preview":"echo preview"}}"#.utf8).write(to: folder.appendingPathComponent("package.json"))
+        let project = Project(id: UUID(), folderPath: folder.path, guidedScript: "dev")
         return (folder, project)
     }
 

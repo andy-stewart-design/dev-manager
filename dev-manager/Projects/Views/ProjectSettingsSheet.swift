@@ -7,36 +7,21 @@ struct ProjectSettingsSheet: View {
     @ObservedObject var runner: ProjectRunner
     @ObservedObject var workflow: ProjectWorkflow
     @Environment(\.dismiss) private var dismiss
-    @State private var adoption: ProjectWorkflow.Adoption?
+    @State private var draft: ProjectWorkflow.SettingsDraft?
     @State private var scriptDraft: String?
-    @State private var adoptionError: String?
+    @State private var draftError: String?
     @State private var versionError: String?
-    @State private var commandDraft: String
     @State private var errorMessage: String?
     @State private var isShowingRemoveConfirmation = false
 
-    init(project: Project, store: ProjectStore, runner: ProjectRunner, workflow: ProjectWorkflow) {
-        self.project = project
-        self.store = store
-        self.runner = runner
-        self.workflow = workflow
-        _commandDraft = State(initialValue: project.command)
-    }
-
-    private var trimmedCommand: String {
-        commandDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var hasCommandChanges: Bool {
-        commandDraft != project.command || project.guidedScript != nil
-    }
-
     private var canSave: Bool {
-        canEditMode && !trimmedCommand.isEmpty && hasCommandChanges
+        guard canChangeProject, versionError == nil, let draft, let scriptDraft else { return false }
+        return draft.resolution.command(for: scriptDraft) != nil &&
+            (scriptDraft != project.guidedScript || draft.guidedVersions != project.guidedVersions)
     }
 
-    private var canEditMode: Bool {
-        !store.isReadOnly && workflow.canEditMode(projectID: project.id)
+    private var canChangeProject: Bool {
+        !store.isReadOnly && workflow.canChangeProject(projectID: project.id)
     }
 
     private var folderExists: Bool {
@@ -46,7 +31,7 @@ struct ProjectSettingsSheet: View {
     }
 
     private var canRemove: Bool {
-        canEditMode && runner.canRemove(projectID: project.id)
+        canChangeProject && runner.canRemove(projectID: project.id)
     }
 
     var body: some View {
@@ -89,60 +74,17 @@ struct ProjectSettingsSheet: View {
                     }
                 }
 
-                Section("Development Command") {
-                    LabeledContent("Run mode", value: project.guidedScript.map { "Guided: \($0)" } ?? "Custom")
-                    Text("Custom commands use your shell’s tools.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if project.guidedScript != nil {
-                        Text("Switching to Custom uses the command below on the next run.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    if !store.isReadOnly, !canEditMode {
-                        Text("Wait for the current requirements check or setup to finish before changing or removing this project.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    LabeledContent {
-                        TextField("Custom command", text: $commandDraft)
-                            .labelsHidden()
-                            .textFieldStyle(.plain)
-                            .multilineTextAlignment(.leading)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                            .background {
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(.background)
-                            }
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(.quaternary)
-                            }
-                            .accessibilityLabel("Custom command")
-                            .disabled(!canEditMode)
-                            .onSubmit { if project.guidedScript == nil { saveCommand() } }
-                    } label: {
-                        Text("Custom command")
-                    }
-                    .labeledContentStyle(LeadingCommandLabeledContentStyle())
-
-                    if trimmedCommand.isEmpty {
-                        Label("The development command cannot be blank.", systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                    }
-
-                    if hasCommandChanges, runner.state(for: project.id)?.isActive == true {
-                        Label("This change applies the next time the project is started.", systemImage: "info.circle")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if let errorMessage {
-                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                            .textSelection(.enabled)
+                if project.guidedScript != nil {
+                    scriptSection
+                } else {
+                    Section {
+                        Text(Project.legacySetupMessage).foregroundStyle(.secondary)
                     }
                 }
-                guidedSection
+                if let errorMessage {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red).textSelection(.enabled)
+                }
             }
             .formStyle(.grouped)
 
@@ -160,18 +102,18 @@ struct ProjectSettingsSheet: View {
 
                 Spacer(minLength: 16)
 
-                Button("Cancel") {
-                    dismiss()
+                Button(project.guidedScript == nil ? "Close" : "Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                if project.guidedScript != nil {
+                    Button("Save", action: saveSettings)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!canSave)
                 }
-                .keyboardShortcut(.cancelAction)
-                Button(project.guidedScript == nil ? "Save" : "Switch to Custom", action: saveCommand)
-                    .keyboardShortcut(project.guidedScript == nil ? .defaultAction : nil)
-                    .disabled(!canSave)
             }
             .padding()
         }
         .frame(minWidth: 580, minHeight: 500)
-        .task { await loadAdoption() }
+        .task { if project.guidedScript != nil { await loadSettings() } }
         .alert("Remove \(project.name)?", isPresented: $isShowingRemoveConfirmation) {
             Button("Cancel", role: .cancel) {}
             Button("Remove Project", role: .destructive, action: removeProject)
@@ -180,12 +122,14 @@ struct ProjectSettingsSheet: View {
         }
     }
 
-    private var guidedSection: some View {
-        Section("Guided") {
-            Text("Choose a declared package script and use Dev Manager’s Node and package manager. Your saved Custom command is kept.")
-                .font(.caption).foregroundStyle(.secondary)
-            if let adoption {
-                let resolution = adoption.resolution
+    private var scriptSection: some View {
+        Section("Script and Versions") {
+            if !store.isReadOnly, !canChangeProject {
+                Text("Wait for the current check, setup, or dependency installation to finish before changing this project.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let draft {
+                let resolution = draft.resolution
                 let scripts = resolution.scripts.filter { resolution.command(for: $0) != nil }
                 if !scripts.isEmpty {
                     Picker("Primary command", selection: $scriptDraft) {
@@ -193,48 +137,37 @@ struct ProjectSettingsSheet: View {
                         ForEach(scripts, id: \.self) { Text($0).tag(Optional($0)) }
                     }
                     .pickerStyle(.menu)
-                    .disabled(!canEditMode)
-                    if project.guidedScript != nil {
-                        ProjectVersionRows(resolution: resolution, versions: adoption.guidedVersions, onChoose: chooseVersions)
-                            .disabled(!canEditMode)
-                        if let notice = savedVersionNotice(in: resolution) {
-                            Text(notice).font(.caption).foregroundStyle(.secondary)
-                        }
+                    .disabled(!canChangeProject)
+                    ProjectVersionRows(resolution: resolution, versions: draft.guidedVersions, onChoose: chooseVersions)
+                        .disabled(!canChangeProject)
+                    if let notice = savedVersionNotice(in: resolution) {
+                        Text(notice).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if runner.state(for: project.id)?.isActive == true {
+                        Text("Changes apply the next time the project is started.").font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 CompactProjectNotice(resolution: resolution)
-                if let versionError {
-                    Text(versionError).font(.caption).foregroundStyle(.secondary)
-                }
-                if !scripts.isEmpty {
-                    Button(project.guidedScript == nil ? "Use Guided" : "Save", action: saveGuided)
-                        .disabled(!canEditMode || (scriptDraft == project.guidedScript && adoption.guidedVersions == project.guidedVersions) ||
-                                  scriptDraft.flatMap { resolution.command(for: $0) } == nil)
-                    if runner.state(for: project.id)?.isActive == true {
-                        Text("This change applies the next time the project is started.").font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            } else if adoptionError == nil {
+                if let versionError { Text(versionError).font(.caption).foregroundStyle(.secondary) }
+            } else if draftError == nil {
                 ProgressView("Reading project metadata…")
             }
-            if let adoptionError {
-                Label(adoptionError, systemImage: "exclamationmark.triangle.fill")
+            if let draftError {
+                Label(draftError, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange).textSelection(.enabled)
             }
         }
     }
 
-    private func loadAdoption() async {
+    private func loadSettings() async {
         do {
-            let preview = try await workflow.previewAdoption(projectID: project.id)
+            let preview = try await workflow.previewSettings(projectID: project.id)
             try Task.checkCancellation()
             guard store.projects.first(where: { $0.id == project.id }) == project else { throw ManagedStoreError.stale }
-            adoption = preview
+            draft = preview
             scriptDraft = project.guidedScript.flatMap { preview.resolution.command(for: $0) == nil ? nil : $0 }
-                ?? preview.resolution.suggestedScript
-                ?? (preview.resolution.scripts.count == 1 ? preview.resolution.scripts.first(where: { preview.resolution.command(for: $0) != nil }) : nil)
         } catch {
-            if !Task.isCancelled { adoptionError = error.localizedDescription }
+            if !Task.isCancelled { draftError = error.localizedDescription }
         }
     }
 
@@ -260,35 +193,23 @@ struct ProjectSettingsSheet: View {
     }
 
     private func chooseVersions(_ node: ManagedToolchain.Pin?, _ pnpm: ManagedToolchain.Pin?) {
-        guard canEditMode, let adoption else { return }
+        guard canChangeProject, let draft else { return }
         do {
-            self.adoption = try workflow.choosingVersions(GuidedVersions(node: node, pnpm: pnpm), in: adoption)
+            self.draft = try workflow.choosingVersions(GuidedVersions(node: node, pnpm: pnpm), in: draft)
             versionError = nil
         } catch {
             versionError = error.localizedDescription
         }
     }
 
-    private func saveGuided() {
-        guard canEditMode, let adoption, let scriptDraft else { return }
+    private func saveSettings() {
+        guard canSave, let draft, let scriptDraft else { return }
         do {
-            try workflow.selectGuidedScript(scriptDraft, from: adoption)
+            try workflow.saveSettings(draft, script: scriptDraft)
             dismiss()
         } catch {
-            self.adoption = nil
-            adoptionError = "\(error.localizedDescription) Close and reopen Project Settings to review again."
-        }
-    }
-
-    private func saveCommand() {
-        guard canSave else { return }
-        do {
-            try workflow.saveCustomCommand(for: project, command: commandDraft)
-            errorMessage = nil
-            dismiss()
-        } catch {
-            errorMessage = error.localizedDescription
-            store.report(error: error)
+            self.draft = nil
+            draftError = "\(error.localizedDescription) Close and reopen Project Settings to review again."
         }
     }
 
@@ -319,16 +240,6 @@ private struct ProjectInfoRow<Content: View>: View {
                 .frame(width: 72, alignment: .leading)
             content()
                 .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-}
-
-private struct LeadingCommandLabeledContentStyle: LabeledContentStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            configuration.label
-            configuration.content
-            Spacer(minLength: 0)
         }
     }
 }

@@ -12,8 +12,8 @@ struct LogBufferTests {
         let runID = UUID()
         let data = Data(String(repeating: "x\n", count: 100_000).utf8)
 
-        accumulator.consume(data: data, stream: .stdout, phase: .command, runID: runID, logBuffer: buffer)
-        accumulator.finish(stream: .stdout, phase: .command, runID: runID, logBuffer: buffer)
+        accumulator.consume(data: data, stream: .stdout, runID: runID, logBuffer: buffer)
+        accumulator.finish(stream: .stdout, runID: runID, logBuffer: buffer)
 
         #expect(buffer.entries.count <= LogBuffer.maximumEntries)
         #expect(buffer.entries.reduce(0) { $0 + $1.text.utf8.count } <= LogBuffer.maximumBytes)
@@ -29,7 +29,7 @@ struct LogBufferTests {
         let payload = String(repeating: "x", count: 16 * 1024)
 
         for index in 0..<200 {
-            buffer.append(runID: runID, stream: .stdout, phase: .command, text: "\(index)-\(payload)\n")
+            buffer.append(runID: runID, stream: .stdout, text: "\(index)-\(payload)\n")
         }
 
         let (snapshot, didTruncate) = buffer.snapshot()
@@ -50,8 +50,8 @@ struct LogBufferTests {
         let accumulator = RunOutputAccumulator()
         let runID = UUID()
 
-        accumulator.consume(data: Data(repeating: UInt8(ascii: "x"), count: 131_072), stream: .stderr, phase: .command, runID: runID, logBuffer: buffer)
-        accumulator.finish(stream: .stderr, phase: .command, runID: runID, logBuffer: buffer)
+        accumulator.consume(data: Data(repeating: UInt8(ascii: "x"), count: 131_072), stream: .stderr, runID: runID, logBuffer: buffer)
+        accumulator.finish(stream: .stderr, runID: runID, logBuffer: buffer)
 
         #expect(buffer.entries.reduce(0) { $0 + $1.text.utf8.count } <= LogBuffer.maximumBytes)
         #expect(buffer.entries.contains { $0.text.contains("unterminated") || $0.text.contains("truncated") })
@@ -64,14 +64,14 @@ struct LogBufferTests {
         let accumulator = RunOutputAccumulator()
         let runID = UUID()
 
-        accumulator.consume(data: Data("one\n\nprogress 1\r".utf8), stream: .stdout, phase: .command, runID: runID, logBuffer: buffer)
-        accumulator.consume(data: Data("progress 2\rfinal\n".utf8), stream: .stdout, phase: .command, runID: runID, logBuffer: buffer)
-        accumulator.consume(data: Data("err\n".utf8), stream: .stderr, phase: .command, runID: runID, logBuffer: buffer)
+        accumulator.consume(data: Data("one\n\nprogress 1\r".utf8), stream: .stdout, runID: runID, logBuffer: buffer)
+        accumulator.consume(data: Data("progress 2\rfinal\n".utf8), stream: .stdout, runID: runID, logBuffer: buffer)
+        accumulator.consume(data: Data("err\n".utf8), stream: .stderr, runID: runID, logBuffer: buffer)
         let smile = Array("🙂\n".utf8)
-        accumulator.consume(data: Data(smile.prefix(2)), stream: .stdout, phase: .command, runID: runID, logBuffer: buffer)
-        accumulator.consume(data: Data(smile.dropFirst(2)), stream: .stdout, phase: .command, runID: runID, logBuffer: buffer)
-        accumulator.finish(stream: .stdout, phase: .command, runID: runID, logBuffer: buffer)
-        accumulator.finish(stream: .stderr, phase: .command, runID: runID, logBuffer: buffer)
+        accumulator.consume(data: Data(smile.prefix(2)), stream: .stdout, runID: runID, logBuffer: buffer)
+        accumulator.consume(data: Data(smile.dropFirst(2)), stream: .stdout, runID: runID, logBuffer: buffer)
+        accumulator.finish(stream: .stdout, runID: runID, logBuffer: buffer)
+        accumulator.finish(stream: .stderr, runID: runID, logBuffer: buffer)
 
         let output = buffer.entries
         #expect(output.filter { $0.stream == .stdout }.contains { $0.text == "one\n" })

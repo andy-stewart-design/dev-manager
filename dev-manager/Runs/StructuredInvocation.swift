@@ -1,6 +1,6 @@
 import Foundation
 
-/// A literal, finite, owned launch. Not the Custom shell launcher or its readiness handshake.
+/// A literal, finite, owned launch.
 nonisolated struct StructuredInvocation: Sendable {
     let executable: URL
     let arguments: [String]

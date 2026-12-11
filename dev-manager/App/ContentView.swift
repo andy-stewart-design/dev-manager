@@ -121,9 +121,7 @@ struct ContentView: View {
                 ProjectAddSheet(folder: folder, workflow: workflow, onReselect: chooseAnotherFolder) { project in
                     selectedProjectID = project.id
                     sheet = nil
-                    if project.guidedScript != nil {
-                        workflow.requestSetup(projectID: project.id)
-                    }
+                    workflow.requestSetup(projectID: project.id)
                 }
             case .folderError(let message):
                 ProjectAddSheet(folderError: message, workflow: workflow, onReselect: chooseAnotherFolder) { _ in }

@@ -2,28 +2,27 @@ import Foundation
 import Testing
 @testable import dev_manager
 
-@Test("project folders and commands persist with stable identity")
+@Test("project folders and scripts persist with stable identity")
 @MainActor
 func projectSettingsRoundTrip() throws {
     let root = try makeTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
 
     let projectFolder = root.appendingPathComponent("sample-project", isDirectory: true)
-    try FileManager.default.createDirectory(at: projectFolder, withIntermediateDirectories: false)
+    try writePackage(at: projectFolder)
     let settingsURL = root.appendingPathComponent("settings.json")
 
     let store = ProjectStore(settingsURL: settingsURL)
-    let project = try store.addProject(folderURL: projectFolder)
-    try store.updateCommand(for: project.id, command: "npm run dev")
+    let project = try store.addProject(folderURL: projectFolder, guidedScript: "dev")
 
     let restoredStore = ProjectStore(settingsURL: settingsURL)
     #expect(restoredStore.projects.count == 1)
     #expect(restoredStore.projects[0].id == project.id)
     #expect(restoredStore.projects[0].folderPath == projectFolder.standardizedFileURL.path)
-    #expect(restoredStore.projects[0].command == "npm run dev")
+    #expect(restoredStore.projects[0].guidedScript == "dev")
 }
 
-@Test("folder and command validation rejects missing, non-directory, and blank inputs")
+@Test("folder validation rejects missing and non-directory inputs")
 @MainActor
 func projectInputValidation() throws {
     let root = try makeTemporaryDirectory()
@@ -36,25 +35,20 @@ func projectInputValidation() throws {
     try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: false)
 
     do {
-        _ = try Project(folderURL: missingURL)
+        _ = try Project.validate(folderURL: missingURL)
         Issue.record("A missing folder was accepted")
     } catch let error as ProjectValidationError {
         #expect(error == .directoryMissing(missingURL.path))
     }
 
     do {
-        _ = try Project(folderURL: fileURL)
+        _ = try Project.validate(folderURL: fileURL)
         Issue.record("A regular file was accepted as a project folder")
     } catch let error as ProjectValidationError {
         #expect(error == .notDirectory(fileURL.path))
     }
 
-    do {
-        _ = try Project(folderURL: folderURL, command: "   ")
-        Issue.record("A blank command was accepted")
-    } catch let error as ProjectValidationError {
-        #expect(error == .emptyCommand)
-    }
+    try Project.validate(folderURL: folderURL)
 }
 
 @Test("corrupt settings are retained and block destructive replacement")
@@ -67,7 +61,7 @@ func corruptSettingsAreRecoverable() throws {
     let originalBytes = Data("this is not settings".utf8)
     try originalBytes.write(to: settingsURL)
     let projectFolder = root.appendingPathComponent("project", isDirectory: true)
-    try FileManager.default.createDirectory(at: projectFolder, withIntermediateDirectories: false)
+    try writePackage(at: projectFolder)
 
     let store = ProjectStore(settingsURL: settingsURL)
     #expect(store.isReadOnly)
@@ -75,7 +69,7 @@ func corruptSettingsAreRecoverable() throws {
     #expect(store.errorMessage != nil)
 
     do {
-        _ = try store.addProject(folderURL: projectFolder)
+        _ = try store.addProject(folderURL: projectFolder, guidedScript: "dev")
         Issue.record("A corrupt settings file was replaced")
     } catch let error as ProjectStoreError {
         #expect(error == .readOnly)
@@ -90,14 +84,14 @@ func projectRemovalPersistsWithoutTouchingDisk() throws {
     defer { try? FileManager.default.removeItem(at: root) }
 
     let projectFolder = root.appendingPathComponent("project", isDirectory: true)
-    try FileManager.default.createDirectory(at: projectFolder, withIntermediateDirectories: false)
+    try writePackage(at: projectFolder)
     let projectFile = projectFolder.appendingPathComponent("keep.txt")
     let originalBytes = Data("project data".utf8)
     try originalBytes.write(to: projectFile)
     let settingsURL = root.appendingPathComponent("settings.json")
 
     let store = ProjectStore(settingsURL: settingsURL)
-    let project = try store.addProject(folderURL: projectFolder)
+    let project = try store.addProject(folderURL: projectFolder, guidedScript: "dev")
     try store.removeProject(id: project.id)
 
     #expect(store.projects.isEmpty)
@@ -115,10 +109,10 @@ func projectRemovalWriteFailureRetainsEntry() throws {
     let settingsDirectory = root.appendingPathComponent("settings", isDirectory: true)
     let settingsURL = settingsDirectory.appendingPathComponent("projects.json")
     let projectFolder = root.appendingPathComponent("project", isDirectory: true)
-    try FileManager.default.createDirectory(at: projectFolder, withIntermediateDirectories: false)
+    try writePackage(at: projectFolder)
 
     let store = ProjectStore(settingsURL: settingsURL)
-    let project = try store.addProject(folderURL: projectFolder)
+    let project = try store.addProject(folderURL: projectFolder, guidedScript: "dev")
     try FileManager.default.removeItem(at: settingsURL)
     try FileManager.default.removeItem(at: settingsDirectory)
     let preservedPathBytes = Data("keep this path".utf8)
@@ -147,10 +141,10 @@ func unknownProjectRemovalIsSafe() throws {
     defer { try? FileManager.default.removeItem(at: root) }
 
     let projectFolder = root.appendingPathComponent("project", isDirectory: true)
-    try FileManager.default.createDirectory(at: projectFolder, withIntermediateDirectories: false)
+    try writePackage(at: projectFolder)
     let settingsURL = root.appendingPathComponent("settings.json")
     let store = ProjectStore(settingsURL: settingsURL)
-    let project = try store.addProject(folderURL: projectFolder)
+    let project = try store.addProject(folderURL: projectFolder, guidedScript: "dev")
     let originalSettings = try Data(contentsOf: settingsURL)
 
     do {
@@ -175,11 +169,11 @@ func settingsWriteFailureIsVisible() throws {
     try originalBytes.write(to: parentFile)
     let settingsURL = parentFile.appendingPathComponent("settings.json")
     let projectFolder = root.appendingPathComponent("project", isDirectory: true)
-    try FileManager.default.createDirectory(at: projectFolder, withIntermediateDirectories: false)
+    try writePackage(at: projectFolder)
 
     let store = ProjectStore(settingsURL: settingsURL)
     do {
-        _ = try store.addProject(folderURL: projectFolder)
+        _ = try store.addProject(folderURL: projectFolder, guidedScript: "dev")
         Issue.record("A write failure was not reported")
     } catch let error as ProjectStoreError {
         if case .writeFailed = error {
@@ -201,43 +195,69 @@ private func makeTemporaryDirectory() throws -> URL {
     return url
 }
 
-@Test("schema 1 stays Custom; Guided keeps the saved command and does not downgrade")
+private func writePackage(at folder: URL) throws {
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try Data(#"{"scripts":{"dev":"false","start":"false"}}"#.utf8).write(to: folder.appendingPathComponent("package.json"))
+}
+
+@Test("legacy reads do not write; explicit saves emit only schema 3 fields", arguments: [1, 2])
 @MainActor
-func guidedSettingsKeepCustomCommand() throws {
+func legacySettingsRoundTrip(schemaVersion: Int) throws {
     let root = try makeTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
+    let folder = root.appendingPathComponent("project")
+    try writePackage(at: folder)
     let url = root.appendingPathComponent("settings.json")
-    let original = ProjectStore(settingsURL: url)
-    let first = try original.addProject(folderURL: root, command: "my custom command")
-    let second = try original.addProject(folderURL: root)
-    let v1 = try Data(contentsOf: url)
-    #expect(String(decoding: v1, as: UTF8.self).contains("\"schemaVersion\" : 1"))
+    let id = UUID()
+    let inertID = UUID()
+    var row: [String: Any] = ["id": id.uuidString, "folderPath": folder.path, "command": "ignored"]
+    if schemaVersion == 2 {
+        row["guidedScript"] = "dev"
+        row["guidedVersions"] = ["node": "24.2.0"]
+    }
+    let bytes = try JSONSerialization.data(withJSONObject: ["schemaVersion": schemaVersion, "projects": [
+        row, ["id": inertID.uuidString, "folderPath": folder.path, "command": "ignored too"]
+    ]])
+    try bytes.write(to: url)
     let store = ProjectStore(settingsURL: url)
-    #expect(store.projects == [first, second])
-    #expect(try Data(contentsOf: url) == v1)
+    let first = try #require(store.currentProjectForLaunch(id))
+    let inert = try #require(store.currentProjectForLaunch(inertID))
+    #expect(!store.isReadOnly)
+    #expect(first.id == id && first.folderPath == folder.path)
+    #expect(first.guidedScript == (schemaVersion == 2 ? "dev" : nil))
+    #expect(first.guidedVersions?.node?.version == (schemaVersion == 2 ? "24.2.0" : nil))
+    #expect(inert.guidedScript == nil && inert.guidedVersions == nil && inert.commandSummary == "Needs re-adding")
+    #expect(throws: ProjectStoreError.invalidFormat) { try store.selectGuidedScript("dev", for: inert.id) }
+    #expect(throws: ProjectStoreError.invalidFormat) { try store.updateGuidedVersions(.init(), for: inert.id) }
+    #expect(try Data(contentsOf: url) == bytes)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted() == ["project", "settings.json"])
 
-    try store.selectGuidedScript("dev", for: first.id)
-    let guided = ProjectStore(settingsURL: url)
-    #expect(guided.projects.first?.guidedScript == "dev")
-    #expect(guided.projects.first?.command == first.command)
-    #expect(guided.projects.first?.id == first.id)
-    #expect(guided.projects.first?.folderPath == first.folderPath)
-    #expect(guided.projects.last == second)
+    try store.removeProject(id: inertID)
+    let saved = try Data(contentsOf: url)
+    let object = try #require(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+    let rows = try #require(object["projects"] as? [[String: Any]])
+    #expect(object["schemaVersion"] as? Int == 3)
+    #expect(rows.count == 1 && rows.allSatisfy { $0["command"] == nil })
+    #expect(ProjectStore(settingsURL: url).projects == [first])
 
-    let untouched = try Data(contentsOf: url)
-    #expect(throws: ProjectStoreError.self) { try original.updateCommand(for: first.id, command: "stale write") }
-    #expect(original.projects == [first, second])
-    #expect(try Data(contentsOf: url) == untouched)
-    try guided.updateCommand(for: first.id, command: first.command)
-    #expect(ProjectStore(settingsURL: url).projects == [first, second])
-    #expect(String(decoding: try Data(contentsOf: url), as: UTF8.self).contains("\"schemaVersion\" : 2"))
+    // The prior reader allowed only schema 1 and 2 and required command on every row.
+    let oldSchema = try #require(object["schemaVersion"] as? Int)
+    #expect(![1, 2].contains(oldSchema))
+    struct OldRow: Decodable { let command: String }
+    struct OldSettings: Decodable { let projects: [OldRow] }
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(OldSettings.self, from: saved) }
+    #expect(try Data(contentsOf: url) == saved)
 }
 
 @Test("unsupported or ambiguous settings cannot be overwritten", arguments: [
-    "{\"schemaVersion\":3,\"projects\":[]}",
+    "{\"schemaVersion\":4,\"projects\":[]}",
     "{\"schemaVersion\":2,\"schemaVersion\":1,\"projects\":[]}",
     #"{"schemaVersion":1,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":"pnpm dev","guidedScript":"dev"}]}"#,
     #"{"schemaVersion":2,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":"pnpm dev","guidedScript":null}]}"#,
+    #"{"schemaVersion":2,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":12}]}"#,
+    #"{"schemaVersion":2,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":" "}]}"#,
+    #"{"schemaVersion":2,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp"}]}"#,
+    #"{"schemaVersion":3,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":"pnpm dev"}]}"#,
 ])
 @MainActor
 func invalidGuidedSettingsAreProtected(json: String) throws {
@@ -248,7 +268,7 @@ func invalidGuidedSettingsAreProtected(json: String) throws {
     try bytes.write(to: url)
     let store = ProjectStore(settingsURL: url)
     #expect(store.isReadOnly)
-    #expect(throws: ProjectStoreError.readOnly) { try store.addProject(folderURL: root) }
+    #expect(throws: ProjectStoreError.readOnly) { try store.addProject(folderURL: root, guidedScript: "dev") }
     #expect(try Data(contentsOf: url) == bytes)
 }
 
@@ -260,13 +280,14 @@ func guidedVersionsRoundTrip() throws {
     let url = root.appendingPathComponent("settings.json")
     let store = ProjectStore(settingsURL: url)
     let deferred = try GuidedVersions()
-    #expect(throws: ProjectStoreError.invalidFormat) { try store.addProject(folderURL: root, guidedVersions: deferred) }
+    try writePackage(at: root)
+    #expect(throws: ProjectStoreError.invalidFormat) { try store.addProject(folderURL: root, guidedScript: " ", guidedVersions: deferred) }
     let beforeAdd = ProjectStore(settingsURL: url)
-    let legacy = try store.addProject(folderURL: root, guidedScript: "dev")
-    let legacyBytes = try Data(contentsOf: url)
-    #expect(ProjectStore(settingsURL: url).projects == [legacy])
-    #expect(try Data(contentsOf: url) == legacyBytes)
-    let project = try store.addProject(folderURL: root, command: "custom", guidedScript: "dev", guidedVersions: deferred)
+    let withoutChoices = try store.addProject(folderURL: root, guidedScript: "dev")
+    let initialBytes = try Data(contentsOf: url)
+    #expect(ProjectStore(settingsURL: url).projects == [withoutChoices])
+    #expect(try Data(contentsOf: url) == initialBytes)
+    let project = try store.addProject(folderURL: root, guidedScript: "dev", guidedVersions: deferred)
     let addedBytes = try Data(contentsOf: url)
     #expect(throws: ProjectStoreError.self) {
         try beforeAdd.addProject(folderURL: root, guidedScript: "dev", guidedVersions: deferred)
@@ -279,21 +300,16 @@ func guidedVersionsRoundTrip() throws {
     let node = ManagedToolchain.Pin(tool: .node, version: "24.2.0")!
     let pnpm = ManagedToolchain.Pin(tool: .pnpm, version: "12.0.1")!
     #expect(throws: ProjectStoreError.invalidFormat) { try GuidedVersions(node: pnpm, pnpm: node) }
-    let exact = try GuidedVersions(node: node, pnpm: pnpm)
+    let exact = try GuidedVersions(node: node)
     try store.updateGuidedVersions(exact, for: project.id)
     try store.selectGuidedScript("start", for: project.id)
     let updated = try #require(ProjectStore(settingsURL: url).projects.last)
-    #expect(updated.id == project.id && updated.command == "custom" && updated.guidedScript == "start")
+    #expect(updated.id == project.id && updated.guidedScript == "start")
     #expect(updated.guidedVersions == exact)
     let bytes = try Data(contentsOf: url)
     #expect(throws: ProjectStoreError.self) { try other.updateGuidedVersions(exact, for: project.id) }
     #expect(other.projects.last == project && other.isReadOnly)
     #expect(try Data(contentsOf: url) == bytes)
-    try store.updateCommand(for: project.id, command: project.command)
-    let custom = try #require(ProjectStore(settingsURL: url).projects.last)
-    #expect(custom.id == project.id && custom.command == "custom")
-    #expect(custom.guidedVersions == nil && custom.guidedScript == nil)
-    #expect(throws: ProjectStoreError.invalidFormat) { try store.updateGuidedVersions(exact, for: project.id) }
 }
 
 @Test("invalid Guided version fields remain read-only", arguments: [
@@ -316,6 +332,20 @@ func invalidGuidedVersionsAreProtected(fields: String) throws {
     try bytes.write(to: url)
     let store = ProjectStore(settingsURL: url)
     #expect(store.isReadOnly)
-    #expect(throws: ProjectStoreError.readOnly) { try store.addProject(folderURL: root) }
+    #expect(throws: ProjectStoreError.readOnly) { try store.addProject(folderURL: root, guidedScript: "dev") }
+    #expect(try Data(contentsOf: url) == bytes)
+}
+
+@Test("oversized settings remain protected")
+@MainActor
+func oversizedProjectSettingsAreProtected() throws {
+    let root = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = root.appendingPathComponent("settings.json")
+    let bytes = Data(#"{"schemaVersion":3,"projects":[]}"#.utf8) + Data(repeating: 32, count: 1024 * 1024)
+    try bytes.write(to: url)
+    let store = ProjectStore(settingsURL: url)
+    #expect(store.isReadOnly)
+    #expect(throws: ProjectStoreError.readOnly) { try store.addProject(folderURL: root, guidedScript: "dev") }
     #expect(try Data(contentsOf: url) == bytes)
 }

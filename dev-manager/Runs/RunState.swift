@@ -24,28 +24,21 @@ enum RunOutputStream: String, Sendable {
     case stderr
 }
 
-enum RunOutputPhase: String, Sendable {
-    case shellInitialization = "shell"
-    case command = "command"
-}
-
 struct RunLogEntry: Identifiable, Equatable, Sendable {
     let id: UUID
     let runID: UUID
     let stream: RunOutputStream
-    let phase: RunOutputPhase
     let text: String
 
-    init(id: UUID = UUID(), runID: UUID, stream: RunOutputStream, phase: RunOutputPhase, text: String) {
+    init(id: UUID = UUID(), runID: UUID, stream: RunOutputStream, text: String) {
         self.id = id
         self.runID = runID
         self.stream = stream
-        self.phase = phase
         self.text = text
     }
 
     var label: String {
-        "\(runID.uuidString.prefix(8)) \(stream.rawValue)/\(phase.rawValue)"
+        "\(runID.uuidString.prefix(8)) \(stream.rawValue)"
     }
 }
 
@@ -84,31 +77,5 @@ struct RunState: Identifiable, Equatable, Sendable {
         case .launching, .running, .stopping: return true
         case .exited, .failed: return false
         }
-    }
-
-    static func initial(runID: UUID, processID: Int32, processGroupID: Int32) -> RunState {
-        RunState(
-            id: runID,
-            processID: processID,
-            processGroupID: processGroupID,
-            phase: .launching,
-            logs: [],
-            didTruncateLogs: false,
-            message: "Initializing zsh login/interactive environment…",
-            cleanupError: nil
-        )
-    }
-
-    static func pending(runID: UUID, message: String?) -> RunState {
-        RunState(
-            id: runID,
-            processID: nil,
-            processGroupID: nil,
-            phase: .launching,
-            logs: [],
-            didTruncateLogs: false,
-            message: message,
-            cleanupError: nil
-        )
     }
 }

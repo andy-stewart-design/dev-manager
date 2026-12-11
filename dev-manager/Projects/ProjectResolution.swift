@@ -299,7 +299,7 @@ nonisolated struct ProjectResolution: Sendable {
 
     private static func savedChoiceProblem(_ pin: Pin, sources: [Declaration], reason: String) -> ProjectMetadata.Diagnostic {
         let evidence = sources.isEmpty ? "" : " (\(describe(sources)))"
-        return problem("Saved \(pin.name) does not satisfy \(reason)\(evidence). Review tool versions in Project Settings or use Custom.")
+        return problem("Saved \(pin.name) does not satisfy \(reason)\(evidence). Review tool versions in Project Settings.")
     }
 
     private static func parse(_ declaration: Declaration) throws -> ProjectVersionRange {

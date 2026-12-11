@@ -9,7 +9,6 @@ struct ProjectAddSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: ProjectWorkflow.Draft?
     @State private var script: String?
-    @State private var command = Project.defaultCommand
     @State private var errorMessage: String?
     @State private var versionError: String?
     private let horizontalInset: CGFloat = 16
@@ -23,11 +22,7 @@ struct ProjectAddSheet: View {
         script.flatMap { scripts.contains($0) ? $0 : nil }
     }
 
-    private var canAdd: Bool {
-        guard draft != nil, errorMessage == nil else { return false }
-        if !scripts.isEmpty { return guidedScript != nil }
-        return !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
+    private var canAdd: Bool { guidedScript != nil && errorMessage == nil && versionError == nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -40,9 +35,7 @@ struct ProjectAddSheet: View {
                     LabeledContent("Folder", value: folder.path).textSelection(.enabled)
                 }
                 if let draft {
-                    if scripts.isEmpty {
-                        TextField("Primary command", text: $command)
-                    } else {
+                    if !scripts.isEmpty {
                         Picker("Primary command", selection: $script) {
                             if script == nil { Text("Choose a script").tag(nil as String?) }
                             ForEach(scripts, id: \.self) { Text($0).tag(Optional($0)) }
@@ -103,11 +96,9 @@ struct ProjectAddSheet: View {
     }
 
     private func save() {
-        guard canAdd, let draft else { return }
+        guard canAdd, let draft, let guidedScript else { return }
         do {
-            let guidedScript = self.guidedScript
-            let project = try workflow.save(draft, command: guidedScript == nil ? command : Project.defaultCommand,
-                                            guidedScript: guidedScript)
+            let project = try workflow.save(draft, guidedScript: guidedScript)
             onAdd(project)
         } catch {
             errorMessage = error.localizedDescription

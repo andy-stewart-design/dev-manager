@@ -4,9 +4,9 @@ import Foundation
 
 @MainActor
 final class ProjectStore: ObservableObject {
-    static let schemaVersion = 2
+    static let schemaVersion = 3
     private var loadedBytes: Data?
-    private var loadedVersion = 1
+    private static let settingsByteLimit = 1024 * 1024
 
     @Published private(set) var projects: [Project] = []
     @Published private(set) var errorMessage: String?
@@ -31,17 +31,14 @@ final class ProjectStore: ObservableObject {
             .appendingPathComponent("projects.json", isDirectory: false)
     }
 
-    func addProject(folderURL: URL, command: String = Project.defaultCommand, guidedScript: String? = nil,
-                    guidedVersions: GuidedVersions? = nil) throws -> Project {
-        guard !isReadOnly else {
-            throw ProjectStoreError.readOnly
-        }
-
-        if let guidedScript, !ManagedToolchain.supportsScriptName(guidedScript) { throw ProjectStoreError.invalidFormat }
-        guard guidedVersions == nil || guidedScript != nil else { throw ProjectStoreError.invalidFormat }
-        var project = try Project(folderURL: folderURL, command: command)
-        project.guidedScript = guidedScript
-        project.guidedVersions = guidedVersions
+    func addProject(folderURL: URL, guidedScript: String, guidedVersions: GuidedVersions? = nil) throws -> Project {
+        guard !isReadOnly else { throw ProjectStoreError.readOnly }
+        try Project.validate(folderURL: folderURL)
+        let folder = folderURL.standardizedFileURL
+        let resolution = ProjectResolution.resolve(ProjectMetadataReader.inspect(folder), using: .init(),
+                                                   preferences: guidedVersions, policy: .exactOnly)
+        guard resolution.command(for: guidedScript) != nil else { throw ProjectStoreError.invalidFormat }
+        let project = Project(id: UUID(), folderPath: folder.path, guidedScript: guidedScript, guidedVersions: guidedVersions)
         var updatedProjects = projects
         updatedProjects.append(project)
         try save(updatedProjects)
@@ -50,29 +47,11 @@ final class ProjectStore: ObservableObject {
         return project
     }
 
-    func updateCommand(for projectID: UUID, command: String) throws {
-        guard !isReadOnly else {
-            throw ProjectStoreError.readOnly
-        }
-        try Project.validateCommand(command)
-        guard let index = projects.firstIndex(where: { $0.id == projectID }) else {
-            throw ProjectStoreError.projectNotFound
-        }
-
-        var updatedProjects = projects
-        updatedProjects[index].command = command
-        updatedProjects[index].guidedScript = nil
-        updatedProjects[index].guidedVersions = nil
-        try save(updatedProjects)
-        projects = updatedProjects
-        errorMessage = nil
-    }
-
     func selectGuidedScript(_ script: String, for projectID: UUID, guidedVersions: GuidedVersions? = nil) throws {
         try updateGuidedProject(projectID, script: script, versions: guidedVersions)
     }
 
-    /// Update only the choices, preserving the selected script and Custom command.
+    /// Update only the choices, preserving the selected script.
     func updateGuidedVersions(_ versions: GuidedVersions, for projectID: UUID) throws {
         try updateGuidedProject(projectID, script: nil, versions: versions)
     }
@@ -82,8 +61,9 @@ final class ProjectStore: ObservableObject {
         guard let index = projects.firstIndex(where: { $0.id == projectID }) else {
             throw ProjectStoreError.projectNotFound
         }
-        guard let script = script ?? projects[index].guidedScript,
-              ManagedToolchain.supportsScriptName(script) else { throw ProjectStoreError.invalidFormat }
+        guard let previousScript = projects[index].guidedScript else { throw ProjectStoreError.invalidFormat }
+        let script = script ?? previousScript
+        guard ManagedToolchain.supportsScriptName(script) else { throw ProjectStoreError.invalidFormat }
         var updated = projects
         updated[index].guidedScript = script
         if let versions { updated[index].guidedVersions = versions }
@@ -108,8 +88,13 @@ final class ProjectStore: ObservableObject {
     }
 
     func currentProjectForLaunch(_ id: UUID) -> Project? {
-        guard !isReadOnly, (try? settingsBytes()) == loadedBytes else { return nil }
-        return projects.first { $0.id == id }
+        guard !isReadOnly else { return nil }
+        do {
+            guard try settingsBytes() == loadedBytes else { return nil }
+            return projects.first { $0.id == id }
+        } catch {
+            return nil
+        }
     }
 
     func report(error: Error) {
@@ -125,7 +110,7 @@ final class ProjectStore: ObservableObject {
             guard let data = try settingsBytes() else { return }
             guard !data.contains(0), String(data: data, encoding: .utf8) != nil else { throw ProjectStoreError.invalidFormat }
             let settings = try JSONDecoder().decode(Settings.self, from: data)
-            guard [1, Self.schemaVersion].contains(settings.schemaVersion) else {
+            guard [1, 2, Self.schemaVersion].contains(settings.schemaVersion) else {
                 throw ProjectStoreError.unsupportedSchema(settings.schemaVersion)
             }
             try ProjectMetadataReader.rejectDuplicateKeys(in: data, source: settingsURL.path)
@@ -134,9 +119,16 @@ final class ProjectStore: ObservableObject {
                   let rows = object["projects"] as? [[String: Any]],
                   Set(settings.projects.map(\.id)).count == rows.count else { throw ProjectStoreError.invalidFormat }
             for (row, project) in zip(rows, settings.projects) {
-                var keys: Set<String> = ["id", "folderPath", "command"]
+                var keys: Set<String> = ["id", "folderPath"]
+                if settings.schemaVersion < Self.schemaVersion {
+                    guard let command = row["command"] as? String, !command.contains("\0"),
+                          !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw ProjectStoreError.invalidFormat
+                    }
+                    keys.insert("command")
+                }
                 if let script = project.guidedScript {
-                    guard settings.schemaVersion == Self.schemaVersion,
+                    guard settings.schemaVersion >= 2,
                           ManagedToolchain.supportsScriptName(script) else { throw ProjectStoreError.invalidFormat }
                     keys.insert("guidedScript")
                 }
@@ -148,11 +140,10 @@ final class ProjectStore: ObservableObject {
                     keys.insert("guidedVersions")
                 }
                 guard Set(row.keys) == keys, project.folderPath.hasPrefix("/"),
-                      !project.folderPath.contains("\0"), !project.command.contains("\0") else {
+                      !project.folderPath.contains("\0") else {
                     throw ProjectStoreError.invalidFormat
                 }
             }
-            loadedVersion = settings.schemaVersion
             loadedBytes = data
             projects = settings.projects
         } catch {
@@ -162,22 +153,27 @@ final class ProjectStore: ObservableObject {
     }
 
     private func settingsBytes() throws -> Data? {
-        var info = stat()
-        guard lstat(settingsURL.path, &info) == 0 else {
+        let fd = open(settingsURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
             if errno == ENOENT || errno == ENOTDIR { return nil }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        guard info.st_mode & S_IFMT == S_IFREG else { throw ProjectStoreError.invalidFormat }
-        return try Data(contentsOf: settingsURL)
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size <= Self.settingsByteLimit else { throw ProjectStoreError.invalidFormat }
+        let data = try file.read(upToCount: Self.settingsByteLimit + 1) ?? Data()
+        guard data.count <= Self.settingsByteLimit else { throw ProjectStoreError.invalidFormat }
+        return data
     }
 
     private func save(_ projects: [Project]) throws {
         do {
-            let version = projects.contains { $0.guidedScript != nil } ? Self.schemaVersion : loadedVersion
-            let settings = Settings(schemaVersion: version, projects: projects)
+            let settings = Settings(schemaVersion: Self.schemaVersion, projects: projects)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(settings)
+            guard data.count <= Self.settingsByteLimit else { throw ProjectStoreError.invalidFormat }
             try FileManager.default.createDirectory(
                 at: settingsURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
@@ -187,7 +183,6 @@ final class ProjectStore: ObservableObject {
                 throw ProjectStoreError.changedOnDisk
             }
             try data.write(to: settingsURL, options: .atomic)
-            loadedVersion = version
             loadedBytes = data
         } catch {
             let storeError = ProjectStoreError.writeFailed(underlying: error)

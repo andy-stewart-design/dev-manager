@@ -2,7 +2,7 @@
 
 ## Build sequence
 
-Verify the existing Custom and Development Setup paths, then wire private mise into normal Development Setup and prove provisioning and exact tool invocation before removing legacy code. Build Guided on the normal setup screen and production provider, keeping Custom available throughout. Verify the complete app after composition.
+Build on the verified private provider and managed project workflow, remove the superseded arbitrary-command paths in Step 4.3, then verify the complete app. Steps 1.1–4.2 (including completed follow-ups) and their evidence remain as historical records; their Custom and adoption promises are superseded for rollout by the current spec and Step 4.3.
 
 1. [Establish the baseline](#phase-1--establish-the-baseline)
 2. [Prove mise and switch Development Setup](#phase-2--prove-mise-and-switch-development-setup)
@@ -231,9 +231,25 @@ Evidence location: [evidence/step-4.2.md](evidence/step-4.2.md)
 
 - [x] Check only the selected reopened Guided project once per session via the offline requirements flow, joining startup inventory warm if in progress. Show the last launched, settled dependency install result and date in the existing Dependencies icon/Info when no live state takes precedence. Verify with the existing local workflow and operation fixtures; no live work or Phase 5 checks.
 
+### Step 4.3 — Remove arbitrary-command projects and protect legacy registrations
+
+Requirements / acceptance: R1–R9, R11; AC1–AC17, AC20 where affected by the removal. Step 5 retains full composed acceptance.
+
+**Do**
+
+- [x] Remove the Custom fallback, command editor, mode controls and shell project launcher, including obsolete consumers and tests. Keep a single primary declared script and versions in Add/Settings; reject unsupported new folders with a clear reason, but keep compatible missing tools on the existing exact approval path.
+- [x] Read schema 1/2 without rewriting, preserving identity/path and usable Guided selections and preferences. Keep scriptless registrations inert with short remove/re-add guidance and no migration or auto-adoption. On explicit save write schema 3 atomically without obsolete commands; verify older readers reject it safely and unreadable files stay untouched. Removing a registration must not change or delete the repository or tools.
+- [x] Preserve direct managed launch and existing operation ownership (streaming, cwd, EOF, Stop, quit, old journal recovery and scope conflicts), all setup and dependency consent, exact version behavior and unchanged Terminal. Update user-facing documentation to match the new contract.
+
+**Done when**
+
+- [x] Run focused local workflow, launch/ownership and storage regressions with existing fixtures (use the whole test target for free-function store tests). Cover unsupported Add, compatible missing tools, retained Guided intent and inert legacy rows without side effects, protected files and schema saves, and two managed workspace members with alias conflicts. Check affected Debug and Release wiring with isolated builds. Record results and limits; no live work in this step.
+
+Evidence location: [evidence/step-4.3.md](evidence/step-4.3.md)
+
 ## Phase 5 — Verify the complete app
 
-**Do:** Verify the complete, production-composed app as the single rollout candidate. Normal setup wiring and legacy cleanup are already complete from Steps 2.3 and 2.5.
+**Do:** Verify the complete, production-composed app as the single rollout candidate. Start after Step 4.3 passes. Normal setup wiring and setup cleanup are already complete from Steps 2.3 and 2.5.
 
 **Don't:** Switch setup screens again, remove user files, installed tools, legacy profile blocks, fixture files or historical docs, or publish or deploy.
 
@@ -245,7 +261,7 @@ Requirements / acceptance: R1–R11; full deterministic regression after composi
 
 **Do**
 
-- [ ] Verify the composed production routes for Guided, provider/tool and dependency approval, ownership and quit, and independent Custom. Rerun Step 2.5 setup presentation/operation and Custom parity checks against the full app; confirm tool readiness remains separate from dependency status and no legacy file migration or removal is invoked. Review README for accurate Guided, Custom and separate approval instructions.
+- [ ] Verify managed project routes, provider/tool and dependency approval, ownership and quit, unsupported Add and inert legacy registrations. Rerun unaffected Step 2.5 setup presentation/operation checks and Step 4.3 regressions against the full app; confirm tool readiness remains separate from dependency status and no legacy files are migrated or removed. Review README for accurate supported-project, remove/re-add and separate approval instructions.
 **Done when**
 
 - [ ] `xb test`, `xb build`, and `CONFIGURATION=Release xb build` pass with intended deterministic coverage. Record full app regression and both build results before Step 5.2.
@@ -259,8 +275,8 @@ Requirements / acceptance: R1–R11; composed live acceptance, not a substitute 
 **Do**
 
 - [ ] Obtain separate supported disposable-host approval/access for running the production-composed Release app, clean and populated state fixtures, approved downloads/installs, quit/interruption, network control and any required installer/auth access. Use normal app entry points rather than injected services; record app revision, artifact identity and host. Exercise the current Development Setup from clean state without private mise, CLT or Homebrew: opening without clicking **Install** does not fetch; clicking **Install** installs only mise; reopening shows verified Ready without refetch. Check cancellation/interruption (including quit and relaunch), checksum rejection and reconciliation without automatic repair or false Ready. Compare preserved setup flows against Step 1.1 and confirm no shell action remains.
-- [ ] Through the normal UI exercise AC8 with real registered projects (same Node for pnpm A → B → quit/relaunch offline → A, child paths/versions and cwd, online/offline missing pins without fetch or fallback, bundled and working exact nonbundled npm, unavailable npm without substitution, and pnpm switch/runtime-request configs, including with network available to confirm protections). Use observable request/process/store results; record official source and built-in verification observations and limits without inferring universal independent checksums. Compare Terminal/profile, legacy tools and Custom before/after; confirm provider/tool setup ignores competing configs/hooks and touches only app state. No skipped AC8 case qualifies; no separate verifier is required.
-- [ ] Walk add/detection and Guided vs Custom fixtures from Phase 3, including metadata diagnostics, visible resolution sources, workspace vs unrelated ancestors, schema-1/adoption and protected settings. Exercise exact tool approval, reuse, stale/partial/cancel recovery and workspace alias conflicts including a running Custom member. Walk Run without dependencies, Run/Stop/quit/logs and changed command on next run, then separate dependency consent for the four commands, locked failure, finite lifecycle and cleanup from Phase 4. Use disposable projects and observed process/request/file results; distinguish app actions from approved script effects.
+- [ ] Through the normal UI exercise AC8 with real registered projects (same Node for pnpm A → B → quit/relaunch offline → A, child paths/versions and cwd, online/offline missing pins without fetch or fallback, bundled and working exact nonbundled npm, unavailable npm without substitution, and pnpm switch/runtime-request configs, including with network available to confirm protections). Use observable request/process/store results; record official source and built-in verification observations and limits without inferring universal independent checksums. Compare Terminal/profile, legacy tools and repository files before/after; confirm provider/tool setup ignores competing configs/hooks and touches only app state. No skipped AC8 case qualifies; no separate verifier is required.
+- [ ] Walk Add/detection with supported and rejected folders, visible resolution sources, workspace vs unrelated ancestors, retained Guided choices, inert schema-1/2 registrations, protected settings and explicit schema-3 saves. Verify remove/re-add guidance and no folder or tool changes on removal. Exercise exact tool approval, reuse, stale/partial/cancel recovery and workspace alias conflicts with retained and newly added managed workspace members. Walk Run without dependencies, Run/Stop/quit/logs and changed script on next run, then separate dependency consent for the four commands, locked failure, finite lifecycle and cleanup from Phase 4. Use disposable projects and observed process/request/file results; distinguish app actions from approved script effects.
 **Done when**
 
 - [ ] Actual observations cover the AC index below, including no unexpected fetch, execution, profile or project mutation and no false cleanup/readiness claims. Report missing access, inability to prove no hidden work or any failed criterion as a rollout blocker, not a deterministic substitute.
@@ -274,20 +290,20 @@ Each row names the focused owner evidence; [Step 5.2](evidence/step-5.2.md) adds
 | Acceptance | Requirement | Focused owner evidence |
 | --- | --- | --- |
 | AC1 | R1 | [3.1 read-only inspection](evidence/step-3.1.md), [3.3 add action](evidence/step-3.3.md) |
-| AC2 | R1 | [3.1 diagnostics and non-Git](evidence/step-3.1.md), [3.3 Custom add route](evidence/step-3.3.md) |
+| AC2 | R1 | [3.1 diagnostics and non-Git](evidence/step-3.1.md), [4.3 rejected unsupported Add](evidence/step-4.3.md) |
 | AC3 | R2 | [3.1 declared scripts](evidence/step-3.1.md), [3.2 literal launch](evidence/step-3.2.md), [3.3 suggestions](evidence/step-3.3.md) |
 | AC4 | R2 | [2.2 inventory and policy inputs](evidence/step-2.2.md), [3.1 resolution](evidence/step-3.1.md), [3.3 visible sources](evidence/step-3.3.md) |
 | AC5 | R2 | [3.1 conflicts and unsupported inputs](evidence/step-3.1.md), [3.3 attention/warnings](evidence/step-3.3.md) |
 | AC6 | R2 | [3.1 membership/provenance](evidence/step-3.1.md), [3.2 registered cwd](evidence/step-3.2.md) |
 | AC7 | R3 | [2.3 authorization and shared store](evidence/step-2.3.md), [3.3 missing tools, routing and reuse](evidence/step-3.3.md) |
 | AC8 | R4 | [2.2 offline and structured seams](evidence/step-2.2.md), [2.4 accepted early feasibility](evidence/step-2.4.md), [3.2 managed dispatch](evidence/step-3.2.md) |
-| AC9 | R8 | [3.2 schema and protected files](evidence/step-3.2.md), [3.3 explicit adoption and retained command](evidence/step-3.3.md) |
-| AC10 | R5 | [3.2 Guided/Custom run lifecycle](evidence/step-3.2.md), [4.2 composed quit](evidence/step-4.2.md) |
+| AC9 | R8 | [3.2 schema and protected files](evidence/step-3.2.md), [4.3 inert legacy, schema 3 and retained Guided choices](evidence/step-4.3.md) |
+| AC10 | R5 | [3.2 managed run lifecycle](evidence/step-3.2.md), [4.2 composed quit](evidence/step-4.2.md), [4.3 direct launch and legacy journal recovery](evidence/step-4.3.md) |
 | AC11 | R6 | [3.2 Run without installs](evidence/step-3.2.md), [4.1 separate operation](evidence/step-4.1.md) |
 | AC12 | R6 | [4.1 command matrix](evidence/step-4.1.md), [4.2 disclosure and approval](evidence/step-4.2.md) |
 | AC13 | R6 | [4.1 finite lifecycle](evidence/step-4.1.md), [4.2 output and outcome](evidence/step-4.2.md) |
 | AC14 | R7 | [3.3 stale tool approval/completion](evidence/step-3.3.md), [4.2 stale install and run interactions](evidence/step-4.2.md) |
-| AC15 | R9 | [2.3 store ownership](evidence/step-2.3.md), [3.2 run leases](evidence/step-3.2.md), [4.2 composed conflicts and quit](evidence/step-4.2.md) |
+| AC15 | R9 | [2.3 store ownership](evidence/step-2.3.md), [3.2 run leases](evidence/step-3.2.md), [4.2 composed conflicts and quit](evidence/step-4.2.md), [4.3 managed workspace conflicts](evidence/step-4.3.md) |
 | AC16 | R1 | [3.1 bounded read and symlink fixtures](evidence/step-3.1.md) |
 | AC17 | R7 | [2.3 partial transactions](evidence/step-2.3.md), [3.3 reinspection and renewed approval](evidence/step-3.3.md) |
 | AC18 | R10 | [2.3 consent/presentation](evidence/step-2.3.md), [2.4 user-reported mise install](evidence/step-2.4.md), [2.5 normal setup parity](evidence/step-2.5.md) |
@@ -297,5 +313,5 @@ Each row names the focused owner evidence; [Step 5.2](evidence/step-5.2.md) adds
 ## Rollback and recovery
 
 - If the supply/isolation gate fails, stop before legacy cleanup and Phase 3; revert the normal setup wiring and its private provider changes together if needed. On partial provider/tool acquisition, reconcile recorded ownership and actual verified inventory first. Keep verified usable copies; isolate unverified staging and block conflicting work while ownership is uncertain. No automatic repair, uninstall or legacy shell changes; retry only under fresh approval.
-- Keep the project schema, readers, writers and consumers together. Confirm downgrade compatibility or a separately reviewed data recovery path before rollout; do not overwrite protected settings or discard Guided selection by blindly reverting a reader/writer. Switching back to Custom retains the saved command.
+- Keep the project schema, readers, writers and consumers together. Confirm downgrade compatibility or a separately reviewed data recovery path before rollout; do not overwrite protected settings or discard Guided selection by blindly reverting a reader/writer. Older readers reject schema 3 safely; recovery must not rely on restoring discarded commands or automatically converting registrations.
 - Cancel dependency work through owned cleanup, report residual workspace state and reinspect before another approved attempt. Lifecycle scripts and shared dependency changes are not reversible by the app. If reverting the Step 2.3 setup replacement or Step 2.5 cleanup, keep its wiring/tests/docs together and account for dependent Guided consumers if already composed; do not leave a broken setup route or Guided references to a removed provider. Do not use rollback as a reason to delete the user's tools, profiles, legacy blocks or fixture files/directories.
