@@ -1,0 +1,81 @@
+# Implement user-selected project tools
+
+[Product spec](spec.md) · **Step 1 investigated · install scope decision pending** · Baseline: `mise-project-management` at `a0f2f62`
+
+The first milestone is a project that **still starts with the user's chosen tools after a branch switch**. The second is a nested package that **installs dependencies without Dev Manager understanding the workspace**. Ship them together, but review them separately.
+
+Keep the four boundaries already in place: `ManagedToolchain` talks to mise, `ManagedExecutionEnvironment` builds invocations, `VerifiedProject` binds actions to the displayed selection, and `WorkspaceOperations` owns conflicts and recovery. Change what goes through those boundaries. Don't build a second execution path.
+
+## 1. Establish what we can delegate
+
+[Step 1 results and reproduction notes](step-1-findings.md) · Checks complete. The install boundary is not resolved.
+
+Do this before committing to the UI or deleting install safeguards. Use disposable checkouts, an isolated app store and the pinned mise release. Record the actual versions, commands, working folders and observed effects. Don't use a developer's global tools as evidence that the app-managed path works.
+
+- [x] **Version lookup.** Exercise Node LTS, a numeric Node selector such as `22`, latest supported stable pnpm, and exact Node, npm and pnpm releases. Establish which documented provider calls work in the private context, online and offline. Accept only plain exact results from official backends. If a selector isn't supported, ask for an exact release; don't implement a range resolver.
+- [x] **Tool identity.** Try an explicit manager choice contrary to `packageManager` and a Node version outside `engines`. Check both pnpm majors currently supported, bundled npm and standalone npm. Observe the actual tools used by the command, a nested script and an install hook. Distinguish a normal refusal by the manager from an unwanted tool switch, download or config-driven execution during a probe.
+- [x] **Install scope.** From a nested package, exercise standard installs with the existing private environment and only the controls needed for safe invocation. Include an ordinary monorepo, a Git worktree, a standalone non-Git package, a nested checkout inside a parent workspace, a project `.npmrc`, and configuration that redirects installation. Observe which roots and files the manager uses. Include ordinary pnpm build settings alongside redirect cases.
+
+**Open decision before step 5:** both managers crossed a nested Git boundary. Both pnpm majors followed external workspace links and redirected writes. Decide whether to allow an app-wide reservation for uncertain workspaces or keep those installs unavailable. Do not treat the checkout as a proven write boundary. Prefer documented invocation controls and bounded checks for relevant files. Do not use an install, dry run, repo hook or config-loading project command as a discovery probe. A Git marker is not proof of containment. If a case can't be distinguished safely, disable Install for that case and explain why. If that would exclude ordinary monorepos or normal pnpm settings, bring the evidence back for a product decision before replacing the current behavior. Steps 2–4 can proceed independently of that decision.
+
+## 2. Give a saved selection a complete meaning
+
+**Change:** `Projects/Project.swift`, `ProjectStore.swift`, `ProjectWorkflow.swift` and their storage tests.
+
+- [ ] Replace the optional Node/pnpm preferences with one per-registration selection. Represent Node as exact or a pending supported request; represent the manager as bundled npm, exact standalone npm, or pnpm with an exact or pending version. Reuse the existing typed pins. Bundled npm follows Node; never persist its observed version as an independent npm choice.
+- [ ] Distinguish an **unconfirmed legacy field** from an **explicit pending request**. An old empty preferences object does not mean the user chose LTS or npm. Preserve the parts actually saved, including a saved pnpm pin's manager family. Do not infer the rest on load.
+- [ ] Add a schema 4 reader and atomic writer. Read schemas 1–3 without rewriting. Keep IDs, paths, scripts, partial choices and inert command-only rows intact, including when another project is saved. Preserve the existing protections for invalid, unsupported and externally changed settings. Never persist readiness, review tokens or executable paths.
+- [ ] Keep new writes behind the completed selection flow in step 3. Prove round trips and rejection by the previous reader using copies of settings, not a live profile. Keep a pre-upgrade copy for local rollout testing; never downgrade by discarding choices.
+
+**Exit:** a saved exact choice has the same meaning with no repository present, no network and an empty tool store. A pending choice survives cancellation. Nothing silently fills a legacy gap.
+
+## 3. Replace compatibility resolution with suggestions and choice
+
+**Change:** `ProjectMetadata.swift`, `ProjectResolution.swift`, `ProjectWorkflow.swift`, the Add/Settings sheets, `ProjectVersionRows.swift` and `ProjectRequirementsBanner.swift`.
+
+- [ ] Separate the required selected manifest and usable scripts from optional hints. Read hints from the selected folder first, then the enclosing checkout root only for a missing hint. Share the physical checkout lookup with step 5. Keep bounded reads, safe paths, literal script arguments and diagnostics for invalid required inputs. An unusable optional hint must not reject a valid package.
+- [ ] Replace `ProjectResolution` with a small suggestion function. Return a proposed value, source and any ambiguity for each field. Use the [spec's precedence rules](spec.md#suggestions-not-requirements). Treat lockfiles and `pnpm-workspace.yaml` as presence markers only. Display `engines` as text. Don't intersect constraints, filter installed choices against them, or manufacture a fallback from unsupported manager evidence.
+- [ ] Use one draft and one set of controls for Add and Settings. Offer installed versions, **Bundled with Node** for npm and a way to enter a plain exact official version without needing it installed. Validate the version's shape and supported invocation capability, not project compatibility. Keep the current choice visible beside a different suggestion. Allow changes even for exact declarations and single-item inventories.
+- [ ] Keep preview cache-only. **Save** persists without setup. **Add & Set Up** saves and selects first. Only explicit setup or lookup may resolve a pending request. Never pass raw repository text to mise. Show the exact result even if already installed: use **Use versions** when nothing is missing, or let **Install tools** confirm the displayed choices and authorize only the missing set. Cancellation before confirmation leaves the pending choice intact.
+- [ ] On confirmation, recheck the registration and proposed operation, save the confirmed choices atomically, and bind queued work to the resulting saved selection. A failed save dispatches nothing. A failed or cancelled install leaves confirmed choices selected and missing tools visible. Keep private mise setup, tool installation and dependency installation separately authorized.
+
+**Review steps 2–4 as one functional change.** Don't ship a picker whose choices the old launch path can veto. Until step 5, keep the old install-only checks isolated from Add, tool setup and Start; if they can't safely handle a selection, refuse Install rather than execute a different command.
+
+## 4. Make Ready and Start consume the saved choice
+
+**Change:** `VerifiedProject.swift`, `ProjectWorkflow.swift`, `ManagedStoreOperations.swift`, `ManagedToolchain.swift`, `ProcessSupervisor.swift` and `ProjectDetailView.swift`.
+
+- [ ] Run all tool probes in the private context. Reproduce the [warm-cache pnpm case](step-1-findings.md#start-can-install-from-cache-even-when-offline). Verify protections in both the direct and nested manager commands across supported releases, including workspace scripts. A probe or Start that installs configuration dependencies or creates a lockfile fails this check, even offline.
+- [ ] Remove the second call to repository resolution in `VerifiedProject`. Verify the exact saved pair offline using the existing inventory, containment, executable and effective-version checks. Use the same result for display, Start and dependency review. Opening a project never resolves a pending choice remotely or modifies settings.
+- [ ] Separate tool readiness from script availability. If the selected script disappears, keep the tool selection, disable Start and link to Settings. Do not pick another script. A project-tool refusal belongs in Output; an inability to enforce the selected toolchain belongs in the app's status.
+- [ ] Replace whole-metadata equality in `ProjectSnapshot.validate` and workflow checks with comparisons of the facts each action depends on. Keep the registration, physical target, saved choice and relevant ownership checks. For Start include the selected script name and body and verified pair. For Install use the separate review facts in step 5. A hint-only edit must not cancel work or make a verified choice disappear.
+- [ ] Preserve the final check immediately before launch, after queue waits and before publishing results. A material change stops the pending operation, refreshes the display and requires a new action. Do not restart a live process. Keep nested tool selection, streaming output, site discovery, Stop and Quit unchanged.
+
+**Exit:** reverse the old assumption in `ProjectOperationLifecycleTests` that changing `.node-version` must switch the displayed Node. Prove instead that a saved override survives that edit and relaunch. Keep the changed-bundled-npm rejection. Also exercise changed script bodies, missing scripts, replaced directories, stale completions and missing tools. Remove `ProjectVersionRange.swift` and its compatibility-only callers and tests once the last consumer is gone.
+
+## 5. Replace workspace interpretation and lockfile policy together
+
+**Change:** `WorkspaceLease.swift`, `WorkspaceOperations.swift`, `ProjectMetadata.swift`, `DependencyInstall.swift`, `ManagedToolchain.swift`, `ManagedExecutionEnvironment.swift` and `DependencyInstallView.swift`.
+
+- [ ] Resolve the [install scope decision](step-1-findings.md#decision-needed-before-step-5) and update the spec if the promise changes. Do not replace existing checks until the agreed boundary can be enforced. Keep the registered working folder separate from the physical reservation. For installs reserve the enclosing checkout, or the selected folder for a proven standalone package. Recognize `.git` directories and worktree files without loading Git configuration. Keep alias, ancestry and target-replacement checks. Never infer membership from file patterns.
+- [ ] Have `WorkspaceOperations` compare the proposed reservation with pending, active and recovered claims in both directions. An install must conflict with an existing sibling run or setup, and vice versa. Preserve existing overlap protections and readable recovery records. Keep unrelated checkouts usable for checkout-scoped installs. Use the same registry for any approved broader scope.
+- [ ] Generate one standard `install` operation per manager. Remove the `locked` input, `npm ci`, forced frozen/unfrozen flags, lockfile selection and fallback logic. Preserve the verified execution environment, project `.npmrc` restriction and proven startup safeguards. Use the same literal invocation for disclosure and dispatch.
+- [ ] Replace the member and lockfile inventory in dependency review with the exact command, tool identities, working folder, reservation and safety-relevant inputs. Keep single-use approval, revalidation after preparation and the final directory identity check. Disclose possible lockfile changes, shared effects, script privileges and cancellation limits. A normal manager-written lockfile is not an invalidation.
+- [ ] Remove the YAML reader, workspace glob matcher, member walk, lockfile stamps and special handling for an expected new lockfile. Keep the checks needed for unsafe overrides, changed targets and executable replacement. Keep finite execution, output, cancellation, history and recovery. If scope cannot be established, show the reason on **Install**, not as a global project failure.
+
+**Exit:** run the same nested package with and without a lockfile and with recursive globs, exclusions and ordinary build settings. The working folder and selected command stay the same. Verify sibling conflicts through aliases, unrelated work continuing, changed scope invalidating approval and no retry after failure.
+
+## 6. Remove obsolete behavior and verify the release
+
+- [ ] Review remaining uses of `requirements`, `compatible`, `workspace`, `frozen` and `lockfile` in product code, tests and UI copy. Remove dead paths and tests that enforce the old policy. Keep protections for untrusted inputs, unavailable tools, stale approvals, settings and process ownership. Update `README.md` with the new choices, the meaning of Ready and a clear warning that installs can update lockfiles.
+- [ ] Run focused suites with each change. Before rollout run the full `dev-manager` test scheme and Debug and Release builds using isolated derived data. Record any intermittent failures separately; a passing retry isn't an explanation.
+- [ ] Walk all [eight acceptance scenarios](spec.md#acceptance-before-rollout) in the normal Release app on a supported Mac. Use real private tools, a fresh profile and copies of older settings. Compare displayed selections with child paths and versions, approved commands with actual working directories, and checkout changes before and after each operation. Include offline relaunch, cancellation, Quit and restart recovery.
+- [ ] Record results by scenario, including manager versions and any intentionally blocked cases. Keep personal paths, credentials and raw project output out of committed evidence. Don't mark a case passed based only on a mocked launch or a successful build.
+
+| Release evidence                                       | Spec scenarios |
+| ------------------------------------------------------ | -------------- |
+| Saved overrides, setup consent and older registrations | 1, 2, 8        |
+| Actual tool identity and stale-operation handling      | 3, 7           |
+| Monorepos, standard installs and uncertain boundaries  | 4, 5, 6        |
+
+**Stop rollout** if a tool can silently switch or download on Start, a reviewed operation can run against a changed target, an install can exceed its disclosed manager scope without detection, or a settings upgrade loses existing intent. Fix the affected path or keep it unavailable. Never recover by weakening verification, overwriting settings or discarding an unresolved ownership record.
