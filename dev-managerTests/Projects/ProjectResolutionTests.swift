@@ -110,6 +110,32 @@ struct ProjectResolutionTests {
         #expect(deferred.deferred.first?.matches(newer) == true)
     }
 
+    @Test func pnpmWorkspaceWithoutLockfileIdentifiesManagerOnlyForRootAndMembers() throws {
+        let fixture = try MetadataFixture()
+        defer { fixture.remove() }
+        let manifest = #"{"scripts":{"dev":"anything"}}"#
+        try fixture.write(manifest, "package.json")
+        try fixture.write("packages: ['packages/*']", "pnpm-workspace.yaml")
+        try fixture.write(manifest, "packages/app/package.json")
+        try fixture.write(manifest, "other/package.json")
+
+        for folder in [fixture.root, fixture.url("packages/app")] {
+            let metadata = ProjectMetadataReader.inspect(folder)
+            let result = ProjectResolution.resolve(metadata, using: .init(), policy: .installedOnly)
+            #expect(result.command(for: "dev") == ["pnpm", "run", "--", "dev"])
+            #expect(result.managerRequirement?.sources.first?.source.hasSuffix("/pnpm-workspace.yaml") == true)
+            let inputs = try ProjectMetadataReader.dependencyInputs(metadata, tool: .pnpm)
+            #expect(inputs.lockfile == nil)
+        }
+        let other = ProjectMetadataReader.inspect(fixture.url("other"))
+        #expect(ProjectResolution.resolve(other, using: .init()).manager == .bundledNpm)
+
+        try fixture.write("{}", "package-lock.json")
+        #expect(resolve(fixture, .init()).status == .attention)
+        try fixture.write(#"{"packageManager":"npm@11.5.0"}"#, "package.json")
+        #expect(resolve(fixture, .init()).manager == .exact(npm))
+    }
+
     @Test func nodeAndManagerConstraintsAccountForWorkspaceAndPackageWithProvenance() throws {
         let fixture = try MetadataFixture()
         defer { fixture.remove() }

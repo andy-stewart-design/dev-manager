@@ -11,7 +11,7 @@ nonisolated struct ProjectResolution: Sendable {
     }
 
     enum Origin: Equatable, Sendable {
-        case declared, lockfiles, policy
+        case declared, markers, policy
     }
 
     enum ProposalPolicy: Equatable, Sendable {
@@ -272,7 +272,7 @@ nonisolated struct ProjectResolution: Sendable {
             guard let tool = Tool(rawValue: name), tool != .node else {
                 throw problem("Unsupported package manager evidence: \(describe(markers)). Guided supports npm and pnpm.")
             }
-            return .init(tool: tool, origin: .lockfiles, exact: nil, evidence: markers)
+            return .init(tool: tool, origin: .markers, exact: nil, evidence: markers)
         }
         return .init(tool: .npm, origin: .policy, exact: nil, evidence: [])
     }

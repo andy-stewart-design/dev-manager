@@ -176,8 +176,8 @@ struct ProjectRequirementsBanner: View {
                 lines.append(contentsOf: resolution.membershipSources)
             }
             if resolution.manager == .bundledNpm { lines.append("Uses the npm bundled with the selected Node.") }
-            if resolution.managerRequirement?.origin == .lockfiles {
-                lines.append("Lockfiles identify the package manager; Dev Manager proposes a compatible version.")
+            if resolution.managerRequirement?.origin == .markers {
+                lines.append("Dev Manager inferred the package manager from the project files above and proposes a compatible version.")
             }
         }
         lines += ["Script: \(script)", "Working folder: \(project.folderPath)",

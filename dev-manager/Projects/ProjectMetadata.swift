@@ -249,7 +249,8 @@ nonisolated enum ProjectMetadataReader {
             }
             return try declaration(text.trimmingCharacters(in: .whitespacesAndNewlines), source: source)
         }
-        let markers = [("package-lock.json", "npm"), ("npm-shrinkwrap.json", "npm"), ("pnpm-lock.yaml", "pnpm"),
+        let markers = [("package-lock.json", "npm"), ("npm-shrinkwrap.json", "npm"),
+                       ("pnpm-lock.yaml", "pnpm"), ("pnpm-workspace.yaml", "pnpm"),
                        ("yarn.lock", "yarn"), (".yarnrc.yml", "yarn"), (".yarnrc", "yarn"),
                        ("bun.lock", "bun"), ("bun.lockb", "bun"), ("bunfig.toml", "bun")]
         let evidence = try markers.compactMap { name, manager -> ProjectMetadata.Declaration? in
