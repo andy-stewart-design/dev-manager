@@ -7,10 +7,10 @@ func testVersions(_ version: String = "24.2.0") throws -> GuidedVersions {
 }
 
 @MainActor
-func verifiedRunFixture(_ project: Project) throws -> VerifiedProject {
+func verifiedRunFixture(_ project: Project, node: URL = URL(fileURLWithPath: "/bin/echo")) throws -> VerifiedProject {
     let pairing = ManagedToolchain.Selection(node: .init(tool: .node, version: "24.2.0")!,
-        nodeExecutable: URL(fileURLWithPath: "/fixture/node"), manager: .init(tool: .npm, version: "11.0.0")!,
-        managerEntry: URL(fileURLWithPath: "/fixture/npm"), bundledNpm: true)
+        nodeExecutable: node, manager: .init(tool: .npm, version: "11.0.0")!,
+        managerEntry: URL(fileURLWithPath: "/bin/sh"), bundledNpm: true)
     return try VerifiedProject(snapshot: ProjectSnapshot(project), pairing: pairing)
 }
 
@@ -44,7 +44,9 @@ struct GuidedRunTests {
         let stdout = runner.output.buffer(for: project.id).entries.filter { $0.stream == .stdout }.map(\.text)
         #expect(stdout.first?.contains(folder.resolvingSymlinksInPath().path) == true)
         #expect(Array(stdout.dropFirst()) == [argument + "\n", environmentValue + "\n"])
-        #expect(live.phase == .running)
+        // A branch switch while the command is live only affects the next Start.
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("package.json"))
+        #expect(runner.state(for: project.id)?.phase == .running)
         #expect(live.id == run)
         #expect(FileManager.default.fileExists(atPath: launch.path))
         #expect(runner.beginTermination())
@@ -53,7 +55,7 @@ struct GuidedRunTests {
         #expect(!FileManager.default.fileExists(atPath: launch.path))
     }
 
-    @Test(arguments: ["script", "selection", "target", "versions", "cancel"])
+    @Test(arguments: ["script", "selection", "target", "versions", "executable", "cancel"])
     func pendingRechecksInputsOrWaitsForCancelledPreparation(change: String) async throws {
         let (folder, project) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -69,13 +71,18 @@ struct GuidedRunTests {
                                            folder: verified.snapshot.project.folderURL, environment: [:]), launchDirectory: launch)
         }, currentProject: { _ in current })
         await runner.recoverStaleRuns()
-        _ = try #require(runner.start(try verifiedRunFixture(initial)))
+        let node = folder.appendingPathComponent("node")
+        try FileManager.default.copyItem(atPath: "/bin/echo", toPath: node.path)
+        _ = try #require(runner.start(try verifiedRunFixture(initial, node: node)))
         try await until { resume != nil }
         let cancel = change == "cancel"
         if cancel {
             runner.stop(projectID: project.id)
             #expect(runner.activeProjectIDs.contains(project.id))
             #expect(runner.start(try verifiedRunFixture(project)) == nil)
+        } else if change == "executable" {
+            try FileManager.default.removeItem(at: node)
+            try FileManager.default.copyItem(atPath: "/bin/echo", toPath: node.path)
         } else if change == "selection" {
             current.guidedScript = "preview"
         } else if change == "versions" {
@@ -98,6 +105,22 @@ struct GuidedRunTests {
         #expect(runner.state(for: project.id)?.processID == nil)
         #expect(!FileManager.default.fileExists(atPath: launch.path))
         #expect(await runner.stopAll())
+    }
+
+    @Test func hintAndUnselectedScriptEditsDuringPreparationKeepTheOriginalLaunch() async throws {
+        let (folder, project) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { _ in
+            try Data(#"{"scripts":{"dev":"echo original","preview":"changed"},"packageManager":"pnpm@12.6.0"}"#.utf8)
+                .write(to: folder.appendingPathComponent("package.json"), options: .atomic)
+            try Data("26".utf8).write(to: folder.appendingPathComponent(".nvmrc"))
+            return .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/echo"), arguments: ["original"],
+                                           folder: folder, environment: [:]), launchDirectory: nil)
+        })
+        await runner.recoverStaleRuns()
+        _ = try #require(runner.start(try verifiedRunFixture(project)))
+        try await until { runner.activeProjectIDs.isEmpty }
+        #expect(runner.output.buffer(for: project.id).entries.contains { $0.text == "original\n" })
     }
 
     @Test func stopAtSpawnHandoffKeepsOwnershipThroughFinalization() async throws {

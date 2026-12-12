@@ -151,6 +151,21 @@ struct DependencyInstallTests {
         #expect(fixture.launches.map(\.arguments) == [review.command.arguments])
     }
 
+    @Test(arguments: [false, true])
+    func hintEditsDuringPreparationKeepTheReviewedInstall(workspace: Bool) async throws {
+        let fixture = try Fixture(tool: .npm, workspace: workspace)
+        defer { fixture.remove() }
+        let install = fixture.backend(onPrepare: {
+            try Data("26".utf8).write(to: fixture.folder.appendingPathComponent(".node-version"))
+            try Data(#"{"scripts":{"dev":"echo dev"},"engines":{"node":"<20"},"packageManager":"pnpm@12.5.0"}"#.utf8)
+                .write(to: fixture.folder.appendingPathComponent("package.json"), options: .atomic)
+        })
+        let review = try await install.review(fixture.verified())
+        let outcome = try await install.execute(approved: review) { _, _ in }
+        #expect(outcome.succeeded)
+        #expect(fixture.launches.map(\.arguments) == [review.command.arguments])
+    }
+
     @Test func changedEvidenceDuringPreparationAndLostClaimDoNotLaunch() async throws {
         let fixture = try Fixture(tool: .pnpm)
         defer { fixture.remove() }

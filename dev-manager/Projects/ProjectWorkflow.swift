@@ -168,10 +168,8 @@ final class ProjectWorkflow: ObservableObject {
     func save(_ draft: Draft, guidedScript: String) throws -> Project {
         guard !stopping else { throw ManagedStoreError.stopping }
         let folder = draft.inspection.metadata.registeredFolder
-        guard draft.original == nil, let selection = draft.selection,
-              try ProjectInspection(folder) == draft.inspection, draft.scripts.contains(guidedScript) else {
-            throw ManagedStoreError.stale
-        }
+        guard draft.original == nil, let selection = draft.selection else { throw ManagedStoreError.stale }
+        try draft.inspection.validateScript(guidedScript, against: ProjectInspection(folder))
         let project = try projects.addProject(folderURL: folder, guidedScript: guidedScript, selection: selection)
         seed(project.id, selection)
         return project
@@ -184,12 +182,12 @@ final class ProjectWorkflow: ObservableObject {
     }
 
     func saveSettings(_ draft: Draft, script: String) throws {
-        guard let project = draft.original, let selection = draft.selection,
-              draft.scripts.contains(script) else { throw ManagedStoreError.stale }
+        guard let project = draft.original, let selection = draft.selection else { throw ManagedStoreError.stale }
         let id = project.id
         try checkProjectEdit(id)
         let current = try binding(id)
-        guard current.project == project, current.inspection == draft.inspection else { throw ManagedStoreError.stale }
+        guard current.project == project else { throw ManagedStoreError.stale }
+        try draft.inspection.validateScript(script, against: current.inspection)
         try projects.saveSelection(selection, script: script, for: id)
         resetDependencyState(id)
         reviews[id] = nil
@@ -275,7 +273,7 @@ final class ProjectWorkflow: ObservableObject {
                 var expected = project
                 expected.guidedVersions = review.summary.versions
                 let saved = try binding(projectID)
-                guard saved.inspection == review.binding.inspection, saved.project == expected else {
+                guard saved.inspection.scope == review.binding.inspection.scope, saved.project == expected else {
                     throw ManagedStoreError.stale
                 }
                 review.binding = saved
@@ -292,9 +290,13 @@ final class ProjectWorkflow: ObservableObject {
         }
     }
 
-    func canStart(projectID id: UUID) -> Bool {
+    private func canUseTools(_ id: UUID) -> Bool {
         !stopping && tasks[id] == nil && jobs[id] == nil && reviews[id] == nil && dependencyReviews[id] == nil
             && states[id]?.readyProject != nil && runner.canStart(projectID: id)
+    }
+
+    func canStart(projectID id: UUID) -> Bool {
+        canUseTools(id) && states[id]?.readyProject?.scriptAvailable == true
     }
 
     @discardableResult
@@ -309,7 +311,7 @@ final class ProjectWorkflow: ObservableObject {
 
     /// Eligibility is advisory; review and confirmation recheck the actual inputs.
     func canReviewDependencies(projectID id: UUID) -> Bool {
-        dependencyInstall != nil && canStart(projectID: id)
+        dependencyInstall != nil && canUseTools(id) && states[id]?.readyProject?.snapshot.inspection.metadata.recognized == true
     }
 
     func requestDependencyReview(projectID id: UUID) {
@@ -518,14 +520,8 @@ final class ProjectWorkflow: ObservableObject {
             defer { tasks[id] = nil }
             do {
                 let initial = try binding(id)
-                guard let script = initial.project.guidedScript, let saved = initial.project.guidedVersions else {
-                    throw ManagedStoreError.stale
-                }
+                guard let saved = initial.project.guidedVersions else { throw ManagedStoreError.stale }
                 let advisory = Summary(versions: saved, observations: [:], verified: nil)
-                guard initial.inspection.metadata.scripts.contains(script) else {
-                    publish(id, .attention("The selected script is unavailable. Choose a script in Settings."), advisory)
-                    return
-                }
                 let pending = saved.node == nil || saved.manager == nil
                 if pending && !setupRequested {
                     publish(id, .deferred, advisory)
@@ -582,7 +578,7 @@ final class ProjectWorkflow: ObservableObject {
                 try Task.checkCancellation()
                 publish(id, .inspecting, observed)
                 if observations[node] == .unverified || (observations.values.contains(.unverified) && observed.missing.isEmpty) {
-                    publish(id, .attention("Installed tools could not be verified. Setup will not replace them."), observed)
+                    publish(id, .attention("Dev Manager could not verify the selected tools. Check the versions in Project Settings. Setup will not replace installed tools."), observed)
                 } else if observed.missing.isEmpty && !pending {
                     let lease = setupRequested ? UUID() : nil
                     if let lease { try workspaces.claimSetup(projectID: id, scope: initial.inspection.scope, owner: lease) }
@@ -591,7 +587,6 @@ final class ProjectWorkflow: ObservableObject {
                     if let lease {
                         try workspaces.check(projectID: id, scope: initial.inspection.scope, owner: lease)
                     }
-                    try validate(initial)
                     try Task.checkCancellation()
                     try publishReady(observed, pairing: pairing, input: initial)
                 } else if let approval {
@@ -642,8 +637,8 @@ final class ProjectWorkflow: ObservableObject {
     }
 
     private func publishReady(_ observed: Summary, pairing: Tools.Selection, input: ProjectSnapshot) throws {
-        try validate(input)
-        let verified = try VerifiedProject(snapshot: input, pairing: pairing)
+        let current = try input.validate(current: projects.currentProjectForLaunch(input.project.id))
+        let verified = try VerifiedProject(snapshot: current, pairing: pairing)
         publish(input.project.id, .ready, Summary(versions: observed.versions,
                                                   observations: observed.observations, verified: verified))
     }
@@ -668,10 +663,13 @@ final class ProjectWorkflow: ObservableObject {
     private func finish(_ job: Job, projectID id: UUID, result: Store.State) {
         defer { release(job, projectID: id) }
         let original = job.review.summary
-        let current = (try? binding(id)) == job.review.binding
+        func currentSummary(_ observations: [Tools.Pin: Tools.Observation]) -> Summary? {
+            guard (try? validate(job.review.binding)) != nil else { return nil }
+            return Summary(versions: original.versions, observations: observations, verified: nil)
+        }
         switch result {
         case .ready:
-            guard current, let pairing = job.review.verification.pairing else {
+            guard let pairing = job.review.verification.pairing else {
                 publish(id, .failed(ManagedStoreError.stale.localizedDescription))
                 return
             }
@@ -685,9 +683,9 @@ final class ProjectWorkflow: ObservableObject {
                 publish(id, error is CancellationError ? .cancelled : .failed(error.localizedDescription))
             }
         case .failed(let detail, let observed):
-            publish(id, .failed(detail), current ? Summary(versions: original.versions, observations: observed, verified: nil) : nil)
+            publish(id, .failed(detail), currentSummary(observed))
         case .cancelled(let observed):
-            publish(id, .cancelled, current ? Summary(versions: original.versions, observations: observed, verified: nil) : nil)
+            publish(id, .cancelled, currentSummary(observed))
         default: break
         }
     }

@@ -22,23 +22,70 @@ struct ProjectOperationLifecycleTests {
         #expect(original.readyProject?.pairing.node == node)
         try Data(other.version.utf8).write(to: project.folderURL.appendingPathComponent(".node-version"))
 
+        try Data(#"{"scripts":{"dev":"touch marker","other":"false"},"engines":{"node":"<20"},"packageManager":"pnpm@11.5.0"}"#.utf8)
+            .write(to: project.folderURL.appendingPathComponent("package.json"), options: .atomic)
         if install {
-            h.workflow.requestDependencyReview(projectID: project.id)
-            try await until { if case .failed = h.workflow.dependencyStates[project.id]?.phase { true } else { false } }
-            #expect(h.workflow.dependencyStates[project.id]?.disclosure == nil)
+            let disclosure = try await review(project, in: h)
+            #expect(disclosure.command.selection == original.readyProject?.pairing)
+            h.workflow.declineDependencyInstall(projectID: project.id, approvalID: disclosure.id)
         } else {
-            #expect(h.workflow.start(projectID: project.id) == nil)
-            #expect(h.runner.state(for: project.id)?.phase == .failed)
+            let pair = try #require(original.readyProject?.pairing)
+            try Data("#!/bin/sh\necho original-choice\n".utf8).write(to: pair.nodeExecutable)
+            _ = try #require(h.workflow.start(projectID: project.id))
+            try await h.waitForRunToFinish(project.id)
+            #expect(h.runner.output.buffer(for: project.id).entries.contains { $0.text == "original-choice\n" })
         }
-        let refreshed = try await h.until(project.id, .ready)
-        #expect(refreshed.readyProject?.pairing.node == node)
-        #expect(h.runner.output.buffer(for: project.id).isEmpty)
-        #expect(h.runner.activeProjectIDs.isEmpty)
+        #expect(h.workflow.states[project.id]?.readyProject === original.readyProject)
         #expect(await h.installs().isEmpty)
         #expect(await h.fixture.calls.allSatisfy { $0.folder != project.folderURL })
     }
 
-    @Test func changedBundledNpmIsRejectedBeforeProjectProbeAndRefreshesReady() async throws {
+    @Test func missingScriptBlocksStartButNotToolChecksOrDependencyReview() async throws {
+        let h = try await Harness()
+        defer { h.fixture.remove() }
+        let project = try await h.add("removed-script")
+        let approval = try await h.review(project)
+        try Data(#"{"scripts":{"serve":"echo no-replacement"}}"#.utf8)
+            .write(to: project.folderURL.appendingPathComponent("package.json"))
+        h.workflow.confirmSetup(projectID: project.id, approvalID: approval)
+        let ready = try await h.until(project.id, .ready)
+        #expect(ready.readyProject?.scriptAvailable == false)
+        #expect(!h.workflow.canStart(projectID: project.id))
+        #expect(h.workflow.start(projectID: project.id) == nil)
+        #expect(h.workflow.canReviewDependencies(projectID: project.id))
+        let install = try await review(project, in: h)
+        h.workflow.declineDependencyInstall(projectID: project.id, approvalID: install.id)
+        let draft = try await h.workflow.previewSettings(projectID: project.id)
+        #expect(draft.scripts == ["serve"])
+        #expect(h.projects.currentProjectForLaunch(project.id) == project)
+        try h.workflow.saveSettings(draft, script: "serve")
+        h.workflow.refresh(projectID: project.id)
+        _ = try await h.until(project.id, .ready)
+        #expect(h.workflow.canStart(projectID: project.id))
+    }
+
+    @Test func missingExecutableInvalidatesReadyWithoutLaunchingOrInstalling() async throws {
+        let h = try await Harness()
+        defer { h.fixture.remove() }
+        _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm))
+        try await h.fixture.addInstalled(node)
+        let project = try await h.add("missing-tool")
+        let original = try await ready(project, in: h)
+        let pair = try #require(original.readyProject?.pairing)
+        try FileManager.default.removeItem(at: pair.nodeExecutable)
+        #expect(h.workflow.start(projectID: project.id) == nil)
+        let refreshed = try await h.until(project.id) { phase in
+            if case .attention = phase { return true }
+            return phase == .missing
+        }
+        #expect(refreshed.readyProject == nil)
+        #expect(!h.workflow.canStart(projectID: project.id))
+        #expect(h.runner.output.buffer(for: project.id).isEmpty)
+        #expect(await h.installs().isEmpty)
+        #expect(h.projects.currentProjectForLaunch(project.id) == project)
+    }
+
+    @Test func changedBundledNpmIsRejectedBeforeLaunchAndRefreshesReady() async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
         _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm))
@@ -286,14 +333,13 @@ struct ProjectOperationLifecycleTests {
         try await gate.wait()
         try Data(#"{"scripts":{"other":"false"}}"#.utf8).write(to: project.folderURL.appendingPathComponent("package.json"))
         gate.open()
-        _ = try await h.until(project.id) { if case .attention = $0 { true } else { false } }
-        guard case .failed = h.workflow.dependencyStates[project.id]?.phase else {
-            Issue.record("Stale inputs must not inherit success"); return
-        }
+        try await until { if case .failed = h.workflow.dependencyStates[project.id]?.phase { true } else { false } }
+        let refreshed = try await h.until(project.id, .ready)
         let history = ProjectWorkflow(projects: h.projects, runner: h.runner, store: nil)
         #expect(history.lastDependencyInstall(projectID: project.id)?.result == (duringDispatch ? .failed : nil))
         #expect(launches == (duringDispatch ? 1 : 0))
-        #expect(h.workflow.states[project.id]?.summary?.pairing == nil)
+        #expect(refreshed.readyProject?.pairing.node == node)
+        #expect(refreshed.readyProject?.scriptAvailable == false)
         #expect(entries(in: h.journal)?.isEmpty == true)
     }
 

@@ -62,6 +62,14 @@ struct ProjectDetailView: View {
     private var executionSection: some View {
         let state = runner.state(for: project.id)
         Section("Run") {
+            if let verified = workflow.states[project.id]?.readyProject, !verified.scriptAvailable {
+                HStack {
+                    Label("The script “\(verified.script)” is unavailable. Choose a script in Settings.",
+                          systemImage: "exclamationmark.triangle")
+                    Spacer()
+                    Button("Project Settings", action: openSettings)
+                }
+            }
             HStack {
                 RunStatusLabel(phase: state?.phase)
                 if let message = state?.message {

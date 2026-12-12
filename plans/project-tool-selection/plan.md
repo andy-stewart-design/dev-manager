@@ -1,6 +1,6 @@
 # Implement user-selected project tools
 
-[Product spec](spec.md) · **Step 3 implemented · install scope decision pending before step 5** · Baseline: `mise-project-management` at `a0f2f62`
+[Product spec](spec.md) · **Step 4 implemented · install scope decision pending before step 5** · Baseline: `mise-project-management` at `a0f2f62`
 
 The first milestone is a project that **still starts with the user's chosen tools after a branch switch**. The second is a nested package that **installs dependencies without Dev Manager understanding the workspace**. Ship them together, but review them separately.
 
@@ -52,13 +52,19 @@ Do this before committing to the UI or deleting install safeguards. Use disposab
 
 **Change:** `VerifiedProject.swift`, `ProjectWorkflow.swift`, `ManagedStoreOperations.swift`, `ManagedToolchain.swift`, `ProcessSupervisor.swift` and `ProjectDetailView.swift`.
 
-- [ ] Run all tool probes in the private context. Reproduce the [warm-cache pnpm case](step-1-findings.md#start-can-install-from-cache-even-when-offline). Verify protections in both the direct and nested manager commands across supported releases, including workspace scripts. A probe or Start that installs configuration dependencies or creates a lockfile fails this check, even offline.
+- [x] Run all tool probes in the private context. Reproduce the [warm-cache pnpm case](step-1-findings.md#start-can-install-from-cache-even-when-offline). Verify protections in both the direct and nested manager commands across supported releases, including workspace scripts. A probe or Start that installs configuration dependencies or creates a lockfile fails this check, even offline.
 - [x] Accept only configured registrations in the execution path. A pending request needs setup, not a repository fallback. Remove the second call to repository resolution in `VerifiedProject`. Verify the exact saved pair offline using the existing inventory, containment, executable and effective-version checks. Use the same result for display, Start and dependency review. Opening a project never resolves a pending choice remotely or modifies settings.
-- [ ] Separate tool readiness from script availability. If the selected script disappears, keep the tool selection, disable Start and link to Settings. Do not pick another script. A project-tool refusal belongs in Output; an inability to enforce the selected toolchain belongs in the app's status.
-- [ ] Replace whole-metadata equality in `ProjectSnapshot.validate` and workflow checks with comparisons of the facts each action depends on. Keep the registration, physical target, saved choice and relevant ownership checks. For Start include the selected script name and body and verified pair. For Install use the separate review facts in step 5. A hint-only edit must not cancel work or make a verified choice disappear.
-- [ ] Preserve the final check immediately before launch, after queue waits and before publishing results. A material change stops the pending operation, refreshes the display and requires a new action. Do not restart a live process. Keep nested tool selection, streaming output, site discovery, Stop and Quit unchanged.
+- [x] Separate tool readiness from script availability. If the selected script disappears, keep the tool selection, disable Start and link to Settings. Do not pick another script. A project-tool refusal belongs in Output; an inability to enforce the selected toolchain belongs in the app's status.
+- [x] Replace whole-metadata equality in `ProjectSnapshot.validate` and workflow checks with comparisons of the facts each action depends on. Keep the registration, physical target, saved choice and relevant ownership checks. For Start include the selected script name and body and verified pair. For Install use the separate review facts in step 5. A hint-only edit must not cancel work or make a verified choice disappear.
+- [x] Preserve the final check immediately before launch, after queue waits and before publishing results. A material change stops the pending operation, refreshes the display and requires a new action. Do not restart a live process. Keep nested tool selection, streaming output, site discovery, Stop and Quit unchanged.
 
-**Handoff from step 3:** `ProjectVersionRange.swift` and the old resolver are gone. `VerifiedProject` now checks the saved tool pair directly. A changed version hint no longer switches Node, but can still invalidate a prepared action. In step 4, prove that hint-only changes allow the original action to proceed. Keep the changed-bundled-npm rejection, and exercise changed script bodies, missing scripts, replaced directories, stale completions and missing tools.
+**Step 4 results:** The verified tools stay Ready if a script disappears. Start checks its body and executable identities again at launch. Hint-only changes no longer cancel Start, setup or a reviewed install. Install still checks workspace members, lockfiles and non-hint manifest contents pending step 5.
+
+**Private-tool check:** Repeated the step 1 warm-cache fixture with Node 24.21.0 and the app's actual `ManagedExecutionEnvironment` in a standalone driver. Tested pnpm 11.1.0, 11.5.0, 11.20.0, 11.28.0, 11.29.0, 11.29.1, 12.4.0, 12.5.0, 12.6.0, 12.15.0 and 12.29.0. Checked root and member scripts, nested commands (including entering another workspace), shadowed binaries, existing and absent lockfiles, redirected caches, `-w` and `--filter`. No probe or Start installed configuration packages, changed a lockfile or contacted the local registry. Some filtered runs wrote pnpm task history, not dependencies.
+
+- pnpm 11 needs the CLI override on direct and nested commands. Some releases ignore it for `--version`, so plain nested version queries also run in the private directory.
+- pnpm 12 uses an empty per-launch metadata cache **and** package store offline. A separate store alone still let pnpm write a lockfile. `--ignore-workspace` silently skipped a filtered script, so don't use it. A workspace requiring config dependencies can fail in Output even after Install; don't retry with the shared cache.
+- pnpm 12.0.0 through 12.3.0 rejected the existing `--ignore-pnpmfile` control in private probes. They cannot become Ready. mise did not install 11.0.0 in the fixture because of an escaping symlink. These checks are not the Release-app acceptance in step 6.
 
 ## 5. Replace workspace interpretation and lockfile policy together
 

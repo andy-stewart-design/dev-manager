@@ -11,7 +11,7 @@ final class DependencyInstall {
         let scope: WorkspaceScope
         let lockfile: String?
         let effectRoot: String
-        var workingFolderIsEffectRoot: Bool { binding.metadata.package?.folder == effectRoot }
+        var workingFolderIsEffectRoot: Bool { binding.scope.target.path == URL(fileURLWithPath: effectRoot).pathComponents }
         var affectsWorkspace: Bool { !workingFolderIsEffectRoot || !binding.inputs.members.isEmpty }
         let lifecycleWarning = "Installation can run project and dependency lifecycle scripts with your privileges. Changes are not rolled back. Deliberately detached or external processes may escape cleanup."
 
@@ -57,26 +57,16 @@ final class DependencyInstall {
 
     fileprivate struct Binding: Equatable {
         let project: Project
-        let metadata: ProjectMetadata
         let scope: WorkspaceScope
         let inputs: DependencyInputs
 
         func ignoringExpectedNewLock(tool: ManagedToolchain.Tool) -> Self {
             let path = inputs.root + (tool == .npm ? "/package-lock.json" : "/pnpm-lock.yaml")
-            let marker = ProjectMetadata.Declaration(value: tool.rawValue, source: path)
             guard inputs.locks.count == 1, inputs.locks[path] != nil, inputs.lockfile == path else { return self }
-            var metadata = metadata
-            if metadata.workspace?.folder == inputs.root, metadata.workspace?.managerEvidence.contains(marker) == true {
-                metadata.workspace?.managerEvidence.removeAll { $0 == marker }
-            } else if metadata.package?.folder == inputs.root, metadata.package?.managerEvidence.contains(marker) == true {
-                metadata.package?.managerEvidence.removeAll { $0 == marker }
-            } else {
-                return self
-            }
             var inputs = inputs
             inputs.locks.removeValue(forKey: path)
             inputs.lockfile = nil
-            return .init(project: project, metadata: metadata, scope: scope, inputs: inputs)
+            return .init(project: project, scope: scope, inputs: inputs)
         }
     }
 
@@ -117,11 +107,12 @@ final class DependencyInstall {
         try snapshot.validate(current: projects.currentProjectForLaunch(snapshot.project.id))
         let expected = verified.pairing
         let initial = try binding(snapshot, tool: expected.manager.tool)
+        let tools = try DependencyFileStamp.executables(expected)
         let selection = try await select(expected.node, expected.managerChoice)
         try Task.checkCancellation()
         guard selection == expected else { throw ManagedStoreError.stale }
         try validate(initial, tool: expected.manager.tool)
-        let tools = try DependencyFileStamp.executables(selection)
+        guard try DependencyFileStamp.executables(selection) == tools else { throw ManagedStoreError.stale }
         let command = try ManagedToolchain.dependencyInstallCommand(for: selection, locked: initial.inputs.lockfile != nil)
         return Review(issuer: self, binding: initial, command: command, tools: tools)
     }
@@ -186,7 +177,7 @@ final class DependencyInstall {
         let scope = try WorkspaceScope(folder: folder, metadata: metadata)
         guard scope.target == inspection.scope.target else { throw ManagedStoreError.stale }
         let inputs = try ProjectMetadataReader.dependencyInputs(metadata, tool: tool)
-        return .init(project: snapshot.project, metadata: metadata, scope: scope, inputs: inputs)
+        return .init(project: snapshot.project, scope: scope, inputs: inputs)
     }
 
     private func validate(_ expected: Binding, tool: ManagedToolchain.Tool) throws {

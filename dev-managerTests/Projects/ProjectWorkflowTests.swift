@@ -427,16 +427,16 @@ struct ProjectWorkflowTests {
         _ = try await h.until(second.id, .ready)
     }
 
-    @Test func changedMetadataRejectsDisplayedApprovalBeforeEnqueue() async throws {
+    @Test func hintOnlyEditDoesNotChangeDisplayedApproval() async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
         let project = try await h.add("first")
         let id = try await h.review(project)
         try Data("24.3.0\n".utf8).write(to: project.folderURL.appendingPathComponent(".node-version"))
         h.workflow.confirmSetup(projectID: project.id, approvalID: id)
-        _ = try await h.until(project.id, .attention(ManagedStoreError.stale.localizedDescription))
-        #expect(h.workflow.ownedProjectIDs.isEmpty)
-        #expect(await h.installs().isEmpty)
+        let ready = try await h.until(project.id, .ready)
+        #expect(ready.readyProject?.pairing.node == node)
+        #expect(await h.installs() == ["core:node@24.2.0"])
     }
 
     @Test func waitingLeaseCancellationAndStaleActiveResult() async throws {

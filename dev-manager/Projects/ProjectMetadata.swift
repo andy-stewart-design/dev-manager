@@ -604,6 +604,7 @@ extension ProjectMetadataReader {
         guard paths.first?.path == package.folder, paths.last?.path == "/", paths.contains(where: { $0.path == root }) else {
             throw problem("Cannot verify all dependency configuration locations.")
         }
+        var manifests: [String: Data] = [:]
         var stamps: [String: DependencyFileStamp] = [:]
         var locks: [String: DependencyFileStamp] = [:]
         var members: [String: DependencyFileStamp] = [:]
@@ -616,17 +617,22 @@ extension ProjectMetadataReader {
             if isRoot, try directory.entry(".npmrc") != nil {
                 throw problem("Dependency installation does not support repository configuration at \(directory.path)/.npmrc.")
             }
-            // Ancestor manifests, workspace declarations and boundaries still
-            // affect root discovery. Only the selected package and root supply selectors.
-            let stampNames = ["package.json", "pnpm-workspace.yaml", ".git"]
-                + (selected || isRoot ? [".nvmrc", ".node-version"] : [])
+            // Keep the install safeguards, but don't bind consent to version hints.
+            let stampNames = ["pnpm-workspace.yaml", ".git"] + (selected || isRoot ? [] : ["package.json"])
             for name in stampNames {
                 if let entry = try directory.entry(name, directoryAllowed: name == ".git") {
                     // Changes to the contents of a .git directory aren't install inputs.
                     stamps[directory.path + "/" + name] = .init(entry, identityOnly: name == ".git")
                 }
             }
-            let manifest = try directory.manifest() ?? [:]
+            let packageJSON = try directory.manifest()
+            if selected && packageJSON == nil { throw problem("Missing project manifest.") }
+            let manifest = packageJSON ?? [:]
+            if (selected || isRoot), var relevant = packageJSON {
+                relevant.removeValue(forKey: "engines")
+                relevant.removeValue(forKey: "packageManager")
+                manifests[directory.path + "/package.json"] = try JSONSerialization.data(withJSONObject: relevant, options: .sortedKeys)
+            }
             if tool == .npm && isRoot && manifest["devEngines"] != nil {
                 throw problem("Dependency installation cannot verify manager configuration in \(directory.path)/package.json.")
             }
@@ -667,12 +673,15 @@ extension ProjectMetadataReader {
                 }
             }
         }
-        return .init(root: root, stamps: stamps, members: members, locks: locks, lockfile: lockNames.map { root + "/" + $0 }.first { locks[$0] != nil })
+        // The selected package may also appear in the member inventory.
+        for path in manifests.keys { members.removeValue(forKey: path) }
+        return .init(root: root, manifests: manifests, stamps: stamps, members: members, locks: locks, lockfile: lockNames.map { root + "/" + $0 }.first { locks[$0] != nil })
     }
 }
 
 nonisolated struct DependencyInputs: Equatable, Sendable {
     let root: String
+    let manifests: [String: Data]
     let stamps: [String: DependencyFileStamp]
     let members: [String: DependencyFileStamp]
     var locks: [String: DependencyFileStamp]

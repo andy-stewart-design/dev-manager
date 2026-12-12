@@ -163,7 +163,7 @@ actor ManagedToolchain {
             case .cleanupUnconfirmed(let phase): "Private tool operation did not confirm cleanup: \(phase)."
 
             case .noCandidate(let name): "No exact release was found for \(name). Retry setup or choose a version in Settings."
-            case .probeFailed(let name): "The isolated version check did not verify \(name)."
+            case .probeFailed(let name): "Dev Manager could not verify \(name) with its managed launch settings. Check the selected version in Settings."
             case .workloadBlocked: "Managed workload is blocked: unsupported script name or registered folder."
             }
         }
@@ -715,8 +715,7 @@ actor ManagedToolchain {
         forget(node: node, manager: manager)
         let (mise, context) = try await provider(create: false, validating: node)
         let selection = try await resolve(node: node, manager: manager, mise: mise, context: context)
-        // Check paths and the effective manager (including bundled npm) before
-        // even the Run version probe can enter the project directory.
+        // Never replace a displayed pairing, even with a different bundled npm.
         guard selection == expected else { throw ManagedStoreError.stale }
         let launch = try ManagedExecutionEnvironment(selection: selection, workload: workload, folder: folder, context: context)
         do {

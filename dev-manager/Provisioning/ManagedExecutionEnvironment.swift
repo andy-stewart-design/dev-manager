@@ -34,14 +34,20 @@ nonisolated struct ManagedExecutionEnvironment {
         var controls = try Self.managerArguments(pin, entry: selection.managerEntry)
         if npm { controls.append(shellFlag) }
 
-        let probeFolder: URL
         let arguments: [String]
         let outputCommand: String?
         let nestedArguments: [String]
-        let offline = env
+        let offline: [String: String]
         switch workload {
         case .script(let script):
-            probeFolder = folder
+            if pin.tool == .pnpm, pin.majorVersion == 12 {
+                // pnpm 12 resolves config dependencies before applying CLI config
+                // overrides. Isolate both metadata (can write a lock) and packages
+                // (can install from a lock), without disabling workspace scripts.
+                env["pnpm_config_cache_dir"] = launch.appendingPathComponent("cache").path
+                controls.append("--store-dir=" + launch.appendingPathComponent("store").path)
+            }
+            offline = env
             arguments = controls + [npm ? "run-script" : "run", "--", script]
             // Nested npm scripts may explicitly target a workspace.
             nestedArguments = npm ? [selection.managerEntry.path, "--offline", shellFlag] : controls
@@ -51,15 +57,16 @@ nonisolated struct ManagedExecutionEnvironment {
         case .install(let command):
             // Never probe in the mutable checkout or change the approved argv.
             guard command.selection == selection, command.executable == executable else { throw ManagedStoreError.stale }
-            probeFolder = context.cwd
             arguments = command.arguments
             nestedArguments = npm ? [selection.managerEntry.path, shellFlag] : ["--pm-on-fail=ignore"]
             outputCommand = nil
+            offline = env
             env["npm_config_offline"] = "false"
             if !npm { env["pnpm_config_offline"] = "false" }
         }
 
-        probe = .init(executable: executable, arguments: controls + ["--version"], folder: probeFolder, environment: offline)
+        // Even --version can install cached pnpm config dependencies in a checkout.
+        probe = .init(executable: executable, arguments: controls + ["--version"], folder: context.cwd, environment: offline)
         prepared = .init(invocation: .init(executable: executable, arguments: arguments, folder: folder, environment: env),
                          launchDirectory: launch, outputCommand: outputCommand)
 
@@ -71,7 +78,14 @@ nonisolated struct ManagedExecutionEnvironment {
             // Pin npm to the selected Node and CLI, and pnpm to its standalone entry.
             // Only fixed paths and controls are quoted here. Forward script arguments literally.
             let manager = ([executable.path] + nestedArguments).map(Self.quoted).joined(separator: " ")
-            try Self.writeWrapper(bin.appendingPathComponent(pin.tool.rawValue), body: "exec \(manager) \"$@\"")
+            // Some pnpm 11 releases ignore config overrides for --version.
+            // Run plain version queries outside the checkout, even from a nested script.
+            let versionCheck = npm ? "" : """
+            if [ "$#" -eq 1 ]; then
+              case "$1" in -v|--version) cd \(Self.quoted(context.cwd.path)) || exit 1 ;; esac
+            fi
+            """
+            try Self.writeWrapper(bin.appendingPathComponent(pin.tool.rawValue), body: versionCheck + "\nexec \(manager) \"$@\"")
             // Both managers put project bins first before entering the lifecycle shell.
             // Restore the selected pair without hiding other project executables.
             try Self.writeWrapper(shell, body: "PATH=\(Self.quoted(bin.path))${PATH:+:$PATH}\nexport PATH\nexec /bin/sh \"$@\"")
@@ -110,9 +124,9 @@ nonisolated struct ManagedExecutionEnvironment {
         guard let pin, pin.tool == .pnpm else { return [entry.path, "--offline", "--workspaces=false"] }
         switch pin.majorVersion {
         case 11:
-            // v11's run parser rejects the other settings as flags. Its config reader
-            // applies pnpm_config_* after local settings, so use that overlay instead.
-            return ["--pm-on-fail=ignore"]
+            // The CLI override, unlike the environment, also prevents cached
+            // config dependencies from being installed before the script runs.
+            return ["--pm-on-fail=ignore", "--config.config-dependencies=false"]
         case 12:
             return ["--pm-on-fail=ignore", "--runtime-on-fail=ignore", "--ignore-pnpmfile", "--offline",
                     "--config.verify-deps-before-run=false", "--config.shell-emulator=false"]

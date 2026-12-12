@@ -79,8 +79,10 @@ final class ProcessSupervisor {
 
         let runID = UUID()
         let scope = snapshot.inspection.scope
+        let executables: [DependencyFileStamp]
         do {
             try revalidate(snapshot)
+            executables = try DependencyFileStamp.executables(verified.pairing)
             try workspaces.claimRun(projectID: project.id, scope: scope, owner: runID)
         } catch {
             stateHandler(project.id, RunState(id: runID, processID: nil, processGroupID: nil, phase: .failed, message: actionableMessage(for: error), cleanupError: nil))
@@ -102,7 +104,7 @@ final class ProcessSupervisor {
                 }
                 let invocation = try await prepareGuided(verified)
                 prepared = invocation // Retain ownership of the launch directory if commit fails.
-                try self?.commitLaunch(snapshot, runID: runID, prepared: invocation)
+                try self?.commitLaunch(verified, executables: executables, runID: runID, prepared: invocation)
             } catch {
                 self?.launchCompleted(process: nil, prepared: prepared, project: project, runID: runID, error: error)
                 if !Task.isCancelled, !(error is CancellationError),
@@ -116,7 +118,9 @@ final class ProcessSupervisor {
 
     // App-owned settings edits and Stop also run on the main actor. Do not
     // suspend between the final checks, spawn, and transfer of ownership.
-    private func commitLaunch(_ snapshot: ProjectSnapshot, runID: UUID, prepared: PreparedScript) throws {
+    private func commitLaunch(_ verified: VerifiedProject, executables: [DependencyFileStamp],
+                              runID: UUID, prepared: PreparedScript) throws {
+        let snapshot = verified.snapshot
         let project = snapshot.project
         let scope = snapshot.inspection.scope
         try Task.checkCancellation()
@@ -127,6 +131,7 @@ final class ProcessSupervisor {
         try workspaces.check(projectID: project.id, scope: scope, owner: runID)
         guard prepared.invocation.folder.path == project.folderURL.path,
               let target = scope.target.ancestry.last else { throw WorkspaceLeaseError.changed }
+        guard try DependencyFileStamp.executables(verified.pairing) == executables else { throw ManagedStoreError.stale }
         let label = prepared.outputCommand.map { "[RUN] \($0)" } ?? "[RUN]"
         run.logBuffer.begin(label, operationID: runID)
         let process = try ProcessLauncher.spawn(prepared.invocation, target: target)
@@ -136,7 +141,7 @@ final class ProcessSupervisor {
     private func revalidate(_ snapshot: ProjectSnapshot) throws {
         let project = snapshot.project
         let current: Project? = if let currentProject { currentProject(project.id) } else { project }
-        try snapshot.validate(current: current)
+        try snapshot.validateStart(current: current)
     }
 
     private func launchCompleted(process: SpawnedProcess?, prepared: PreparedScript?, project: Project, runID: UUID, error: Error?) {

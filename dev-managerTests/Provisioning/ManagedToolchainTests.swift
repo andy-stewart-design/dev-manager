@@ -203,6 +203,9 @@ struct ManagedToolchainTests {
             _ = try await reopened.runVerificationFixture(selection, registeredFolder: project, script: "dev:fixture", timeout: 3)
             let call = try #require(await fixture.calls.last)
             #expect(call.folder.path == project.path)
+            let preflight = await fixture.calls.dropFirst(before).dropLast()
+            #expect(preflight.allSatisfy { $0.folder.path == fixture.base.appendingPathComponent("private store/context").path })
+            #expect(preflight.allSatisfy { $0.environment["MISE_OFFLINE"] == "1" })
             #expect(Array(call.arguments.suffix(3)) == [pin == npm ? "run-script" : "run", "--", "dev:fixture"])
             #expect(call.environment["PATH"]?.hasSuffix("/bin:/usr/bin:/bin") == true)
             #expect(call.environment["npm_config_script_shell"]?.hasSuffix("/script-shell") == true)
@@ -224,11 +227,15 @@ struct ManagedToolchainTests {
             } else {
                 #expect(call.executable == selection.managerEntry)
                 if pin == pnpm11 {
-                    #expect(call.arguments == ["--pm-on-fail=ignore", "run", "--", "dev:fixture"])
+                    #expect(call.arguments == ["--pm-on-fail=ignore", "--config.config-dependencies=false", "run", "--", "dev:fixture"])
                     #expect(call.environment["pnpm_config_offline"] == "true")
                 } else {
+                    let shell = try #require(call.environment["pnpm_config_script_shell"])
+                    let launch = URL(fileURLWithPath: shell).deletingLastPathComponent()
+                    #expect(call.environment["pnpm_config_cache_dir"] == launch.appendingPathComponent("cache").path)
                     #expect(call.arguments == ["--pm-on-fail=ignore", "--runtime-on-fail=ignore", "--ignore-pnpmfile", "--offline",
-                                               "--config.verify-deps-before-run=false", "--config.shell-emulator=false", "run", "--", "dev:fixture"])
+                                               "--config.verify-deps-before-run=false", "--config.shell-emulator=false",
+                                               "--store-dir=" + launch.appendingPathComponent("store").path, "run", "--", "dev:fixture"])
                 }
                 #expect(call.environment["pnpm_config_pm_on_fail"] == "ignore")
                 #expect(call.environment["pnpm_config_runtime_on_fail"] == "ignore")
