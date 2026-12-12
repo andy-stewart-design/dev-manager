@@ -24,25 +24,25 @@ func dependencyClaimSurvivesSameBootAndOnlyVerifiedRebootRetiresIt() async throw
     do {
         let runner = ProjectRunner(journal: journal)
         await runner.recoverStaleRuns()
-        try runner.claimDependencyInstall(projectID: project.id, scope: scope, owner: owner)
-        try runner.checkSetup(projectID: project.id, scope: scope, owner: owner)
-        runner.releaseSetup(projectID: project.id, owner: owner)
-        #expect(!runner.finishDependencyInstall(projectID: project.id, owner: UUID(), cleanupConfirmed: true))
+        try runner.workspaces.claimDependencyInstall(projectID: project.id, scope: scope, owner: owner)
+        try runner.workspaces.check(projectID: project.id, scope: scope, owner: owner)
+        runner.workspaces.releaseSetup(projectID: project.id, owner: owner)
+        #expect(!runner.workspaces.finishDependencyInstall(projectID: project.id, owner: UUID(), cleanupConfirmed: true))
         #expect(!runner.canRemove(projectID: project.id))
         #expect(!(await runner.stopAll()))
-        #expect(!runner.finishDependencyInstall(projectID: project.id, owner: owner, cleanupConfirmed: false))
+        #expect(!runner.workspaces.finishDependencyInstall(projectID: project.id, owner: owner, cleanupConfirmed: false))
     }
 
     let relaunched = ProjectRunner(journal: journal)
     await relaunched.recoverStaleRuns()
     #expect(relaunched.recoveryIssue?.contains("dependency installation") == true)
     let otherID = UUID()
-    #expect(throws: WorkspaceLeaseError.conflict) { try relaunched.claimSetup(projectID: otherID, scope: aliasScope, owner: UUID()) }
+    #expect(throws: WorkspaceLeaseError.conflict) { try relaunched.workspaces.claimSetup(projectID: otherID, scope: aliasScope, owner: UUID()) }
     // An unrelated operation can record and clear alongside the unresolved one.
     let otherOwner = UUID()
-    try relaunched.claimDependencyInstall(projectID: otherID, scope: independentScope, owner: otherOwner)
+    try relaunched.workspaces.claimDependencyInstall(projectID: otherID, scope: independentScope, owner: otherOwner)
     await relaunched.recoverStaleRuns()
-    #expect(relaunched.finishDependencyInstall(projectID: otherID, owner: otherOwner, cleanupConfirmed: true))
+    #expect(relaunched.workspaces.finishDependencyInstall(projectID: otherID, owner: otherOwner, cleanupConfirmed: true))
     #expect(relaunched.canRemove(projectID: otherID))
     #expect(!relaunched.canRemove(projectID: project.id))
 
@@ -54,7 +54,51 @@ func dependencyClaimSurvivesSameBootAndOnlyVerifiedRebootRetiresIt() async throw
     await rebooted.recoverStaleRuns()
     #expect(rebooted.recoveryIssue == nil)
     #expect(rebooted.canRemove(projectID: project.id))
-    try rebooted.claimSetup(projectID: otherID, scope: aliasScope, owner: UUID())
+    try rebooted.workspaces.claimSetup(projectID: otherID, scope: aliasScope, owner: UUID())
+}
+
+@Test @MainActor
+func legacyUnconfirmedLaunchNeedsABootBaselineBeforeRecovery() throws {
+    let root = try makeRunnerTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let project = try makeProject(in: root, scriptBody: "exit 0")
+    let scope = try ProjectInspection(project.folderURL).scope
+    let url = root.appendingPathComponent("runs.json")
+    let old = RunJournalEntry(projectID: project.id.uuidString, pid: 0, pgid: 0,
+                              OSprocessStartTime: .init(seconds: 0, microseconds: 0), scope: scope)
+    try JSONEncoder().encode([old]).write(to: url)
+    let unavailable = RunJournal(url: url, bootSession: { throw CocoaError(.fileReadUnknown) })
+    #expect(unavailable.recover() == [old])
+    let boot = UUID(), nextBoot = UUID()
+    let first = RunJournal(url: url, bootSession: { boot })
+    let retained = try #require(first.recover()?.first)
+    #expect(retained.unconfirmedLaunch?.boot == boot)
+    #expect(first.recover() == [retained])
+    #expect(RunJournal(url: url, bootSession: { nextBoot }).recover()?.isEmpty == true)
+}
+
+@Test @MainActor
+func duplicateOrConflictingMarkersStayBlockedAcrossBoots() throws {
+    let root = try makeRunnerTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let project = try makeProject(in: root, scriptBody: "exit 0")
+    let scope = try ProjectInspection(project.folderURL).scope
+    let url = root.appendingPathComponent("runs.json")
+    let marker = RunJournalEntry.BootMarker(owner: UUID(), boot: UUID())
+    let launch = RunJournalEntry(projectID: project.id.uuidString, pid: 0, pgid: 0,
+                                 OSprocessStartTime: .init(seconds: 0, microseconds: 0), scope: scope,
+                                 unconfirmedLaunch: marker)
+    var install = launch
+    install.unconfirmedLaunch = nil
+    install.dependencyInstall = marker
+    var invalid = launch
+    invalid.dependencyInstall = .init(owner: UUID(), boot: marker.boot)
+    let nextBoot = UUID()
+    let journal = RunJournal(url: url, bootSession: { nextBoot })
+    for entries in [[launch, install], [invalid]] {
+        try JSONEncoder().encode(entries).write(to: url)
+        #expect(journal.recover() == entries)
+    }
 }
 
 @Test @MainActor
@@ -69,16 +113,16 @@ func dependencyClaimFailsClosedOnJournalErrors() async throws {
     let runner = ProjectRunner(journal: RunJournal(url: url, bootSession: { boot }))
     await runner.recoverStaleRuns()
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-    #expect(throws: ProjectRunnerError.dependencyOwnershipNotRecorded) {
-        try runner.claimDependencyInstall(projectID: project.id, scope: scope, owner: owner)
+    #expect(throws: WorkspaceLeaseError.dependencyOwnershipNotRecorded) {
+        try runner.workspaces.claimDependencyInstall(projectID: project.id, scope: scope, owner: owner)
     }
     #expect(runner.canStart(projectID: project.id))
     try FileManager.default.removeItem(at: url)
 
-    try runner.claimDependencyInstall(projectID: project.id, scope: scope, owner: owner)
+    try runner.workspaces.claimDependencyInstall(projectID: project.id, scope: scope, owner: owner)
     try FileManager.default.moveItem(at: url, to: backup)
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-    #expect(!runner.finishDependencyInstall(projectID: project.id, owner: owner, cleanupConfirmed: true))
+    #expect(!runner.workspaces.finishDependencyInstall(projectID: project.id, owner: owner, cleanupConfirmed: true))
     #expect(!runner.canStart(projectID: project.id))
     try FileManager.default.removeItem(at: url)
     try FileManager.default.moveItem(at: backup, to: url)

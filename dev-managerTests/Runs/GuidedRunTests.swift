@@ -103,7 +103,9 @@ struct GuidedRunTests {
         let journal = RunJournal(url: folder.appendingPathComponent("runs.json"))
         weak var owner: ProcessSupervisor?
         var stopRequested = false
-        let supervisor = ProcessSupervisor(journal: journal, output: .init(), prepareGuided: { verified in
+        let workspaces = WorkspaceOperations(journal: journal)
+        await workspaces.recover()
+        let supervisor = ProcessSupervisor(workspaces: workspaces, output: .init(), prepareGuided: { verified in
             .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"],
                                     folder: verified.snapshot.project.folderURL, environment: [:]), launchDirectory: nil)
         }, stateHandler: { id, state in
@@ -118,6 +120,47 @@ struct GuidedRunTests {
         try await until { stopRequested }
         #expect(await supervisor.stopAll())
         #expect(supervisor.activeProjectIDs.isEmpty)
+        #expect(journal.recover()?.isEmpty == true)
+    }
+
+    @Test func unconfirmedLaunchTransfersToRecoveryUntilVerifiedReboot() async throws {
+        let (folder, project) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("runs.json")
+        let boot = UUID(), nextBoot = UUID()
+        let journal = RunJournal(url: url, bootSession: { boot })
+        let runner = ProjectRunner(journal: journal, prepareGuided: { _ in
+            throw ProcessLauncherError.ownershipObservationFailed("fixture")
+        })
+        await runner.recoverStaleRuns()
+        let verified = try verifiedRunFixture(project)
+        let runID = try #require(runner.start(verified))
+        try await until { runner.state(for: project.id)?.phase == .failed }
+        #expect(!runner.canStop(projectID: project.id))
+        #expect(!runner.canStart(projectID: project.id))
+        #expect(!runner.canRemove(projectID: project.id))
+        #expect(!runner.workspaces.finishRun(projectID: project.id, owner: runID))
+        #expect(!runner.workspaces.hasDependencyOwnership(projectID: project.id))
+        #expect(runner.recoveryIssue?.contains("Restart this Mac") == true)
+        #expect(!(await runner.stopAll()))
+
+        let scope = verified.snapshot.inspection.scope
+        let relaunched = ProjectRunner(journal: journal)
+        await relaunched.recoverStaleRuns()
+        #expect(!relaunched.canStart(projectID: project.id))
+        #expect(throws: WorkspaceLeaseError.conflict) {
+            try relaunched.workspaces.claimDependencyInstall(projectID: UUID(), scope: scope, owner: UUID())
+        }
+        let unknown = ProjectRunner(journal: RunJournal(url: url, bootSession: { throw CocoaError(.fileReadUnknown) }))
+        await unknown.recoverStaleRuns()
+        #expect(!unknown.canStart(projectID: project.id))
+
+        let rebooted = ProjectRunner(journal: RunJournal(url: url, bootSession: { nextBoot }))
+        await rebooted.recoverStaleRuns()
+        #expect(rebooted.recoveryIssue == nil)
+        #expect(rebooted.canStart(projectID: project.id))
+        #expect(rebooted.canRemove(projectID: project.id))
+        #expect(await rebooted.stopAll())
         #expect(journal.recover()?.isEmpty == true)
     }
 
@@ -197,8 +240,8 @@ struct GuidedRunTests {
         #expect(!FileManager.default.fileExists(atPath: journal.url.path))
         let owner = UUID()
         let scope = try WorkspaceScope(folder: folder, metadata: ProjectMetadataReader.inspect(folder))
-        try runner.claimSetup(projectID: guided.id, scope: scope, owner: owner)
-        runner.releaseSetup(projectID: guided.id, owner: owner)
+        try runner.workspaces.claimSetup(projectID: guided.id, scope: scope, owner: owner)
+        runner.workspaces.releaseSetup(projectID: guided.id, owner: owner)
         #expect(runner.canRemove(projectID: legacy.id))
     }
 

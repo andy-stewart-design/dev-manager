@@ -64,11 +64,12 @@ nonisolated struct WorkspaceScope: Codable, Equatable, Sendable {
 }
 
 nonisolated enum WorkspaceLeaseError: LocalizedError {
-    case conflict, changed
+    case conflict, changed, dependencyOwnershipNotRecorded
     var errorDescription: String? {
         switch self {
         case .conflict: return "Another owned operation may overlap this project or workspace. Stop it and wait for cleanup before retrying."
         case .changed: return "The project folder or workspace changed before launch. Review it and try again."
+        case .dependencyOwnershipNotRecorded: return "Dependency installation did not start because its workspace ownership could not be saved."
         }
     }
 }

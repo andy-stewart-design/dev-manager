@@ -10,7 +10,7 @@ nonisolated struct RunJournalEntry: Codable, Sendable, Equatable {
         let microseconds: UInt32
     }
 
-    struct DependencyInstall: Codable, Sendable, Equatable {
+    struct BootMarker: Codable, Sendable, Equatable {
         let owner: UUID
         let boot: UUID
     }
@@ -21,18 +21,18 @@ nonisolated struct RunJournalEntry: Codable, Sendable, Equatable {
     let OSprocessStartTime: ProcessStartTime
     var scope: WorkspaceScope? = nil
     var observedDescendantGroups: [Int32]? = nil
-    var dependencyInstall: DependencyInstall? = nil
+    // Keep the original dependencyInstall key for journals from earlier builds.
+    var dependencyInstall: BootMarker? = nil
+    var unconfirmedLaunch: BootMarker? = nil
 
-    static func dependencyInstall(projectID: UUID, scope: WorkspaceScope, owner: UUID, boot: UUID) -> Self {
-        .init(projectID: projectID.uuidString, pid: 0, pgid: 0,
-              OSprocessStartTime: .init(seconds: 0, microseconds: 0), scope: scope,
-              dependencyInstall: .init(owner: owner, boot: boot))
-    }
+    var marker: BootMarker? { dependencyInstall ?? unconfirmedLaunch }
 
-    var hasValidDependencyOwnership: Bool {
-        dependencyInstall != nil && UUID(uuidString: projectID) != nil && scope?.hasPhysicalIdentity == true
+    /// A marker can reserve a workspace but never identifies a process to signal.
+    /// Older unconfirmed launches used the same zero fields without a boot ID.
+    var isReservation: Bool {
+        UUID(uuidString: projectID) != nil && scope?.hasPhysicalIdentity == true
             && pid == 0 && pgid == 0 && OSprocessStartTime == .init(seconds: 0, microseconds: 0)
-            && observedDescendantGroups == nil
+            && observedDescendantGroups == nil && (dependencyInstall == nil || unconfirmedLaunch == nil)
     }
 }
 
@@ -46,22 +46,34 @@ nonisolated struct RunJournal: Sendable {
         self.bootSession = bootSession
     }
 
-    func dependencyEntry(projectID: UUID, scope: WorkspaceScope, owner: UUID) -> RunJournalEntry? {
+    func recordDependencyInstall(projectID: UUID, scope: WorkspaceScope, owner: UUID) -> RunJournalEntry? {
         guard let boot = try? bootSession() else { return nil }
-        return .dependencyInstall(projectID: projectID, scope: scope, owner: owner, boot: boot)
+        let entry = RunJournalEntry(projectID: projectID.uuidString, pid: 0, pgid: 0,
+            OSprocessStartTime: .init(seconds: 0, microseconds: 0), scope: scope,
+            dependencyInstall: .init(owner: owner, boot: boot))
+        return recordReservation(entry) ? entry : nil
     }
 
-    func recordDependencyInstall(_ entry: RunJournalEntry) -> Bool {
-        guard entry.hasValidDependencyOwnership, let marker = entry.dependencyInstall,
-              var entries = load(), !entries.contains(where: { $0.dependencyInstall?.owner == marker.owner }) else { return false }
+    func recordUnconfirmed(projectID: UUID, scope: WorkspaceScope, owner: UUID) -> (entry: RunJournalEntry, recorded: Bool) {
+        // Unlike a pending install, the launch may already have happened. Even
+        // if the boot lookup fails, retain a reservation for later recovery.
+        let marker = (try? bootSession()).map { RunJournalEntry.BootMarker(owner: owner, boot: $0) }
+        let entry = RunJournalEntry(projectID: projectID.uuidString, pid: 0, pgid: 0,
+            OSprocessStartTime: .init(seconds: 0, microseconds: 0), scope: scope, unconfirmedLaunch: marker)
+        return (entry, recordReservation(entry))
+    }
+
+    private func recordReservation(_ entry: RunJournalEntry) -> Bool {
+        guard entry.isReservation, var entries = load() else { return false }
+        if let owner = entry.marker?.owner, entries.contains(where: { $0.marker?.owner == owner }) { return false }
         entries.append(entry)
         return save(entries)
     }
 
     func removeDependencyInstall(_ entry: RunJournalEntry) -> Bool {
-        guard entry.hasValidDependencyOwnership, let marker = entry.dependencyInstall,
+        guard entry.isReservation, let marker = entry.dependencyInstall,
               var entries = load(requireJournal: true) else { return false }
-        let matches = entries.indices.filter { entries[$0].dependencyInstall?.owner == marker.owner }
+        let matches = entries.indices.filter { entries[$0].marker?.owner == marker.owner }
         guard matches.count == 1, let index = matches.first, entries[index] == entry else { return false }
         entries.remove(at: index)
         return save(entries)
@@ -89,18 +101,11 @@ nonisolated struct RunJournal: Sendable {
         }
     }
 
-    func recordUnconfirmed(projectID: UUID, scope: WorkspaceScope) -> Bool {
-        update { entries in
-            entries.append(.init(projectID: projectID.uuidString, pid: 0, pgid: 0,
-                                 OSprocessStartTime: .init(seconds: 0, microseconds: 0), scope: scope))
-        }
-    }
-
     @discardableResult
     func remove(projectID: UUID, identity: ProcessIdentity) -> Bool {
         update { entries in
             entries.removeAll {
-                $0.dependencyInstall == nil && $0.projectID == projectID.uuidString &&
+                $0.marker == nil && $0.projectID == projectID.uuidString &&
                 $0.pid == identity.processID && $0.pgid == identity.processGroupID &&
                 $0.OSprocessStartTime == identity.startTime
             }
@@ -110,14 +115,14 @@ nonisolated struct RunJournal: Sendable {
     /// Performs all recovery inspection and bounded signaling away from the main actor.
     func recover(retaining retained: [RunJournalEntry] = [], requireJournal: Bool = false) -> [RunJournalEntry]? {
         guard var entries = load(requireJournal: requireJournal) else { return nil }
-        // A missing record is not evidence of cleanup. Retain the exact install
+        // A missing record is not evidence of cleanup. Retain the exact boot
         // marker or recheck the run identity and every known group.
         let loaded = entries
         for entry in retained {
             if let index = entries.firstIndex(where: {
                 $0.projectID == entry.projectID && $0.pid == entry.pid && $0.pgid == entry.pgid &&
                     $0.OSprocessStartTime == entry.OSprocessStartTime && $0.scope == entry.scope &&
-                    $0.dependencyInstall == entry.dependencyInstall
+                    $0.dependencyInstall == entry.dependencyInstall && $0.unconfirmedLaunch == entry.unconfirmedLaunch
             }) {
                 if let groups = entry.observedDescendantGroups {
                     entries[index].observedDescendantGroups = Set(entries[index].observedDescendantGroups ?? [])
@@ -128,19 +133,26 @@ nonisolated struct RunJournal: Sendable {
             }
         }
         if entries != loaded, !save(entries) { return nil }
-        let dependencyMarkers = entries.compactMap(\.dependencyInstall)
-        let dependencyOwners = Dictionary(grouping: dependencyMarkers, by: \.owner)
-        let currentBoot = dependencyMarkers.isEmpty ? nil : try? bootSession()
+        let markers = entries.flatMap { [$0.dependencyInstall, $0.unconfirmedLaunch].compactMap { $0 } }
+        let owners = Dictionary(grouping: markers, by: \.owner)
+        let currentBoot = entries.contains { $0.isReservation } ? try? bootSession() : nil
         for index in entries.indices.reversed() {
             let entry = entries[index]
-            if let marker = entry.dependencyInstall {
-                // A boot change proves the command from that boot is no longer
-                // running, not that installation succeeded. Never signal from a marker.
-                if entry.hasValidDependencyOwnership, dependencyOwners[marker.owner]?.count == 1,
+            if let marker = entry.marker {
+                // Only a verified change of boot can retire an unresolved marker.
+                // Invalid or duplicate ownership never authorizes cleanup or signaling.
+                if entry.isReservation, owners[marker.owner]?.count == 1,
                    let currentBoot, currentBoot != marker.boot {
                     entries.remove(at: index)
                     guard save(entries) else { return nil }
                 }
+                continue
+            }
+            if entry.isReservation, let currentBoot {
+                // Legacy launches have no known boot. Establish a baseline now;
+                // retain the block until a subsequent boot proves cleanup.
+                entries[index].unconfirmedLaunch = .init(owner: UUID(), boot: currentBoot)
+                guard save(entries) else { return nil }
                 continue
             }
             guard entry.pid > 0, entry.pid == entry.pgid else { continue }

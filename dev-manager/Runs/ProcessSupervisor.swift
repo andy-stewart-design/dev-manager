@@ -9,17 +9,16 @@ nonisolated enum WebsiteOpeningPreparation: Sendable {
 @MainActor
 final class ProcessSupervisor {
     typealias GuidedPreparation = @MainActor @Sendable (VerifiedProject) async throws -> PreparedScript
-    let leases = WorkspaceLeaseRegistry()
+    private let workspaces: WorkspaceOperations
     private let output: ProjectOutputHistory
-    private let journal: RunJournal
     private let prepareGuided: GuidedPreparation?
     private let currentProject: (@MainActor (UUID) -> Project?)?
     private let stateHandler: (UUID, RunState) -> Void
 
-    init(journal: RunJournal, output: ProjectOutputHistory, prepareGuided: GuidedPreparation? = nil,
+    init(workspaces: WorkspaceOperations, output: ProjectOutputHistory, prepareGuided: GuidedPreparation? = nil,
          currentProject: (@MainActor (UUID) -> Project?)? = nil, stateHandler: @escaping (UUID, RunState) -> Void) {
         self.output = output
-        self.journal = journal
+        self.workspaces = workspaces
         self.prepareGuided = prepareGuided
         self.currentProject = currentProject
         self.stateHandler = stateHandler
@@ -31,7 +30,6 @@ final class ProcessSupervisor {
         var identity: ProcessIdentity?
         var prepared: PreparedScript?
         var journaled = false
-        let scope: WorkspaceScope
         let logBuffer: LogBuffer
         var phase: RunPhase = .launching
         var message: String? = "Checking the selected script and local managed tools…"
@@ -50,9 +48,8 @@ final class ProcessSupervisor {
         var cleanupTask: Task<StopResult, Never>?
         var stopRequested = false
 
-        init(projectID: UUID, runID: UUID, scope: WorkspaceScope, logBuffer: LogBuffer) {
+        init(projectID: UUID, runID: UUID, logBuffer: LogBuffer) {
             self.logBuffer = logBuffer
-            self.scope = scope
             self.projectID = projectID
             self.runID = runID
         }
@@ -63,14 +60,10 @@ final class ProcessSupervisor {
     var activeProjectIDs: Set<UUID> { Set(activeRuns.keys) }
 
     func canStart(projectID: UUID) -> Bool {
-        activeRuns[projectID] == nil
+        activeRuns[projectID] == nil && workspaces.canClaim(projectID: projectID)
     }
 
     func canStop(projectID: UUID) -> Bool { activeRuns[projectID] != nil }
-
-    func canRemove(projectID: UUID) -> Bool {
-        activeRuns[projectID] == nil
-    }
 
     @discardableResult
     func start(_ verified: VerifiedProject, onInvalidated: @escaping @MainActor () -> Void = {}) -> UUID? {
@@ -88,14 +81,14 @@ final class ProcessSupervisor {
         let scope = snapshot.inspection.scope
         do {
             try revalidate(snapshot)
-            try leases.acquire(scope, owner: runID)
+            try workspaces.claimRun(projectID: project.id, scope: scope, owner: runID)
         } catch {
             stateHandler(project.id, RunState(id: runID, processID: nil, processGroupID: nil, phase: .failed, message: actionableMessage(for: error), cleanupError: nil))
             if (error as? ManagedStoreError) == .stale { onInvalidated() }
             return nil
         }
 
-        let run = ActiveRun(projectID: project.id, runID: runID, scope: scope, logBuffer: output.buffer(for: project.id))
+        let run = ActiveRun(projectID: project.id, runID: runID, logBuffer: output.buffer(for: project.id))
         activeRuns[project.id] = run
         publish(run)
 
@@ -131,7 +124,7 @@ final class ProcessSupervisor {
             throw CancellationError()
         }
         try revalidate(snapshot)
-        try leases.check(scope, owner: runID)
+        try workspaces.check(projectID: project.id, scope: scope, owner: runID)
         guard prepared.invocation.folder.path == project.folderURL.path,
               let target = scope.target.ancestry.last else { throw WorkspaceLeaseError.changed }
         let label = prepared.outputCommand.map { "[RUN] \($0)" } ?? "[RUN]"
@@ -160,7 +153,8 @@ final class ProcessSupervisor {
         guard let process else {
             if let error, isUnresolvedLaunch(error) {
                 run.phase = .failed
-                let recorded = journal.recordUnconfirmed(projectID: project.id, scope: run.scope)
+                let recorded = workspaces.retainUnconfirmedLaunch(projectID: project.id, owner: runID)
+                activeRuns.removeValue(forKey: project.id)
                 run.cleanupError = "Launch cleanup is unconfirmed; the workspace remains reserved. \(error.localizedDescription)" +
                     (recorded ? "" : " The unresolved scope could not be saved to the run record.")
                 run.message = run.cleanupError
@@ -177,14 +171,15 @@ final class ProcessSupervisor {
             return
         }
 
-        run.identity = ProcessIdentity(processID: process.processID, processGroupID: process.processGroupID, startTime: process.startTime)
-        run.journaled = journal.record(projectID: project.id, identity: run.identity!, scope: run.scope)
+        let identity = ProcessIdentity(processID: process.processID, processGroupID: process.processGroupID, startTime: process.startTime)
+        run.identity = identity
+        run.journaled = workspaces.recordRun(projectID: project.id, owner: runID, identity: identity)
         if !run.journaled {
             run.stopRequested = true
             run.cleanupError = "Could not record process ownership; stopping the command."
         }
         // Create discovery before the pipe readers so the first output chunk is retained.
-        run.siteDiscovery = SiteDiscoveryCoordinator(identity: run.identity!) { [weak self, weak run] state in
+        run.siteDiscovery = SiteDiscoveryCoordinator(identity: identity) { [weak self, weak run] state in
             guard let self, let run, self.activeRuns[project.id]?.runID == runID else { return }
             run.siteDiscoveryState = state
             self.publish(run)
@@ -237,8 +232,6 @@ final class ProcessSupervisor {
         run.stopRequested = true
         run.siteDiscovery?.cancel()
         run.launchTask?.cancel()
-        // A launch without a verifiable identity cannot be stopped by retrying.
-        guard run.identity != nil || run.cleanupError == nil else { return }
         run.phase = .stopping
         run.message = forQuit ? "Stopping for application quit…" :
             (run.identity.map { "Stopping owned process group \($0.processGroupID)…" } ?? "Cancelling pending launch…")
@@ -370,8 +363,7 @@ final class ProcessSupervisor {
             publish(run)
             return
         }
-        if let identity = run.identity, run.journaled,
-           !journal.remove(projectID: run.projectID, identity: identity) {
+        guard workspaces.finishRun(projectID: run.projectID, owner: run.runID) else {
             run.cleanupError = "Could not clear the owned run record; the workspace remains reserved."
             run.message = run.cleanupError
             run.phase = .failed
@@ -383,7 +375,6 @@ final class ProcessSupervisor {
         if run.message == "Owned process group stopped." { run.message = "" }
         publish(run)
         activeRuns.removeValue(forKey: run.projectID)
-        leases.release(owner: run.runID)
     }
 
     private func exitMessage(_ exit: ProcessExit) -> String {

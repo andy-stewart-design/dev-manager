@@ -91,6 +91,7 @@ final class ProjectWorkflow: ObservableObject {
     @Published private(set) var states: [UUID: State] = [:]
     private let projects: ProjectStore
     private let runner: ProjectRunner
+    private var workspaces: WorkspaceOperations { runner.workspaces }
     private let store: Store?
     private let storeIssue: String?
     private var reviews: [UUID: Review] = [:]
@@ -201,7 +202,7 @@ final class ProjectWorkflow: ObservableObject {
     }
 
     func canChangeProject(projectID: UUID) -> Bool {
-        !stopping && tasks[projectID] == nil && jobs[projectID] == nil && !runner.hasDependencyOwnership(projectID: projectID)
+        !stopping && tasks[projectID] == nil && jobs[projectID] == nil && !workspaces.hasDependencyOwnership(projectID: projectID)
     }
 
     func removeProject(_ project: Project) throws {
@@ -232,7 +233,7 @@ final class ProjectWorkflow: ObservableObject {
         guard !Task.isCancelled, !stopping, projects.currentProjectForLaunch(id)?.guidedScript != nil,
               unopenedGuidedProjects.remove(id) != nil,
               tasks[id] == nil, jobs[id] == nil, reviews[id] == nil, dependencyStates[id] == nil,
-              !runner.hasDependencyOwnership(projectID: id), states[id]?.phase == .unchecked else { return }
+              !workspaces.hasDependencyOwnership(projectID: id), states[id]?.phase == .unchecked else { return }
         refresh(projectID: id)
         await tasks[id]?.value
     }
@@ -282,9 +283,9 @@ final class ProjectWorkflow: ObservableObject {
         let lease = UUID()
         do {
             try validate(review.binding)
-            try runner.claimSetup(projectID: projectID, scope: review.binding.inspection.scope, owner: lease)
+            try workspaces.claimSetup(projectID: projectID, scope: review.binding.inspection.scope, owner: lease)
             guard let id = store.approve(review.approval) else {
-                runner.releaseSetup(projectID: projectID, owner: lease)
+                workspaces.releaseSetup(projectID: projectID, owner: lease)
                 throw ManagedStoreError.stopping
             }
             jobs[projectID] = Job(id: id, lease: lease, review: review)
@@ -356,7 +357,7 @@ final class ProjectWorkflow: ObservableObject {
         let owner = UUID()
         do {
             try backend.validateApproval(review)
-            try runner.claimDependencyInstall(projectID: id, scope: review.scope, owner: owner)
+            try workspaces.claimDependencyInstall(projectID: id, scope: review.scope, owner: owner)
         } catch {
             dependencyStates[id] = .init(phase: .failed(error.localizedDescription), disclosure: disclosure, scope: nil)
             if (error as? ManagedStoreError) == .stale { refresh(projectID: id) }
@@ -383,7 +384,7 @@ final class ProjectWorkflow: ObservableObject {
             do {
                 try Task.checkCancellation()
                 let result = try await backend.execute(approved: review, checkClaim: { projectID, scope in
-                    try self.runner.checkSetup(projectID: projectID, scope: scope, owner: owner)
+                    try self.workspaces.check(projectID: projectID, scope: scope, owner: owner)
                 }, onDispatch: {
                     dispatched = true
                     output.begin("[INSTALL] \(disclosure.command.outputCommand)", operationID: owner)
@@ -405,7 +406,7 @@ final class ProjectWorkflow: ObservableObject {
             }
             // Complete the display before releasing the lease to another operation.
             if dispatched { inbox.finish() }
-            let cleared = runner.finishDependencyInstall(projectID: id, owner: owner, cleanupConfirmed: cleanupConfirmed)
+            let cleared = workspaces.finishDependencyInstall(projectID: id, owner: owner, cleanupConfirmed: cleanupConfirmed)
             if cleared, let completedResult { dependencyHistory.record(completedResult, for: id) }
             if !cleared {
                 let message = unresolvedDetail ?? "Dependency installation ownership could not be cleared from the operation journal."
@@ -435,7 +436,7 @@ final class ProjectWorkflow: ObservableObject {
 
     /// Historical display only. It never supplies live state, output, or approval.
     func lastDependencyInstall(projectID id: UUID) -> DependencyInstallHistory.Record? {
-        guard dependencyStates[id] == nil, !runner.isRecovering, !runner.hasDependencyOwnership(projectID: id) else { return nil }
+        guard dependencyStates[id] == nil, !workspaces.isRecovering, !workspaces.hasDependencyOwnership(projectID: id) else { return nil }
         return dependencyHistory[id]
     }
 
@@ -469,15 +470,7 @@ final class ProjectWorkflow: ObservableObject {
         }
     }
 
-    var ownedProjectIDs: Set<UUID> {
-        Set(jobs.keys).union(dependencyStates.compactMap { id, state in
-            switch state.phase {
-            case .pending, .working, .unresolved: return id
-            case .cancelling: return state.scope == nil ? nil : id
-            default: return nil
-            }
-        })
-    }
+    var ownedProjectIDs: Set<UUID> { workspaces.mutationProjectIDs }
 
     func beginTermination() {
         guard !stopping else { return }
@@ -518,7 +511,7 @@ final class ProjectWorkflow: ObservableObject {
     private func inspectProject(_ id: UUID, setupRequested: Bool, retaining pairing: Tools.Selection? = nil) {
         guard !stopping, tasks[id] == nil, jobs[id] == nil,
               projects.projects.contains(where: { $0.id == id && $0.guidedScript != nil }) else { return }
-        if setupRequested, reviews[id] != nil || dependencyReviews[id] != nil || runner.hasDependencyOwnership(projectID: id) { return }
+        if setupRequested, reviews[id] != nil || dependencyReviews[id] != nil || workspaces.hasDependencyOwnership(projectID: id) { return }
         if let token = dependencyStates[id]?.disclosure?.id { declineDependencyInstall(projectID: id, approvalID: token) }
         let previous = pairing ?? states[id]?.summary?.pairing
         reviews[id] = nil
@@ -595,11 +588,11 @@ final class ProjectWorkflow: ObservableObject {
                     publish(id, .attention("Installed tools could not be verified. Setup will not replace them."), observed)
                 } else if observed.missing.isEmpty {
                     let lease = setupRequested ? UUID() : nil
-                    if let lease { try runner.claimSetup(projectID: id, scope: initial.inspection.scope, owner: lease) }
-                    defer { if let lease { runner.releaseSetup(projectID: id, owner: lease) } }
+                    if let lease { try workspaces.claimSetup(projectID: id, scope: initial.inspection.scope, owner: lease) }
+                    defer { if let lease { workspaces.releaseSetup(projectID: id, owner: lease) } }
                     let pairing = try await verify(observed, store: store)
                     if let lease {
-                        try runner.checkSetup(projectID: id, scope: initial.inspection.scope, owner: lease)
+                        try workspaces.check(projectID: id, scope: initial.inspection.scope, owner: lease)
                     }
                     try validate(initial)
                     try Task.checkCancellation()
@@ -699,7 +692,7 @@ final class ProjectWorkflow: ObservableObject {
             try self.validate(initial)
             let id = initial.project.id
             if let job = self.jobs[id] {
-                try self.runner.checkSetup(projectID: id, scope: initial.inspection.scope, owner: job.lease)
+                try self.workspaces.check(projectID: id, scope: initial.inspection.scope, owner: job.lease)
             }
             return inputs
         }
@@ -773,7 +766,7 @@ final class ProjectWorkflow: ObservableObject {
             let verified = Summary(resolution: original.resolution,
                                    observations: Dictionary(uniqueKeysWithValues: pins.map { ($0, .verified) }), verified: nil)
             do {
-                try runner.checkSetup(projectID: id, scope: job.review.binding.inspection.scope, owner: job.lease)
+                try workspaces.check(projectID: id, scope: job.review.binding.inspection.scope, owner: job.lease)
                 try publishReady(verified, pairing: pairing, input: job.review.binding, saveChoices: true)
             } catch {
                 publish(id, error is CancellationError ? .cancelled : .failed(error.localizedDescription))
@@ -795,7 +788,7 @@ final class ProjectWorkflow: ObservableObject {
     }
 
     private func release(_ job: Job, projectID: UUID) {
-        runner.releaseSetup(projectID: projectID, owner: job.lease)
+        workspaces.releaseSetup(projectID: projectID, owner: job.lease)
         jobs[projectID] = nil
     }
 }
