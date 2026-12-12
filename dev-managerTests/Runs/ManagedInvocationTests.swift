@@ -27,21 +27,44 @@ struct ManagedInvocationTests {
         ])
     }
 
-    @Test func lifecycleShellPrecedesLocalNodeAndKeepsOriginalArgumentsAndOtherBins() async throws {
+    @Test func lifecycleShellPinsBothToolsAndPreservesArgumentsAndOtherBins() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + " 'quoted'")
         let local = folder.appendingPathComponent("node_modules/.bin")
         try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        for name in ["node", "other"] {
+        for name in ["node", "npm", "pnpm", "other"] {
             try FileManager.default.createSymbolicLink(at: local.appendingPathComponent(name),
                                                        withDestinationURL: URL(fileURLWithPath: "/usr/bin/false"))
         }
-        let shell = try ManagedToolchain.lifecycleShell(in: folder, node: URL(fileURLWithPath: "/bin/echo"))
+        let node = try #require(ManagedToolchain.Pin(tool: .node, version: "24.2.0"))
         let literal = "$(not-a-command); *"
-        let result = await StructuredInvocation(executable: shell, arguments: ["-c", #"node "$1"; command -v other"#, "script", literal],
-                                                folder: folder, environment: ["PATH": local.path + ":/bin"]).run(timeout: 8)
-        #expect(result.succeeded)
-        #expect(result.stdout == literal + "\n" + local.appendingPathComponent("other").path + "\n")
+        for tool in [ManagedToolchain.Tool.npm, .pnpm] {
+            let manager = try #require(ManagedToolchain.Pin(tool: tool, version: "12.0.0"))
+            let entry = folder.appendingPathComponent(tool.rawValue)
+            // A stand-in CLI reports its path and final two arguments, ignoring fixed manager controls.
+            let helper = """
+            #!/bin/sh
+            while [ "$#" -gt 2 ]; do shift; done
+            printf '%s\\n' "$0" "$1" "$2"
+            """
+            try Data(helper.utf8).write(to: entry)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: entry.path)
+            let selection = ManagedToolchain.Selection(node: node, nodeExecutable: URL(fileURLWithPath: "/bin/sh"),
+                                                       manager: manager, managerEntry: entry, bundledNpm: false)
+            let install = try ManagedToolchain.dependencyInstallCommand(for: selection, locked: true)
+            for workload in [ManagedExecutionEnvironment.Workload.script("dev"), .install(install)] {
+                let launch = try ManagedExecutionEnvironment(selection: selection, workload: workload, folder: folder,
+                                                              context: (folder, [:]))
+                defer { try? launch.prepared.removeLaunchDirectory() }
+                let shell = try #require(launch.prepared.invocation.environment["npm_config_script_shell"])
+                let script = #"node -c 'echo node' && "$1" run "$2" && command -v other"#
+                let result = await StructuredInvocation(executable: URL(fileURLWithPath: shell),
+                    arguments: ["-c", script, "script", tool.rawValue, literal], folder: folder,
+                    environment: ["PATH": local.path + ":/bin"]).run(timeout: 8)
+                #expect(result.succeeded)
+                #expect(result.stdout == "node\n\(entry.path)\nrun\n\(literal)\n\(local.path)/other\n")
+            }
+        }
     }
 
     @Test func streamsLiveOutputWithoutChangingBoundedCapture() async {

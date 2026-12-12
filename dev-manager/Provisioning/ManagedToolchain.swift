@@ -43,7 +43,8 @@ actor ManagedToolchain {
 
         var name: String { "\(tool.rawValue)@\(version)" }
         fileprivate var request: String { "\(tool.backend)@\(version)" }
-        var supported: Bool { tool != .pnpm || ManagedToolchain.supportedPnpmMajors.contains(components[0]) }
+        var majorVersion: UInt64 { components[0] }
+        var supported: Bool { tool != .pnpm || ManagedToolchain.supportedPnpmMajors.contains(majorVersion) }
     }
 
     /// The complete literal command to disclose, before any preparation or launch.
@@ -80,7 +81,7 @@ actor ManagedToolchain {
                              locked ? "--frozen-lockfile" : "--no-frozen-lockfile"]
             // v11 has a generic config override. v12 startup must see no
             // config dependencies; dependency review rejects that setting.
-            switch pin.components[0] {
+            switch pin.majorVersion {
             case 11: arguments.append("--config.config-dependencies=false")
             case 12: break
             default: throw Attention.unsupported(pin.name)
@@ -305,9 +306,8 @@ actor ManagedToolchain {
                                                                     rows: rows, mise: mise, context: context).manager
                         } else {
                             let entry = try await locate(pin, command: .pnpm, rows: rows, mise: mise, context: context)
-                            let env = try managerEnvironment(pin, node: nil, context: context)
-                            _ = try await version(executable: entry, arguments: managerArguments(pin, entry: entry) + ["--version"],
-                                                  expected: pin.version, name: pin.name, context: (context.cwd, env))
+                            let probe = try ManagedExecutionEnvironment.managerProbe(pin, entry: entry, node: nil, context: context)
+                            _ = try await version(probe, expected: pin.version, name: pin.name)
                             installed.insert(pin)
                         }
                     } catch let failure as Attention {
@@ -607,8 +607,8 @@ actor ManagedToolchain {
 
     private func resolveNode(_ pin: Pin, rows: [Installed], mise: URL, context: Context) async throws -> URL {
         let node = try await locate(pin, command: .node, rows: rows, mise: mise, context: context)
-        _ = try await version(executable: node, arguments: ["--version"], expected: "v" + pin.version,
-                              name: pin.name, context: context)
+        let probe = StructuredInvocation(executable: node, arguments: ["--version"], folder: context.cwd, environment: context.environment)
+        _ = try await version(probe, expected: "v" + pin.version, name: pin.name)
         return node
     }
 
@@ -642,11 +642,8 @@ actor ManagedToolchain {
         let entry = try await locate(requested ?? node, command: requested?.tool ?? .npm,
                                      rows: rows, mise: mise, context: context)
         let tool = requested?.tool ?? .npm
-        let env = try managerEnvironment(requested, node: nodeExecutable, context: context)
-        let output = try await version(executable: tool == .npm ? nodeExecutable : entry,
-                                       arguments: managerArguments(requested, entry: entry) + ["--version"],
-                                       expected: requested?.version, name: requested?.name ?? "bundled npm",
-                                       context: (context.cwd, env))
+        let probe = try ManagedExecutionEnvironment.managerProbe(requested, entry: entry, node: nodeExecutable, context: context)
+        let output = try await version(probe, expected: requested?.version, name: requested?.name ?? "bundled npm")
         guard let pin = Pin(tool: tool, version: output) else { throw Attention.probeFailed("bundled npm") }
         return Selection(node: node, nodeExecutable: nodeExecutable, manager: pin, managerEntry: entry,
                          bundledNpm: requested == nil)
@@ -684,8 +681,7 @@ actor ManagedToolchain {
         return String(cString: resolved)
     }
 
-    private typealias Context = (cwd: URL, environment: [String: String])
-    private static let systemPath = "/usr/bin:/bin"
+    private typealias Context = ManagedExecutionEnvironment.Context
 
     private func provider(create: Bool, validating node: Pin? = nil) async throws -> (URL, Context) {
         do {
@@ -713,7 +709,7 @@ actor ManagedToolchain {
         try directory(root)
         let cwd = root.appendingPathComponent("context")
         try directory(cwd)
-        var env = ["LANG": "C", "LC_ALL": "C", "PATH": Self.systemPath,
+        var env = ["LANG": "C", "LC_ALL": "C", "PATH": ManagedExecutionEnvironment.systemPath,
                    "MISE_OFFLINE": "1", "MISE_AUTO_INSTALL": "0", "MISE_NOT_FOUND_AUTO_INSTALL": "0", "MISE_VERSION_CHECK": "0",
                    "MISE_NODE_COMPILE": "0", "MISE_NODE_VERIFY": "1", "MISE_NODE_NPM_SHIM": "0",
                    "MISE_NODE_COREPACK": "0", "MISE_NODE_DEFAULT_PACKAGES_FILE": "/dev/null"]
@@ -732,9 +728,9 @@ actor ManagedToolchain {
         var env = context.environment
         env["MISE_OFFLINE"] = offline ? "1" : "0"
         let stdoutCapture: ProvisioningStdoutCapture = arguments.contains("--json") ? .managedJSON : .diagnosticTail
-        let result = try await invoke(mise, ["--no-config", "--no-hooks"] + arguments,
-                                      context: (context.cwd, env), timeout: timeout, stdoutCapture: stdoutCapture,
-                                      onDispatch: onDispatch)
+        let invocation = StructuredInvocation(executable: mise, arguments: ["--no-config", "--no-hooks"] + arguments,
+                                              folder: context.cwd, environment: env, stdoutCapture: stdoutCapture)
+        let result = try await invoke(invocation, timeout: timeout, onDispatch: onDispatch)
         guard result.succeeded, result.terminationStatus == 0, !result.timedOut,
               arguments.first == "install" || !result.stdoutTruncated else {
             throw Attention.cliFailed(arguments.joined(separator: " "))
@@ -742,25 +738,22 @@ actor ManagedToolchain {
         return result.stdout
     }
 
-    private func version(executable: URL, arguments: [String], expected: String?, name: String,
-                         context: Context) async throws -> String {
-        let result = try await invoke(executable, arguments, context: context)
+    private func version(_ probe: StructuredInvocation, expected: String?, name: String) async throws -> String {
+        let result = try await invoke(probe)
         let output = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         guard result.succeeded, result.terminationStatus == 0, !result.timedOut, !result.stdoutTruncated,
               expected == nil || output == expected else { throw Attention.probeFailed(name) }
         return output
     }
 
-    private func invoke(_ executable: URL, _ arguments: [String], context: Context,
+    private func invoke(_ invocation: StructuredInvocation,
                         timeout: TimeInterval = ProvisioningConfiguration.commandTimeout,
-                        stdoutCapture: ProvisioningStdoutCapture = .diagnosticTail,
                         onDispatch: () -> Void = {}) async throws -> ProvisioningProcessResult {
         try Task.checkCancellation()
         // From this point the runner may start a process; treat it as dispatched.
         onDispatch()
-        let result = await run(.init(executable: executable, arguments: arguments, folder: context.cwd,
-                                     environment: context.environment, stdoutCapture: stdoutCapture), timeout)
-        if result.cleanupUnconfirmed { throw Attention.cleanupUnconfirmed(executable.lastPathComponent) }
+        let result = await run(invocation, timeout)
+        if result.cleanupUnconfirmed { throw Attention.cleanupUnconfirmed(invocation.executable.lastPathComponent) }
         try Task.checkCancellation()
         return result
     }
@@ -794,13 +787,9 @@ actor ManagedToolchain {
         return .init(prepared: prepared, target: target)
     }
 
-    private enum Workload {
-        case script(String)
-        case install(DependencyInstallCommand)
-    }
-
     private func prepareWorkload(node: Pin, manager: Manager, folder: URL,
-                                 managerRequirement: ProjectResolution.Requirement?, workload: Workload) async throws -> PreparedScript {
+                                 managerRequirement: ProjectResolution.Requirement?,
+                                 workload: ManagedExecutionEnvironment.Workload) async throws -> PreparedScript {
         guard folder.isFileURL, folder.path.hasPrefix("/"), !folder.path.contains("\0") else { throw Attention.workloadBlocked }
         var info = stat()
         guard let path = Self.canonicalPath(folder.path), lstat(path, &info) == 0,
@@ -810,35 +799,13 @@ actor ManagedToolchain {
         forget(node: node, manager: manager)
         let (mise, context) = try await provider(create: false, validating: node)
         let selection = try await resolve(node: node, manager: manager, mise: mise, context: context)
-        if case .install(let install) = workload, install.selection != selection { throw ManagedStoreError.stale }
         if let managerRequirement, !managerRequirement.matches(selection.manager) {
             throw Attention.unverified(selection.manager.name)
         }
-        let launch = context.cwd.appendingPathComponent(UUID().uuidString)
-        guard mkdir(launch.path, 0o700) == 0 else { throw Attention.workloadBlocked }
-        var cleanup = true
-        defer { if cleanup { try? FileManager.default.removeItem(at: launch) } }
+        let launch = try ManagedExecutionEnvironment(selection: selection, workload: workload, folder: folder, context: context)
         do {
-            let shell = try Self.lifecycleShell(in: launch, node: selection.nodeExecutable)
             let pin = selection.manager
-            let npm = pin.tool == .npm
-            let executable = npm ? selection.nodeExecutable : selection.managerEntry
-            var env = try managerEnvironment(pin, node: selection.nodeExecutable, context: context)
-            env["PATH"] = launch.appendingPathComponent("bin").path + ":" + Self.systemPath
-            env["npm_config_script_shell"] = shell.path
-            if !npm { env["pnpm_config_script_shell"] = shell.path }
-            var controls = try managerArguments(pin, entry: selection.managerEntry)
-            if npm { controls.append("--script-shell=" + shell.path) }
-            // Install approval never runs a probe in the mutable checkout.
-            // Run retains its existing project-context verification.
-            let probeFolder: URL
-            switch workload {
-            case .script: probeFolder = folder
-            case .install: probeFolder = context.cwd
-            }
-            let projectContext = (cwd: probeFolder, environment: env)
-            _ = try await version(executable: executable, arguments: controls + ["--version"], expected: pin.version,
-                                      name: pin.name, context: projectContext)
+            _ = try await version(launch.probe, expected: pin.version, name: pin.name)
             guard try await resolve(node: node, manager: manager, mise: mise, context: context) == selection else {
                 if case .install = workload { throw ManagedStoreError.stale }
                 throw Attention.unverified(pin.name)
@@ -846,104 +813,13 @@ actor ManagedToolchain {
             try requireReadable(node: node, manager: manager)
             facts.selections.append(selection)
             try Task.checkCancellation()
-            let arguments: [String]
-            let outputCommand: String?
-            switch workload {
-            case .install(let install):
-                // Only this literal launch gets network access. Probes and Run
-                // still use the original offline controls and private config.
-                env["npm_config_offline"] = "false"
-                if !npm { env["pnpm_config_offline"] = "false" }
-                arguments = install.arguments
-                outputCommand = nil
-            case .script(let script):
-                arguments = controls + [npm ? "run-script" : "run", "--", script]
-                let displayScript = script.allSatisfy { $0.isLetter || $0.isNumber || "-_.:".contains($0) }
-                    ? script : script.debugDescription
-                outputCommand = "\(pin.tool.rawValue) run \(displayScript)"
-            }
-            cleanup = false
-            return .init(invocation: .init(executable: executable, arguments: arguments, folder: folder,
-                                           environment: env), launchDirectory: launch, outputCommand: outputCommand)
+            return launch.prepared
         } catch Attention.cleanupUnconfirmed(let phase) {
-            cleanup = false
+            // A probe may still be using the launch directory.
             throw Attention.cleanupUnconfirmed(phase)
+        } catch {
+            try? launch.prepared.removeLaunchDirectory()
+            throw error
         }
     }
-
-    private func managerArguments(_ pin: Pin?, entry: URL) throws -> [String] {
-        guard let pin, pin.tool == .pnpm else { return [entry.path, "--offline", "--workspaces=false"] }
-        switch pin.components[0] {
-        case 11:
-            // v11's run parser rejects the other settings as flags. Its config reader
-            // applies pnpm_config_* after local settings, so use that overlay instead.
-            return ["--pm-on-fail=ignore"]
-        case 12:
-            return ["--pm-on-fail=ignore", "--runtime-on-fail=ignore", "--ignore-pnpmfile", "--offline",
-                    "--config.verify-deps-before-run=false", "--config.shell-emulator=false"]
-        default: throw Attention.unsupported(pin.name)
-        }
-    }
-
-    private func managerEnvironment(_ pin: Pin?, node: URL?, context: Context) throws -> [String: String] {
-        var env = context.environment
-        if let node {
-            let nodeBin = node.deletingLastPathComponent().path
-            guard !nodeBin.contains(":") else { throw Attention.workloadBlocked }
-            env["PATH"] = nodeBin + ":" + Self.systemPath
-        }
-        env["npm_config_offline"] = "true"
-        env["npm_config_update_notifier"] = "false"
-        // npm requires separate paths for its user and global config sources.
-        env["npm_config_userconfig"] = try emptyManagerConfig("npm-user.conf", in: context.cwd)
-        env["npm_config_globalconfig"] = try emptyManagerConfig("npm-global.conf", in: context.cwd)
-        if let pin, pin.tool == .pnpm {
-            switch pin.components[0] {
-            case 11:
-                env["pnpm_config_verify_deps_before_run"] = "false"
-                env["pnpm_config_offline"] = "true"
-            case 12: env["pnpm_config_verify_deps_before_run"] = "false"
-            default: throw Attention.unsupported(pin.name)
-            }
-            env["pnpm_config_pm_on_fail"] = "ignore"
-            env["pnpm_config_runtime_on_fail"] = "ignore"
-            env["pnpm_config_ignore_pnpmfile"] = "true"
-            env["pnpm_config_runtime"] = "false"
-            env["pnpm_config_shell_emulator"] = "false"
-        }
-        return env
-    }
-
-    private func emptyManagerConfig(_ name: String, in directory: URL) throws -> String {
-        let path = directory.appendingPathComponent(name).path
-        // Initialize on first use, including for existing stores; never truncate existing files.
-        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
-        if fd >= 0 {
-            close(fd)
-        } else if errno != EEXIST {
-            throw Attention.unverified(path)
-        }
-        var info = stat()
-        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_uid == geteuid(), info.st_mode & 0o7777 == 0o600,
-              info.st_nlink == 1, info.st_size == 0 else {
-            throw Attention.unverified(path)
-        }
-        return path
-    }
-
-    // Package managers prepend local bins before invoking their script shell. Restore just Node,
-    // without changing the rest of their PATH or interpreting any of their shell arguments.
-    nonisolated static func lifecycleShell(in launch: URL, node: URL) throws -> URL {
-        let bin = launch.appendingPathComponent("bin")
-        guard !bin.path.contains(":"), mkdir(bin.path, 0o700) == 0 else { throw Attention.workloadBlocked }
-        try FileManager.default.createSymbolicLink(at: bin.appendingPathComponent("node"), withDestinationURL: node)
-        let shell = launch.appendingPathComponent("script-shell")
-        let quotedBin = "'" + bin.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let contents = "#!/bin/sh\nPATH=\(quotedBin)${PATH:+:$PATH}\nexport PATH\nexec /bin/sh \"$@\"\n"
-        try Data(contents.utf8).write(to: shell, options: .withoutOverwriting)
-        guard chmod(shell.path, 0o500) == 0 else { throw Attention.workloadBlocked }
-        return shell
-    }
-
 }
