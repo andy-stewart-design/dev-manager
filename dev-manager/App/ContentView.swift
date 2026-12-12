@@ -21,6 +21,7 @@ struct ContentView: View {
     private struct InstallReview: Equatable {
         let projectID: UUID
         let approvalID: UUID
+        let versions: GuidedVersions
         let missing: [ManagedToolchain.Pin]
     }
 
@@ -170,8 +171,9 @@ struct ContentView: View {
         guard let id = selectedProjectID,
               store.projects.contains(where: { $0.id == id && $0.guidedScript != nil }),
               let state = workflow.states[id], state.phase == .approval,
-              let approvalID = state.approvalID, let missing = state.summary?.missing, !missing.isEmpty else { return nil }
-        return InstallReview(projectID: id, approvalID: approvalID, missing: missing.sorted { $0.name < $1.name })
+              let approvalID = state.approvalID, let summary = state.summary else { return nil }
+        return InstallReview(projectID: id, approvalID: approvalID, versions: summary.versions,
+                             missing: summary.missing.sorted { $0.name < $1.name })
     }
 
     private var selectedDependencyReview: DependencyReview? {
@@ -204,8 +206,10 @@ struct ContentView: View {
     private func installSheet(_ review: InstallReview) -> some View {
         let canStart = runner.canStart(projectID: review.projectID)
         return VStack(alignment: .leading, spacing: 12) {
-            Text("Install project tools").font(.title2)
-            Text("These missing tools will be installed in Dev Manager’s private store.")
+            Text("Confirm project tools").font(.title2)
+            Text(review.versions.label)
+            Text(review.missing.isEmpty ? "These tools are already installed." :
+                    "Only the missing tools below will be installed in Dev Manager’s private store.")
                 .foregroundStyle(.secondary)
             ForEach(review.missing, id: \.self) { pin in
                 Text(pin.name).font(.body.monospaced()).textSelection(.enabled)
@@ -221,7 +225,7 @@ struct ContentView: View {
                     if case .install(let displayed) = sheet, displayed == review { sheet = nil }
                 }
                 .keyboardShortcut(.cancelAction)
-                Button("Install") { confirmInstall(review) }
+                Button(review.missing.isEmpty ? "Use versions" : "Install tools") { confirmInstall(review) }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canStart || selectedReview != review)
             }

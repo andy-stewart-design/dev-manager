@@ -8,21 +8,57 @@ final class ProjectWorkflow: ObservableObject {
     typealias Store = ManagedStoreOperations
 
     struct Draft {
-        let resolution: ProjectResolution
-        let guidedVersions: GuidedVersions
-        fileprivate let inspection: ProjectInspection
-        fileprivate let snapshot: Tools.Snapshot
-    }
+        let inspection: ProjectInspection
+        let suggestions: ProjectSuggestions
+        let inventory: Tools.Snapshot
+        let original: Project?
+        var nodeVersion: String
+        var managerTool: Tools.Tool?
+        var managerVersion: String
 
-    struct SettingsDraft {
-        let resolution: ProjectResolution
-        let guidedVersions: GuidedVersions
-        fileprivate let binding: ProjectSnapshot
-        fileprivate let snapshot: Tools.Snapshot
+        var scripts: [String] { inspection.metadata.scripts }
+        var suggestedScript: String? { scripts.contains("dev") ? "dev" : (scripts.count == 1 ? scripts.first : nil) }
+
+        init(inspection: ProjectInspection, inventory: Tools.Snapshot, original: Project? = nil) {
+            self.inspection = inspection
+            self.inventory = inventory
+            self.original = original
+            let hints = ProjectSuggestions(inspection.metadata)
+            suggestions = hints
+            let saved = original?.guidedVersions
+            nodeVersion = (saved?.nodeChoice ?? hints.node)?.value ?? ""
+            let manager = saved?.managerChoice ?? hints.manager
+            managerTool = manager?.tool
+            managerVersion = manager?.value ?? ""
+        }
+
+        var versionError: String? {
+            if (try? GuidedVersions.decodeNode(nodeVersion)) == nil {
+                return "Choose Latest LTS or enter a Node release such as 22, 22.1 or 22.1.0."
+            }
+            guard let tool = managerTool else { return "Choose npm or pnpm." }
+            if selection == nil {
+                if tool == .npm { return "Choose Bundled with Node or enter an exact npm version." }
+                let majors = Tools.supportedPnpmMajors.sorted().map(String.init).joined(separator: ", ")
+                return "Choose Latest supported pnpm or enter an exact version. Supported majors: \(majors)."
+            }
+            return nil
+        }
+
+        var selection: GuidedVersions? {
+            guard let node = try? GuidedVersions.decodeNode(nodeVersion),
+                  let tool = managerTool, tool != .node else { return nil }
+            let manager: GuidedVersions.Manager
+            if tool == .npm && managerVersion == "bundled" { manager = .bundledNpm }
+            else if tool == .pnpm && managerVersion == "latest" { manager = .latestPnpm }
+            else if let pin = Tools.Pin(tool: tool, version: managerVersion) { manager = .exact(pin) }
+            else { return nil }
+            return try? GuidedVersions(nodeChoice: node, managerChoice: manager)
+        }
     }
 
     struct Summary {
-        let resolution: ProjectResolution
+        let versions: GuidedVersions
         let observations: [Tools.Pin: Tools.Observation]
         /// A current offline effective-version check, never merely cached resolution readiness.
         let verified: VerifiedProject?
@@ -76,7 +112,7 @@ final class ProjectWorkflow: ObservableObject {
 
     private struct Review {
         let id: UUID
-        let binding: ProjectSnapshot
+        var binding: ProjectSnapshot
         let summary: Summary
         let approval: Store.Approval
         let verification: Verification
@@ -125,80 +161,39 @@ final class ProjectWorkflow: ObservableObject {
         let folder = folder.standardizedFileURL
         let snapshot = try await previewSnapshot()
         let inspection = try ProjectInspection(folder)
-        let resolution = ProjectResolution.resolve(inspection.metadata, using: snapshot, policy: .installedOnly)
-        return Draft(resolution: resolution, guidedVersions: try choices(in: resolution), inspection: inspection, snapshot: snapshot)
-    }
-
-    func choosingVersions(_ versions: GuidedVersions, in draft: Draft) throws -> Draft {
-        let resolution = try staged(draft.inspection.metadata, snapshot: draft.snapshot, versions: versions)
-        return Draft(resolution: resolution, guidedVersions: try choices(in: resolution), inspection: draft.inspection, snapshot: draft.snapshot)
+        return Draft(inspection: inspection, inventory: snapshot)
     }
 
     @discardableResult
     func save(_ draft: Draft, guidedScript: String) throws -> Project {
         guard !stopping else { throw ManagedStoreError.stopping }
         let folder = draft.inspection.metadata.registeredFolder
-        guard try ProjectInspection(folder) == draft.inspection, draft.resolution.command(for: guidedScript) != nil else {
+        guard draft.original == nil, let selection = draft.selection,
+              try ProjectInspection(folder) == draft.inspection, draft.scripts.contains(guidedScript) else {
             throw ManagedStoreError.stale
         }
-        let project = try projects.addProject(folderURL: folder, guidedScript: guidedScript, guidedVersions: draft.guidedVersions)
-        seed(project.id, draft.resolution)
+        let project = try projects.addProject(folderURL: folder, guidedScript: guidedScript, selection: selection)
+        seed(project.id, selection)
         return project
     }
 
-    func previewSettings(projectID: UUID) async throws -> SettingsDraft {
+    func previewSettings(projectID: UUID) async throws -> Draft {
         let snapshot = try await previewSnapshot()
         let current = try binding(projectID)
-        let resolution = try staged(current.inspection.metadata, snapshot: snapshot, retaining: current.project.guidedVersions)
-        return SettingsDraft(resolution: resolution, guidedVersions: try choices(in: resolution), binding: current, snapshot: snapshot)
+        return Draft(inspection: current.inspection, inventory: snapshot, original: current.project)
     }
 
-    func choosingVersions(_ versions: GuidedVersions, in draft: SettingsDraft) throws -> SettingsDraft {
-        let resolution = try staged(draft.binding.inspection.metadata, snapshot: draft.snapshot,
-                                    retaining: draft.binding.project.guidedVersions, versions: versions)
-        return SettingsDraft(resolution: resolution, guidedVersions: try choices(in: resolution), binding: draft.binding, snapshot: draft.snapshot)
-    }
-
-    /// Missing saved choices may be retained; replacements must come from the inventory shown in this preview.
-    /// An existing preference container preserves deferred fields; only new choices get defaults.
-    private func staged(_ metadata: ProjectMetadata, snapshot: Tools.Snapshot,
-                        retaining saved: GuidedVersions? = nil, versions: GuidedVersions? = nil) throws -> ProjectResolution {
-        let defaults = ProjectResolution.resolve(metadata, using: snapshot, policy: .installedOnly)
-        func select(_ desired: Tools.Pin?, _ retained: Tools.Pin?, _ choice: ProjectResolution.VersionChoice?,
-                    _ requirement: ProjectResolution.Requirement?) throws -> Tools.Pin? {
-            guard case .flexible(let installed, _) = choice else {
-                guard desired == nil else { throw ManagedStoreError.stale }
-                return nil
-            }
-            let compatible = retained.flatMap { requirement?.matches($0) == true ? $0 : nil }
-            if let desired {
-                guard desired == compatible || installed.contains(desired) else { throw ManagedStoreError.stale }
-                return desired
-            }
-            return compatible ?? (saved == nil ? installed.first : nil)
-        }
-        let node = try select(versions?.node, saved?.node, defaults.nodeVersionChoice, defaults.nodeRequirement)
-        let pnpm = try select(versions?.pnpm, saved?.pnpm, defaults.managerVersionChoice, defaults.managerRequirement)
-        return .resolve(metadata, using: snapshot, preferences: try GuidedVersions(node: node, pnpm: pnpm), policy: .exactOnly)
-    }
-
-    private func choices(in resolution: ProjectResolution) throws -> GuidedVersions {
-        var node: Tools.Pin?
-        var pnpm: Tools.Pin?
-        if case .flexible = resolution.nodeVersionChoice { node = resolution.node }
-        if case .flexible = resolution.managerVersionChoice, case .exact(let pin) = resolution.manager { pnpm = pin }
-        return try GuidedVersions(node: node, pnpm: pnpm)
-    }
-
-    func saveSettings(_ draft: SettingsDraft, script: String) throws {
-        let id = draft.binding.project.id
+    func saveSettings(_ draft: Draft, script: String) throws {
+        guard let project = draft.original, let selection = draft.selection,
+              draft.scripts.contains(script) else { throw ManagedStoreError.stale }
+        let id = project.id
         try checkProjectEdit(id)
-        try validate(draft.binding)
-        guard draft.resolution.command(for: script) != nil else { throw ManagedStoreError.stale }
-        try projects.selectGuidedScript(script, for: id, guidedVersions: draft.guidedVersions)
+        let current = try binding(id)
+        guard current.project == project, current.inspection == draft.inspection else { throw ManagedStoreError.stale }
+        try projects.saveSelection(selection, script: script, for: id)
         resetDependencyState(id)
         reviews[id] = nil
-        seed(id, draft.resolution)
+        seed(id, selection)
     }
 
     func canChangeProject(projectID: UUID) -> Bool {
@@ -242,25 +237,13 @@ final class ProjectWorkflow: ObservableObject {
     func seedIfNeeded(projectID id: UUID) async {
         guard !stopping, states[id] == nil,
               let project = projects.currentProjectForLaunch(id), project.guidedScript != nil else { return }
-        do {
-            let snapshot = await store?.projectSnapshot() ?? .init()
-            let inspection = try binding(id).inspection
-            let resolution = ProjectResolution.resolve(inspection.metadata, using: snapshot, preferences: project.guidedVersions)
-            guard !Task.isCancelled, !stopping, states[id] == nil,
-                  projects.currentProjectForLaunch(id) == project else { return }
-            seed(id, resolution)
-        } catch {
-            guard !Task.isCancelled, !stopping, states[id] == nil,
-                  projects.currentProjectForLaunch(id) == project else { return }
-            publish(id, .attention(error.localizedDescription))
-        }
+        if let versions = project.guidedVersions { seed(id, versions) }
     }
 
-    private func seed(_ id: UUID, _ resolution: ProjectResolution) {
-        publish(id, .unchecked, Summary(resolution: resolution, observations: [:], verified: nil))
+    private func seed(_ id: UUID, _ selection: GuidedVersions) {
+        publish(id, .unchecked, Summary(versions: selection, observations: [:], verified: nil))
     }
 
-    /// App-owned, coalesced offline inventory read. Add never calls this.
     func warmInstalledVersions() {
         guard !stopping, inventoryWarm == nil, let store else { return }
         inventoryWarm = Task {
@@ -275,19 +258,33 @@ final class ProjectWorkflow: ObservableObject {
     /// The only path allowed to query deferred version choices. Never installs anything.
     func requestSetup(projectID: UUID) { inspectProject(projectID, setupRequested: true) }
 
-    /// An empty or already consumed review never takes a lease or starts an install job.
+    /// The displayed versions become authoritative before any installation is queued.
     func confirmSetup(projectID: UUID, approvalID: UUID) {
         guard !stopping, tasks[projectID] == nil, jobs[projectID] == nil, let store,
-              let review = reviews[projectID], review.id == approvalID, !review.summary.missing.isEmpty else { return }
+              var review = reviews[projectID], review.id == approvalID else { return }
         reviews[projectID] = nil
         let lease = UUID()
         do {
             try validate(review.binding)
             try workspaces.claimSetup(projectID: projectID, scope: review.binding.inspection.scope, owner: lease)
-            guard let id = store.approve(review.approval) else {
-                workspaces.releaseSetup(projectID: projectID, owner: lease)
-                throw ManagedStoreError.stopping
+            defer { if jobs[projectID] == nil { workspaces.releaseSetup(projectID: projectID, owner: lease) } }
+            let project = review.binding.project
+            if project.guidedVersions != review.summary.versions {
+                guard let script = project.guidedScript else { throw ManagedStoreError.stale }
+                try projects.saveSelection(review.summary.versions, script: script, for: projectID)
+                var expected = project
+                expected.guidedVersions = review.summary.versions
+                let saved = try binding(projectID)
+                guard saved.inspection == review.binding.inspection, saved.project == expected else {
+                    throw ManagedStoreError.stale
+                }
+                review.binding = saved
             }
+            if review.summary.missing.isEmpty {
+                refresh(projectID: projectID)
+                return
+            }
+            guard let id = store.approve(review.approval) else { throw ManagedStoreError.stopping }
             jobs[projectID] = Job(id: id, lease: lease, review: review)
             storeChanged(store.states)
         } catch {
@@ -413,11 +410,10 @@ final class ProjectWorkflow: ObservableObject {
                 phase = .unresolved(message + (dispatched ? noRollback : ""))
             }
             // Nothing about this result establishes current tools or dependencies.
-            let previous = states[id]?.summary?.pairing
             publish(id, .unchecked)
             tasks[id] = nil
             dependencyStates[id] = .init(phase: phase, disclosure: disclosure, scope: dispatched || !cleared ? review.scope : nil)
-            if cleared { inspectProject(id, setupRequested: false, retaining: previous) }
+            if cleared { inspectProject(id, setupRequested: false) }
         }
         dependencyStates[id] = .init(phase: .pending, disclosure: disclosure, scope: review.scope)
     }
@@ -453,7 +449,10 @@ final class ProjectWorkflow: ObservableObject {
     func declineSetup(projectID: UUID, approvalID: UUID) {
         guard let review = reviews[projectID], review.id == approvalID else { return }
         reviews[projectID] = nil
-        publish(projectID, .cancelled, review.summary)
+        let saved = review.binding.project.guidedVersions.map {
+            Summary(versions: $0, observations: [:], verified: nil)
+        }
+        publish(projectID, .cancelled, saved)
     }
 
     func cancel(projectID: UUID) {
@@ -497,10 +496,7 @@ final class ProjectWorkflow: ObservableObject {
     private func binding(_ id: UUID) throws -> ProjectSnapshot {
         guard let project = projects.currentProjectForLaunch(id) else { throw ManagedStoreError.stale }
         guard project.guidedScript != nil else { throw ProjectWorkflowError.attention(Project.legacySetupMessage) }
-        // Never let the old repository resolver reinterpret a schema 4 selection.
-        guard !projects.usesToolSelections else {
-            throw ProjectWorkflowError.attention("This version of Dev Manager cannot run saved tool selections yet.")
-        }
+        guard project.guidedVersions != nil else { throw ProjectStoreError.invalidFormat }
         return try ProjectSnapshot(project)
     }
 
@@ -512,27 +508,27 @@ final class ProjectWorkflow: ObservableObject {
         states[id] = State(phase: phase, summary: summary, approvalID: approvalID)
     }
 
-    private func inspectProject(_ id: UUID, setupRequested: Bool, retaining pairing: Tools.Selection? = nil) {
+    private func inspectProject(_ id: UUID, setupRequested: Bool) {
         guard !stopping, tasks[id] == nil, jobs[id] == nil,
               projects.projects.contains(where: { $0.id == id && $0.guidedScript != nil }) else { return }
         if setupRequested, reviews[id] != nil || dependencyReviews[id] != nil || workspaces.hasDependencyOwnership(projectID: id) { return }
         if let token = dependencyStates[id]?.disclosure?.id { declineDependencyInstall(projectID: id, approvalID: token) }
-        let previous = pairing ?? states[id]?.summary?.pairing
         reviews[id] = nil
         tasks[id] = Task {
             defer { tasks[id] = nil }
             do {
                 let initial = try binding(id)
-                guard let script = initial.project.guidedScript else { publishCleared(id); return }
-                let snapshot = await store?.projectSnapshot() ?? .init()
-                let metadata = initial.inspection.metadata
-                let local = ProjectResolution.resolve(metadata, using: snapshot, preferences: initial.project.guidedVersions)
-                let advisory = Summary(resolution: local, observations: [:], verified: nil)
-                try validate(initial)
-                try Task.checkCancellation()
-                guard local.command(for: script) != nil else {
-                    let detail = local.diagnostics.last { $0.level == .attention }?.message
-                    publish(id, .attention(detail ?? "The selected script is no longer declared."), advisory)
+                guard let script = initial.project.guidedScript, let saved = initial.project.guidedVersions else {
+                    throw ManagedStoreError.stale
+                }
+                let advisory = Summary(versions: saved, observations: [:], verified: nil)
+                guard initial.inspection.metadata.scripts.contains(script) else {
+                    publish(id, .attention("The selected script is unavailable. Choose a script in Settings."), advisory)
+                    return
+                }
+                let pending = saved.node == nil || saved.manager == nil
+                if pending && !setupRequested {
+                    publish(id, .deferred, advisory)
                     return
                 }
                 guard let store else {
@@ -555,20 +551,17 @@ final class ProjectWorkflow: ObservableObject {
                 case .downloading, .verifying, .cancelled:
                     throw ProjectWorkflowError.attention("Check the private provider in Development Setup, then retry.")
                 }
-                let resolution = try await store.withProjectInspection { tools in
-                    try await resolve(initial, tools: tools, previous: previous, discover: setupRequested)
-                }
-                try Task.checkCancellation()
                 try validate(initial)
-                let proposed = Summary(resolution: resolution, observations: [:], verified: nil)
-                guard resolution.command(for: script) != nil else {
-                    publish(id, .attention(resolution.diagnostics.last?.message ?? "Review the selected script and requirements."), proposed)
-                    return
+                try Task.checkCancellation()
+                var versions = saved
+                if pending {
+                    publish(id, .discovering, advisory)
+                    versions = try await store.withProjectInspection { try await $0.resolveForSetup(saved) }
+                    try Task.checkCancellation()
+                    try validate(initial)
                 }
-                guard let node = resolution.node, let manager = resolution.manager else {
-                    publish(id, .deferred, proposed)
-                    return
-                }
+                let proposed = Summary(versions: versions, observations: [:], verified: nil)
+                guard let node = versions.node, let manager = versions.manager else { throw ManagedStoreError.invalid }
                 let inputs = Store.Inputs(target: id.uuidString, revision: UUID().uuidString,
                                           requests: requests(node, manager))
                 let verification = Verification()
@@ -584,13 +577,13 @@ final class ProjectWorkflow: ObservableObject {
                     approval = nil
                     observations = try await store.withProjectInspection { try await $0.review(inputs.requests) }
                 }
-                let observed = Summary(resolution: resolution, observations: observations, verified: nil)
+                let observed = Summary(versions: versions, observations: observations, verified: nil)
                 try validate(initial)
                 try Task.checkCancellation()
                 publish(id, .inspecting, observed)
                 if observations[node] == .unverified || (observations.values.contains(.unverified) && observed.missing.isEmpty) {
                     publish(id, .attention("Installed tools could not be verified. Setup will not replace them."), observed)
-                } else if observed.missing.isEmpty {
+                } else if observed.missing.isEmpty && !pending {
                     let lease = setupRequested ? UUID() : nil
                     if let lease { try workspaces.claimSetup(projectID: id, scope: initial.inspection.scope, owner: lease) }
                     defer { if let lease { workspaces.releaseSetup(projectID: id, owner: lease) } }
@@ -600,7 +593,7 @@ final class ProjectWorkflow: ObservableObject {
                     }
                     try validate(initial)
                     try Task.checkCancellation()
-                    try publishReady(observed, pairing: pairing, input: initial, saveChoices: setupRequested)
+                    try publishReady(observed, pairing: pairing, input: initial)
                 } else if let approval {
                     let review = Review(id: UUID(), binding: initial, summary: observed, approval: approval, verification: verification)
                     reviews[id] = review
@@ -615,75 +608,6 @@ final class ProjectWorkflow: ObservableObject {
         publish(id, .inspecting)
     }
 
-    private func resolve(_ input: ProjectSnapshot, tools: Tools, previous: Tools.Selection?, discover: Bool) async throws -> ProjectResolution {
-        let metadata = input.inspection.metadata
-        let id = input.project.id
-        if let saved = input.project.guidedVersions {
-            var resolution = ProjectResolution.resolve(metadata, using: await tools.snapshot(), preferences: saved)
-            guard discover, resolution.status == .deferredDiscovery else { return resolution }
-            let inventory = try await tools.refreshInstalledVersions()
-            resolution = .resolve(metadata, using: inventory, preferences: saved, policy: .installedOnly)
-            guard resolution.status == .deferredDiscovery else { return resolution }
-            var node = resolution.node
-            var pnpm = try choices(in: resolution).pnpm
-            for requirement in resolution.deferred {
-                try validate(input)
-                try Task.checkCancellation()
-                publish(id, .discovering, Summary(resolution: resolution, observations: [:], verified: nil))
-                if requirement.tool == .node {
-                    if case .flexible(_, .latestLTS) = resolution.nodeVersionChoice {
-                        let pin = try await tools.discoverLatestNodeLTSForSetup()
-                        guard requirement.matches(pin) else {
-                            throw ProjectWorkflowError.attention("The latest Node LTS does not satisfy the current requirements.")
-                        }
-                        node = pin
-                    } else {
-                        node = try await tools.discoverForSetup(.node, fresh: true, matching: requirement.matches)
-                    }
-                } else {
-                    pnpm = try await tools.discoverForSetup(requirement.tool, on: node, fresh: true, matching: requirement.matches)
-                }
-            }
-            // Do not turn a repository declaration into a preference.
-            if case .fixed = resolution.nodeVersionChoice { node = nil }
-            return .resolve(metadata, using: inventory, preferences: try GuidedVersions(node: node, pnpm: pnpm))
-        }
-        let prior = await tools.snapshot()
-        let cached = ProjectResolution.resolve(metadata, using: prior)
-        func proposal() async -> ProjectResolution {
-            .resolve(metadata, using: await tools.snapshot(), retainingDefaultNode: previous?.node ?? cached.node,
-                     retainingDefaultManager: previous?.manager)
-        }
-        let declarations = ProjectResolution.resolve(metadata, using: .init())
-        if declarations.node == nil { try await refreshInventory(.node, tools: tools) }
-        var result = await proposal()
-        if discover, result.node == nil, let requirement = result.deferred.first(where: { $0.tool == .node }) {
-            try validate(input)
-            try Task.checkCancellation()
-            publish(id, .discovering, Summary(resolution: result, observations: [:], verified: nil))
-            _ = try await tools.discoverForSetup(.node, matching: requirement.matches)
-            result = await proposal()
-        }
-        if let node = result.node, let requirement = result.managerRequirement,
-           result.status != .attention, declarations.manager == nil {
-            try await refreshInventory(requirement.tool, on: node, tools: tools)
-            result = await proposal()
-            if discover, result.deferred.contains(where: { $0.tool == requirement.tool }) {
-                try validate(input)
-                try Task.checkCancellation()
-                publish(id, .discovering, Summary(resolution: result, observations: [:], verified: nil))
-                _ = try await tools.discoverForSetup(requirement.tool, on: node, matching: requirement.matches)
-                result = await proposal()
-            }
-        }
-        return result
-    }
-
-    private func refreshInventory(_ tool: Tools.Tool, on node: Tools.Pin? = nil, tools: Tools) async throws {
-        do { try await tools.refreshOffline(tool, on: node) }
-        catch Tools.Attention.missing { /* The context or the selected Node is not installed. */ }
-    }
-
     private func requests(_ node: Tools.Pin, _ manager: Tools.Manager) -> [Store.Request] {
         var result: [Store.Request] = [.init(pin: node, node: node)]
         if case .exact(let pin) = manager { result.append(.init(pin: pin, node: node)) }
@@ -693,9 +617,10 @@ final class ProjectWorkflow: ObservableObject {
     private func revalidation(for initial: ProjectSnapshot, inputs: Store.Inputs) -> @MainActor @Sendable () throws -> Store.Inputs {
         { [weak self] in
             guard let self else { throw ManagedStoreError.stale }
-            try self.validate(initial)
             let id = initial.project.id
-            if let job = self.jobs[id] {
+            let job = self.jobs[id]
+            try self.validate(job?.review.binding ?? initial)
+            if let job {
                 try self.workspaces.check(projectID: id, scope: initial.inspection.scope, owner: job.lease)
             }
             return inputs
@@ -712,31 +637,15 @@ final class ProjectWorkflow: ObservableObject {
     }
 
     private func verify(_ summary: Summary, store: Store) async throws -> Tools.Selection {
-        guard let node = summary.resolution.node, let manager = summary.resolution.manager else { throw ManagedStoreError.invalid }
-        let pairing = try await store.withProjectInspection { try await $0.preflight(node: node, manager: manager) }
-        guard summary.resolution.managerRequirement?.matches(pairing.manager) == true else {
-            throw ProjectWorkflowError.attention("\(pairing.manager.name) does not satisfy the declared manager requirements. No substitute was selected.")
-        }
-        return pairing
+        guard let node = summary.versions.node, let manager = summary.versions.manager else { throw ManagedStoreError.invalid }
+        return try await store.withProjectInspection { try await $0.preflight(node: node, manager: manager) }
     }
 
-    private func persistDeferredChoices(from resolution: ProjectResolution, input: ProjectSnapshot) throws {
-        guard !stopping else { throw CancellationError() }
-        guard let saved = input.project.guidedVersions else { return }
-        let proposed = try choices(in: resolution)
-        let updated = try GuidedVersions(node: saved.node ?? proposed.node, pnpm: saved.pnpm ?? proposed.pnpm)
-        if saved != updated { try projects.updateGuidedVersions(updated, for: input.project.id) }
-    }
-
-    private func publishReady(_ observed: Summary, pairing: Tools.Selection, input: ProjectSnapshot, saveChoices: Bool) throws {
-        if saveChoices { try persistDeferredChoices(from: observed.resolution, input: input) }
-        // Setup can persist newly resolved choices. Bind Ready to that saved
-        // registration, but never credit changed project files or a new target.
-        let current = try binding(input.project.id)
-        guard current.inspection == input.inspection else { throw ManagedStoreError.stale }
-        let verified = try VerifiedProject(snapshot: current, pairing: pairing)
-        publish(current.project.id, .ready, Summary(resolution: verified.resolution,
-                                                    observations: observed.observations, verified: verified))
+    private func publishReady(_ observed: Summary, pairing: Tools.Selection, input: ProjectSnapshot) throws {
+        try validate(input)
+        let verified = try VerifiedProject(snapshot: input, pairing: pairing)
+        publish(input.project.id, .ready, Summary(versions: observed.versions,
+                                                  observations: observed.observations, verified: verified))
     }
 
     private func storeChanged(_ snapshot: [UUID: Store.State]) {
@@ -767,18 +676,18 @@ final class ProjectWorkflow: ObservableObject {
                 return
             }
             let pins = pairing.bundledNpm ? [pairing.node] : [pairing.node, pairing.manager]
-            let verified = Summary(resolution: original.resolution,
+            let verified = Summary(versions: original.versions,
                                    observations: Dictionary(uniqueKeysWithValues: pins.map { ($0, .verified) }), verified: nil)
             do {
                 try workspaces.check(projectID: id, scope: job.review.binding.inspection.scope, owner: job.lease)
-                try publishReady(verified, pairing: pairing, input: job.review.binding, saveChoices: true)
+                try publishReady(verified, pairing: pairing, input: job.review.binding)
             } catch {
                 publish(id, error is CancellationError ? .cancelled : .failed(error.localizedDescription))
             }
         case .failed(let detail, let observed):
-            publish(id, .failed(detail), current ? Summary(resolution: original.resolution, observations: observed, verified: nil) : nil)
+            publish(id, .failed(detail), current ? Summary(versions: original.versions, observations: observed, verified: nil) : nil)
         case .cancelled(let observed):
-            publish(id, .cancelled, current ? Summary(resolution: original.resolution, observations: observed, verified: nil) : nil)
+            publish(id, .cancelled, current ? Summary(versions: original.versions, observations: observed, verified: nil) : nil)
         default: break
         }
     }

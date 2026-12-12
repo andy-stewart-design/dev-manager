@@ -182,8 +182,7 @@ struct ManagedStoreOperationTests {
         }
         try await fixture.addInstalled(other)
         let reopened = fixture.store(boot: { boot })
-        try await reopened.refreshOffline(.node)
-        #expect(await reopened.snapshot().nodes == [other])
+        #expect(try await reopened.refreshInstalledVersions().installedVersions(for: .node) == [other])
         #expect(await reopened.hasOutstandingMutation())
     }
 

@@ -111,33 +111,23 @@ actor ManagedToolchain {
         var managerChoice: Manager { bundledNpm ? .bundledNpm : .exact(manager) }
     }
 
-    /// Previously observed facts, not permission to launch. Phase 3 applies repo constraints.
+    /// Menu facts only, never permission to launch.
     nonisolated struct Snapshot: Sendable {
         fileprivate(set) var nodes: Set<Pin> = []
         fileprivate(set) var selections: [Selection] = []
-        fileprivate(set) var candidates: [Tool: [Pin]] = [:]
 
-        fileprivate var installed: Set<Pin>
+        fileprivate var installed: Set<Pin> = []
         fileprivate var menuBundledNpm: [Pin: Pin] = [:]
         fileprivate var menuBlocked: Set<Pin> = []
 
-        init(nodes: Set<Pin> = [], selections: [Selection] = [], candidates: [Tool: [Pin]] = [:],
-             installed: Set<Pin> = []) {
-            self.nodes = nodes
-            self.selections = selections
-            self.candidates = candidates
-            self.installed = installed
-        }
-
         /// Menu choices only. Neither inventory nor an earlier probe authorizes launch.
-        func installedVersions(for tool: Tool, matching: (Pin) -> Bool = { _ in true }) -> [Pin] {
-            guard tool == .node || tool == .pnpm else { return [] }
+        func installedVersions(for tool: Tool) -> [Pin] {
             var pins = installed.union(nodes)
             for selection in selections where !menuBlocked.contains(selection.node) {
                 pins.insert(selection.node)
                 if !selection.bundledNpm { pins.insert(selection.manager) }
             }
-            return pins.subtracting(menuBlocked).filter { $0.tool == tool && $0.supported && matching($0) }
+            return pins.subtracting(menuBlocked).filter { $0.tool == tool && $0.supported }
                 .sorted { $1.components.lexicographicallyPrecedes($0.components) }
         }
 
@@ -150,20 +140,7 @@ actor ManagedToolchain {
             return versions.filter { !menuBlocked.contains($0.key) }
         }
 
-        /// For managers, only credit a verified pairing with the selected Node.
-        func proposal(for tool: Tool, on node: Pin? = nil, retainingDefault retained: Pin? = nil,
-                      matching: (Pin) -> Bool) -> Pin? {
-            let verified = tool == .node ? Array(nodes) : selections.filter {
-                $0.node == node && nodes.contains($0.node) && !$0.bundledNpm
-            }.map(\.manager)
-            func best(_ pins: [Pin]) -> Pin? {
-                pins.filter { $0.tool == tool && $0.supported && matching($0) }.max {
-                    $0.components.lexicographicallyPrecedes($1.components)
-                }
-            }
-            if let retained, retained.tool == tool, retained.supported, verified.contains(retained), matching(retained) { return retained }
-            return best(verified) ?? best(candidates[tool] ?? [])
-        }
+
     }
 
     nonisolated static let supportedPnpmMajors: Set<UInt64> = [11, 12]
@@ -174,7 +151,7 @@ actor ManagedToolchain {
 
     nonisolated enum Attention: LocalizedError {
         case unsupported(String), missing(String), unverified(String), supplyBlocked, cliFailed(String),
-             cleanupUnconfirmed(String), malformedRemoteResponse(Tool), noCandidate(String), probeFailed(String), workloadBlocked
+             cleanupUnconfirmed(String), noCandidate(String), probeFailed(String), workloadBlocked
 
         var errorDescription: String? {
             switch self {
@@ -184,8 +161,8 @@ actor ManagedToolchain {
             case .supplyBlocked: "Managed tools require verified private mise from Development Setup."
             case .cliFailed(let phase): "Private mise could not complete \(phase). Check project tools and try again."
             case .cleanupUnconfirmed(let phase): "Private tool operation did not confirm cleanup: \(phase)."
-            case .malformedRemoteResponse(let tool): "Private mise returned malformed version data for \(tool.rawValue) (ls-remote)."
-            case .noCandidate(let name): "No compatible stable \(name) was found. Review the project requirements and try again."
+
+            case .noCandidate(let name): "No exact release was found for \(name). Retry setup or choose a version in Settings."
             case .probeFailed(let name): "The isolated version check did not verify \(name)."
             case .workloadBlocked: "Managed workload is blocked: unsupported script name or registered folder."
             }
@@ -232,37 +209,32 @@ actor ManagedToolchain {
         return false
     }
 
-    private func forgetBlocked(_ pins: Set<Pin>) {
-        for pin in pins where pin.tool == .node { forgetNode(pin) }
-        facts.selections.removeAll { !$0.bundledNpm && pins.contains($0.manager) }
-    }
-
     func snapshot() -> Snapshot { facts }
 
-    /// This is a deliberate setup action, not recognition, Run or install approval.
-    func discoverForSetup(_ tool: Tool, on node: Pin? = nil, retainingDefault retained: Pin? = nil, fresh: Bool = false,
-                          matching: @Sendable (Pin) -> Bool) async throws -> Pin {
-        if !fresh, let local = facts.proposal(for: tool, on: node, retainingDefault: retained, matching: matching) { return local }
-        let (mise, context) = try await setupDiscoveryContext()
-        let json = try await cli(mise, ["ls-remote", "--json", tool.backend], context: context, offline: false, timeout: 60)
-        guard let versions = try? JSONDecoder().decode([RemoteVersion].self, from: Data(json.utf8)) else {
-            throw Attention.malformedRemoteResponse(tool)
+    /// Only typed selectors reach mise. An offline cache miss can exit successfully with no version.
+    func resolveForSetup(_ choices: GuidedVersions) async throws -> GuidedVersions {
+        var node = choices.nodeChoice
+        var manager = choices.managerChoice
+        if choices.node == nil {
+            let pin = try await latest(.node, selector: node.value)
+            node = .exact(pin)
         }
-        facts.candidates[tool] = versions.compactMap { Pin(tool: tool, version: $0.version) }
-        let candidates = fresh ? Snapshot(candidates: facts.candidates) : facts
-        guard let result = candidates.proposal(for: tool, on: node, retainingDefault: retained, matching: matching) else {
-            throw Attention.noCandidate(tool.rawValue)
+        if manager == .latestPnpm {
+            try Task.checkCancellation()
+            guard let major = Self.supportedPnpmMajors.max() else { throw Attention.unsupported("pnpm") }
+            manager = .exact(try await latest(.pnpm, selector: String(major)))
         }
-        return result
+        return try GuidedVersions(nodeChoice: node, managerChoice: manager)
     }
 
-    /// Unconstrained Node only, after an explicit setup action. The pinned
-    /// provider resolves its LTS alias; this is not a generic candidate list.
-    func discoverLatestNodeLTSForSetup() async throws -> Pin {
+    private func latest(_ tool: Tool, selector: String) async throws -> Pin {
         let (mise, context) = try await setupDiscoveryContext()
-        let output = try await cli(mise, ["latest", "core:node@lts"], context: context, offline: false, timeout: 60)
+        let output = try await cli(mise, ["latest", tool.backend + "@" + selector], context: context, offline: false, timeout: 60)
         let version = output.hasSuffix("\n") ? String(output.dropLast()) : output
-        guard let pin = Pin(tool: .node, version: version) else { throw Attention.noCandidate("Node LTS") }
+        guard let pin = Pin(tool: tool, version: version), pin.supported,
+              selector == "lts" || version.hasPrefix(selector + ".") else {
+            throw Attention.noCandidate(tool.rawValue + " " + selector)
+        }
         return pin
     }
 
@@ -282,7 +254,7 @@ actor ManagedToolchain {
             return try await readInstalledVersions()
         } catch {
             // An incomplete read cannot back installed choices or verified pairings.
-            facts = Snapshot(candidates: facts.candidates)
+            facts = Snapshot()
             throw error
         }
     }
@@ -294,7 +266,7 @@ actor ManagedToolchain {
         var bundles: [Pin: Pin] = [:]
         do {
             let (mise, context) = try await provider(create: false)
-            for tool in [Tool.node, .pnpm] {
+            for tool in [Tool.node, .pnpm, .npm] {
                 let rows = try await inventory(tool, mise: mise, context: context)
                 let pins = Set(rows.filter(\.installed).compactMap { Pin(tool: tool, version: $0.version) })
                 for pin in pins where pin.supported && !blocked.contains(pin) {
@@ -306,6 +278,10 @@ actor ManagedToolchain {
                             guard try !blockedPins().contains(pin) else { continue }
                             bundles[pin] = try await resolveManager(node: pin, executable: executable, pin: nil,
                                                                     rows: rows, mise: mise, context: context).manager
+                        } else if tool == .npm {
+                            // A menu entry is not a verified pairing with the selected Node.
+                            _ = try await locate(pin, command: .npm, rows: rows, mise: mise, context: context)
+                            installed.insert(pin)
                         } else {
                             let entry = try await locate(pin, command: .pnpm, rows: rows, mise: mise, context: context)
                             let probe = try ManagedExecutionEnvironment.managerProbe(pin, entry: entry, node: nil, context: context)
@@ -331,7 +307,7 @@ actor ManagedToolchain {
         facts.selections.removeAll {
             !available.contains($0.node) ||
                 ($0.bundledNpm && bundles[$0.node] != $0.manager) ||
-                ($0.manager.tool == .pnpm && !available.contains($0.manager))
+                (!$0.bundledNpm && !available.contains($0.manager))
         }
         return facts
     }
@@ -348,60 +324,6 @@ actor ManagedToolchain {
         return selection
     }
 
-    /// Inspect inventory after a restart without a receipt or an existing selection.
-    /// Only successful path and effective-version checks become recognition facts.
-    func refreshOffline(_ tool: Tool, on node: Pin? = nil) async throws {
-        if tool == .node {
-            facts.nodes.removeAll()
-            facts.selections.removeAll()
-        } else {
-            guard node?.tool == .node else { throw Attention.unsupported(tool.rawValue) }
-            facts.selections.removeAll { $0.node == node && !$0.bundledNpm && $0.manager.tool == tool }
-        }
-        forgetBlocked(try blockedPins())
-        let (mise, context) = try await provider(create: false, validating: node)
-        if let node, tool != .node { try requireReadable(node: node, manager: .bundledNpm) }
-        let executable: URL?
-        if let node, tool != .node {
-            executable = try await verifyNode(node, mise: mise, context: context, credit: false).executable
-        } else {
-            executable = nil
-        }
-        let rows = try await inventory(tool, mise: mise, context: context)
-        let pins = Set(rows.filter(\.installed).compactMap { Pin(tool: tool, version: $0.version) }.filter(\.supported))
-        var verified = Set<Pin>()
-        var selections: [Selection] = []
-        if let node, let executable {
-            verified.insert(node)
-            for pin in pins {
-                do {
-                    guard try !isBlocked(node: node, manager: .exact(pin)) else { continue }
-                    let selection = try await resolveManager(node: node, executable: executable, pin: pin,
-                                                             rows: rows, mise: mise, context: context)
-                    guard try !isBlocked(node: node, manager: .exact(pin)) else { continue }
-                    selections.append(selection)
-                } catch let failure as Attention {
-                    if case .cleanupUnconfirmed = failure { throw failure }
-                }
-            }
-        } else {
-            for pin in pins {
-                do {
-                    guard try !isBlocked(node: pin, manager: .bundledNpm) else { continue }
-                    _ = try await resolveNode(pin, rows: rows, mise: mise, context: context)
-                    guard try !isBlocked(node: pin, manager: .bundledNpm) else { continue }
-                    verified.insert(pin)
-                } catch let failure as Attention {
-                    if case .cleanupUnconfirmed = failure { throw failure }
-                }
-            }
-        }
-        // An owner may have reserved a pin while an unrelated probe was running.
-        let blocked = try blockedPins()
-        forgetBlocked(blocked)
-        facts.nodes.formUnion(verified.subtracting(blocked))
-        facts.selections.append(contentsOf: selections.filter { !blocked.contains($0.node) && !blocked.contains($0.manager) })
-    }
 
     /// Low-level exact install. Production mutation enters through perform, which
     /// owns the durable reservation around the entire approved set.
@@ -587,9 +509,6 @@ actor ManagedToolchain {
         if case .exact(let pin) = manager, pin.tool == .node || !pin.supported { throw Attention.unsupported(pin.name) }
     }
 
-    private nonisolated struct RemoteVersion: Decodable {
-        let version: String
-    }
 
     private nonisolated struct Installed: Decodable {
         let version: String
@@ -614,11 +533,11 @@ actor ManagedToolchain {
         return node
     }
 
-    private func verifyNode(_ node: Pin, mise: URL, context: Context, credit: Bool = true) async throws -> (executable: URL, rows: [Installed]) {
+    private func verifyNode(_ node: Pin, mise: URL, context: Context) async throws -> (executable: URL, rows: [Installed]) {
         do {
             let rows = try await inventory(.node, mise: mise, context: context)
             let executable = try await resolveNode(node, rows: rows, mise: mise, context: context)
-            if credit { facts.nodes.insert(node) }
+            facts.nodes.insert(node)
             return (executable, rows)
         } catch {
             forgetNode(node)

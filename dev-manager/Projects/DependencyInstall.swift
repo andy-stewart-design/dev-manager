@@ -181,8 +181,12 @@ final class DependencyInstall {
 
     private func binding(_ snapshot: ProjectSnapshot, tool: ManagedToolchain.Tool) throws -> Binding {
         let inspection = snapshot.inspection
-        let inputs = try ProjectMetadataReader.dependencyInputs(inspection.metadata, tool: tool)
-        return .init(project: snapshot.project, metadata: inspection.metadata, scope: inspection.scope, inputs: inputs)
+        let folder = snapshot.project.folderURL
+        let metadata = ProjectMetadataReader.inspect(folder, forInstall: true)
+        let scope = try WorkspaceScope(folder: folder, metadata: metadata)
+        guard scope.target == inspection.scope.target else { throw ManagedStoreError.stale }
+        let inputs = try ProjectMetadataReader.dependencyInputs(metadata, tool: tool)
+        return .init(project: snapshot.project, metadata: metadata, scope: scope, inputs: inputs)
     }
 
     private func validate(_ expected: Binding, tool: ManagedToolchain.Tool) throws {

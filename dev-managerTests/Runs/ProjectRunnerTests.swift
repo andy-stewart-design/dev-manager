@@ -143,7 +143,7 @@ func guidedWorkspaceRunsBlockAliasesAndPeersUntilCleanup() async throws {
     let second = try makeProject(in: workspace, scriptBody: "exit 0", name: "second")
     let alias = root.appendingPathComponent("alias", isDirectory: true)
     try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: first.folderURL)
-    let aliasedFirst = Project(id: UUID(), folderPath: alias.path, guidedScript: "dev")
+    let aliasedFirst = Project(id: UUID(), folderPath: alias.path, guidedScript: "dev", guidedVersions: try testVersions())
     let runner = makeRunner(journal: RunJournal(url: root.appendingPathComponent("runs.json")))
     await runner.recoverStaleRuns()
     _ = try #require(runner.start(try verifiedRunFixture(aliasedFirst)))
@@ -377,7 +377,7 @@ private func makeProject(in root: URL, scriptBody: String, name: String = UUID()
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
     try Data(#"{"name":"fixture","scripts":{"dev":"/bin/sh fixture.sh"}}"#.utf8).write(to: folder.appendingPathComponent("package.json"))
     try Data(scriptBody.utf8).write(to: folder.appendingPathComponent("fixture.sh"))
-    return Project(id: UUID(), folderPath: folder.path, guidedScript: "dev")
+    return Project(id: UUID(), folderPath: folder.path, guidedScript: "dev", guidedVersions: try testVersions())
 }
 
 private func fixtureInvocation(folder: URL) -> StructuredInvocation {

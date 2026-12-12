@@ -44,12 +44,13 @@ struct ProjectDetailView: View {
         .padding()
         .navigationTitle(project.name)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button(action: openSettings) {
-                    Label("Project Settings", systemImage: "gearshape")
+            if project.guidedScript != nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(action: openSettings) {
+                        Label("Project Settings", systemImage: "gearshape")
+                    }
+                    .help("Project Settings")
                 }
-                .accessibilityLabel("Project Settings")
-                .help("Project Settings")
             }
         }
         .task(id: project.guidedScript) {

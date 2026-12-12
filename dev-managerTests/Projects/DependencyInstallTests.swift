@@ -85,7 +85,7 @@ struct DependencyInstallTests {
         let manifest = #"{"scripts":{"dev":"echo dev"},"workspaces":["selected"]}"#
         try Data(manifest.utf8).write(to: fixture.effectRoot.appendingPathComponent("package.json"))
         let rootProject = try fixture.projects.addProject(folderURL: fixture.effectRoot, guidedScript: "dev",
-                                                          guidedVersions: .init(node: fixture.selection.node))
+                                                          selection: fixture.project.guidedVersions!)
         let review = try await fixture.backend().review(fixture.verified(rootProject))
         #expect(review.workingFolderIsEffectRoot)
         #expect(review.affectsWorkspace)
@@ -113,7 +113,8 @@ struct DependencyInstallTests {
         try Data(yaml.utf8).write(to: fixture.root.appendingPathComponent("pnpm-workspace.yaml"))
         let metadata = ProjectMetadataReader.inspect(fixture.folder)
         let root = try fixture.physicalPath(fixture.root)
-        #expect(metadata.workspace?.folder == root)
+        #expect(metadata.repository?.folder == root)
+        #expect(metadata.workspace == nil)
         #expect(metadata.diagnostics.isEmpty)
         do {
             _ = try await fixture.backend().review(fixture.verified())
@@ -188,7 +189,7 @@ struct DependencyInstallTests {
         let current = try await install.review(fixture.verified())
         let other = fixture.backend()
         await #expect(throws: ManagedStoreError.stale) { try await other.execute(approved: current) { _, _ in } }
-        try fixture.projects.selectGuidedScript("start", for: fixture.project.id)
+        try fixture.projects.saveSelection(fixture.project.guidedVersions!, script: "start", for: fixture.project.id)
         await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: current) { _, _ in } }
         #expect(fixture.launches.isEmpty)
     }
@@ -380,7 +381,7 @@ struct DependencyInstallTests {
                 }
                 let projects = ProjectStore(settingsURL: base.appendingPathComponent("settings.json"))
                 self.projects = projects
-                project = try projects.addProject(folderURL: folder, guidedScript: "dev", guidedVersions: .init(node: node))
+                project = try projects.addProject(folderURL: folder, guidedScript: "dev", selection: .init(nodeChoice: .exact(node), managerChoice: tool == .npm ? .bundledNpm : .exact(manager)))
                 selection = .init(node: node, nodeExecutable: nodePath, manager: manager, managerEntry: managerPath, bundledNpm: tool == .npm)
                 self.root = base
                 self.folder = folder

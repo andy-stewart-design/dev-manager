@@ -41,7 +41,7 @@ nonisolated struct WorkspaceScope: Codable, Equatable, Sendable {
     init(folder: URL, metadata: ProjectMetadata) throws {
         registeredPath = folder.path
         target = try Directory(folder)
-        workspace = try (metadata.uncertainWorkspace ?? metadata.workspace?.folder).map {
+        workspace = try (metadata.uncertainWorkspace ?? metadata.reservationRoot ?? metadata.workspace?.folder).map {
             try Directory(URL(fileURLWithPath: $0, isDirectory: true))
         }
     }

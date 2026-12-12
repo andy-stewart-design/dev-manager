@@ -37,20 +37,15 @@ struct ProjectSnapshot: Equatable {
 final class VerifiedProject {
     let snapshot: ProjectSnapshot
     let pairing: ManagedToolchain.Selection
-    let resolution: ProjectResolution
     let script: String
 
     init(snapshot: ProjectSnapshot, pairing: ManagedToolchain.Selection) throws {
         let project = snapshot.project
-        let facts = ManagedToolchain.Snapshot(nodes: [pairing.node], selections: [pairing])
-        let resolution = ProjectResolution.resolve(snapshot.inspection.metadata, using: facts, preferences: project.guidedVersions)
-        guard let script = project.guidedScript, resolution.status == .ready, resolution.command(for: script) != nil else {
-            throw resolution.diagnostics.last(where: { $0.level == .attention }) ??
-                ProjectMetadata.Diagnostic(level: .attention, message: "The selected script or verified tools no longer match this project.")
-        }
+        guard let script = project.guidedScript, snapshot.inspection.metadata.scripts.contains(script),
+              let versions = project.guidedVersions, versions.node == pairing.node,
+              versions.manager == pairing.managerChoice else { throw ManagedStoreError.stale }
         self.snapshot = snapshot
         self.pairing = pairing
-        self.resolution = resolution
         self.script = script
     }
 }

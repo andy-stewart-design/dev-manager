@@ -2,6 +2,10 @@ import Foundation
 import Testing
 @testable import dev_manager
 
+func testVersions(_ version: String = "24.2.0") throws -> GuidedVersions {
+    try .init(nodeChoice: .exact(.init(tool: .node, version: version)!), managerChoice: .bundledNpm)
+}
+
 @MainActor
 func verifiedRunFixture(_ project: Project) throws -> VerifiedProject {
     let pairing = ManagedToolchain.Selection(node: .init(tool: .node, version: "24.2.0")!,
@@ -56,7 +60,6 @@ struct GuidedRunTests {
         let launch = folder.appendingPathComponent("private-launch")
         try FileManager.default.createDirectory(at: launch, withIntermediateDirectories: false)
         var current = project
-        current.guidedVersions = try GuidedVersions(node: ManagedToolchain.Pin(tool: .node, version: "24.2.0"))
         let initial = current
         var resume: CheckedContinuation<Void, Never>?
         let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { verified in
@@ -76,7 +79,7 @@ struct GuidedRunTests {
         } else if change == "selection" {
             current.guidedScript = "preview"
         } else if change == "versions" {
-            current.guidedVersions = try GuidedVersions(node: ManagedToolchain.Pin(tool: .node, version: "24.10.0"))
+            current.guidedVersions = try testVersions("24.10.0")
         } else if change == "target" {
             // Keep the same declared script bytes but replace the registered directory.
             let oldFolder = folder.appendingPathExtension("previous")
@@ -234,7 +237,7 @@ struct GuidedRunTests {
             throw CancellationError()
         })
         await runner.recoverStaleRuns()
-        #expect(throws: ProjectMetadata.Diagnostic.self) { try verifiedRunFixture(legacy) }
+        #expect(throws: ManagedStoreError.stale) { try verifiedRunFixture(legacy) }
         #expect(runner.states.isEmpty)
         #expect(runner.activeProjectIDs.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: journal.url.path))
@@ -249,7 +252,7 @@ struct GuidedRunTests {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         try Data(#"{"scripts":{"dev":"echo original","preview":"echo preview"}}"#.utf8).write(to: folder.appendingPathComponent("package.json"))
-        let project = Project(id: UUID(), folderPath: folder.path, guidedScript: "dev")
+        let project = Project(id: UUID(), folderPath: folder.path, guidedScript: "dev", guidedVersions: try testVersions())
         return (folder, project)
     }
 

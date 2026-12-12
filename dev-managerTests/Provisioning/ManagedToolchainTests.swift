@@ -25,7 +25,7 @@ struct ManagedToolchainTests {
             Issue.record("No CLI or probe without a verified provider")
             return .init(succeeded: false, stdout: "", stderr: "", terminationStatus: 1, timedOut: false)
         })
-        #expect(await store.snapshot().candidates.isEmpty)
+        #expect(await store.snapshot().installedVersions(for: .node).isEmpty)
         #expect(Pin(tool: .node, version: "999.2.0")?.name == "node@999.2.0")
         do {
             try await store.installAfterApproval(.init(pin: node, node: node))
@@ -34,61 +34,22 @@ struct ManagedToolchainTests {
         #expect(!FileManager.default.fileExists(atPath: root.path))
     }
 
-    @Test func recognitionUsesSnapshotAndSetupOnlyQueriesUntilExactApproval() async throws {
+    @Test func pendingSelectorsRequireAnExactResultInTheRequestedSeries() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let store = fixture.store()
-        #expect(await store.snapshot().proposal(for: .node, matching: { _ in true }) == nil)
-        #expect(await fixture.calls.isEmpty)
-        let selected = try await store.discoverForSetup(.node) { $0.version.hasPrefix("24.") }
-        #expect(selected.version == "24.10.0")
-        #expect(await fixture.cliCalls == [["ls-remote", "--json", "core:node"]])
-        #expect(await store.snapshot().proposal(for: .node, matching: { _ in true })?.version == "25.0.0")
-        let cached = try await store.discoverForSetup(.node) { $0.version == "24.2.0" }
-        #expect(cached == node)
-        #expect(await fixture.cliCalls.count == 1)
-        do {
-            _ = try await store.discoverForSetup(.node) { $0.version == "99.0.0" }
-            Issue.record("Constraints must not be narrowed or substituted")
-        } catch Attention.noCandidate { }
-        await fixture.remoteUnavailable()
-        await #expect(throws: Attention.self) { try await store.discoverForSetup(.npm) { _ in true } }
-        let absent = Pin(tool: .node, version: "24.99.0")!
-        do {
-            _ = try await store.preflight(node: absent)
-            Issue.record("Preflight can neither substitute nor acquire a missing pin")
-        } catch Attention.missing { }
-        #expect(await fixture.cliCalls.last == ["ls", "--installed", "--json", "core:node"])
-        #expect(await fixture.cliCalls.allSatisfy { $0[0] != "install" })
-        try await store.installAfterApproval(.init(pin: absent, node: absent))
-        #expect(await fixture.cliCalls.filter { $0[0] == "install" } == [["install", "core:node@24.99.0"]])
-        try await fixture.addInstalled(node)
-        try await store.refreshOffline(.node)
-        let facts = await store.snapshot()
-        #expect(facts.proposal(for: .node, matching: { _ in true }) == absent)
-        #expect(facts.proposal(for: .node, retainingDefault: node, matching: { _ in true }) == node)
-    }
-
-    @Test func remoteDiscoveryRequiresVersionRecordsAndRejectsMalformedRefresh() async throws {
-        let fixture = try Fixture()
-        defer { fixture.remove() }
-        let store = fixture.store()
-        await fixture.setRemoteOutput(#"[{"version":"12.18.0","created_at":"2026-11-10T00:00:00Z"},{"version":"11.5.0"},{"version":"13.0.0"},{"version":"12.19.0-rc.1"}]"#)
-        let selected = try await store.discoverForSetup(.pnpm) { _ in true }
-        #expect(selected.version == "12.18.0")
-
-        let before = await store.snapshot().candidates[.pnpm]
-        for output in [#"[{"version":"12.19.0"},{}]"#, #"["12.19.0"]"#] {
-            await fixture.setRemoteOutput(output)
-            do {
-                _ = try await store.discoverForSetup(.pnpm, fresh: true) { _ in true }
-                Issue.record("Malformed discovery must not return an earlier or partial candidate")
-            } catch Attention.malformedRemoteResponse(let tool) {
-                #expect(tool == .pnpm)
-            }
+        let requested = try GuidedVersions(nodeChoice: .release(major: 24), managerChoice: .latestPnpm)
+        for invalid in ["", "25.0.0", "24", "24.0.0-beta"] {
+            await fixture.setLatest(invalid)
+            await #expect(throws: Attention.self) { try await store.resolveForSetup(requested) }
         }
-        #expect(await store.snapshot().candidates[.pnpm] == before)
-        #expect(await fixture.cliCalls == Array(repeating: ["ls-remote", "--json", "aqua:pnpm/pnpm"], count: 3))
+        await fixture.setLatest(node.version)
+        let result = try await store.resolveForSetup(requested)
+        #expect(result.node == node && result.managerChoice.value == "12.1.0")
+        let calls = await fixture.cliCalls
+        #expect(calls.allSatisfy { $0.first == "latest" })
+        #expect(try await store.resolveForSetup(result) == result)
+        #expect(await fixture.cliCalls == calls)
     }
 
     @Test func installedMenuRefreshChecksVersionsWithoutCreditingPairings() async throws {
@@ -101,6 +62,7 @@ struct ManagedToolchainTests {
         let newer = Pin(tool: .node, version: "24.10.0")!
         try await fixture.addInstalled(newer)
         try await fixture.addInstalled(pnpm12)
+        try await fixture.addInstalled(npm)
         try await fixture.addInstalled(Pin(tool: .pnpm, version: "13.0.0")!)
         let broken = Pin(tool: .node, version: "26.0.0")!
         try await fixture.addInstalled(broken)
@@ -109,7 +71,7 @@ struct ManagedToolchainTests {
         await fixture.overridePrefix(for: escaped, to: fixture.base)
 
         let reopened = fixture.store()
-        _ = try await reopened.discoverForSetup(.node) { _ in true }
+
         let before = await fixture.calls.count
         let facts = try await reopened.refreshInstalledVersions()
         let probes = await fixture.calls.dropFirst(before).filter { $0.arguments.last == "--version" }
@@ -117,7 +79,7 @@ struct ManagedToolchainTests {
         #expect(facts.bundledNpmVersions.keys.count == 2)
         #expect(facts.installedVersions(for: .node) == [newer, node])
         #expect(facts.installedVersions(for: .pnpm) == [pnpm12, pnpm11])
-        #expect(facts.installedVersions(for: .pnpm) { $0 == pnpm11 } == [pnpm11])
+        #expect(facts.installedVersions(for: .npm) == [npm])
         #expect(facts.nodes.isEmpty && facts.selections.isEmpty)
         await fixture.overridePath(for: pnpm11, to: "relative/pnpm")
         await #expect(throws: Attention.self) { try await reopened.preflight(node: node, manager: .exact(pnpm11)) }
@@ -130,7 +92,7 @@ struct ManagedToolchainTests {
         let leasedFacts = try await leased.refreshInstalledVersions()
         #expect(leasedFacts.installedVersions(for: .pnpm).isEmpty)
         let calls = await fixture.calls.count
-        await #expect(throws: ManagedStoreError.unresolved) { try await leased.discoverLatestNodeLTSForSetup() }
+        await #expect(throws: ManagedStoreError.unresolved) { try await leased.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm)).node }
         #expect(await fixture.calls.count == calls)
     }
 
@@ -138,12 +100,12 @@ struct ManagedToolchainTests {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let store = fixture.store()
-        #expect(try await store.discoverLatestNodeLTSForSetup() == node)
+        #expect(try await store.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm)).node == node)
         #expect(await fixture.cliCalls == [["latest", "core:node@lts"]])
-        #expect(await store.snapshot().candidates.isEmpty)
+        #expect(await store.snapshot().installedVersions(for: .node).isEmpty)
         for output in ["v24.2.0", "24.2.0-rc.1", " 24.2.0", "24.2.0\n24.2.1"] {
             await fixture.setLatest(output)
-            await #expect(throws: Attention.self) { try await store.discoverLatestNodeLTSForSetup() }
+            await #expect(throws: Attention.self) { try await store.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm)).node }
         }
     }
 
@@ -157,28 +119,24 @@ struct ManagedToolchainTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: mise.path)
         let store = ManagedToolchain(root: directory.appendingPathComponent("store"), verifiedProvider: { mise },
                                      run: { invocation, timeout in
-            #expect(timeout == 60)
+            if invocation.arguments.contains("latest") { return .init(succeeded: true, stdout: "24.2.0", stderr: "", terminationStatus: 0, timedOut: false) }
             let result = await invocation.run(timeout: timeout)
             #expect(result.stderrTruncated)
             #expect(result.stderr.utf8.count == 12_000)
             return result
         })
-        let json = try JSONEncoder().encode(([node.version] + (0..<2_000).map { "25.0.\($0)" }).map { ["version": $0] })
+        _ = try await store.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm))
+        let json = try JSONSerialization.data(withJSONObject: (0..<2_000).map {
+            ["version": "25.0.\($0)", "installed": false] as [String: Any]
+        })
         #expect(json.count > 12_000)
         try json.write(to: payload)
-        let selected = try await store.discoverForSetup(.node) { $0.version.hasPrefix("24.") }
-        #expect(selected == node)
-        #expect(await store.snapshot().candidates[.node]?.count == 2_001)
+        _ = try await store.refreshInstalledVersions()
 
-        // Even if the tail alone is valid JSON, an oversized response cannot publish candidates.
         var oversized = Data(repeating: 0x20, count: ProvisioningStdoutCapture.managedJSONLimit)
-        oversized.append(Data(#"[{"version":"11.9.0"}]"#.utf8))
+        oversized.append(Data("[]".utf8))
         try oversized.write(to: payload)
-        do {
-            _ = try await store.discoverForSetup(.npm) { _ in true }
-            Issue.record("Oversized JSON must fail closed")
-        } catch Attention.cliFailed { }
-        #expect(await store.snapshot().candidates[.npm] == nil)
+        await #expect(throws: Attention.self) { try await store.refreshInstalledVersions() }
     }
 
     @Test func failedNodeValidationInvalidatesEveryPairingButManagerFailureDoesNot() async throws {
@@ -193,22 +151,22 @@ struct ManagedToolchainTests {
         await #expect(throws: Attention.self) { try await store.preflight(node: node, manager: .exact(npm)) }
         let afterManagerFailure = await store.snapshot()
         #expect(afterManagerFailure.nodes == [node])
-        #expect(afterManagerFailure.proposal(for: .npm, on: node, matching: { _ in true }) == nil)
-        #expect(afterManagerFailure.proposal(for: .pnpm, on: node, matching: { _ in true }) == pnpm11)
+        #expect(afterManagerFailure.installedVersions(for: .npm).isEmpty)
+        #expect(afterManagerFailure.installedVersions(for: .pnpm) == [pnpm11])
 
         await fixture.overridePath(for: npm, to: nil)
         _ = try await store.preflight(node: node, manager: .exact(npm))
         await fixture.overrideVersion(for: npmSelection.nodeExecutable.path, to: "v24.2.1")
-        await #expect(throws: Attention.self) { try await store.refreshOffline(.npm, on: node) }
+        await #expect(throws: Attention.self) { try await store.preflight(node: node, manager: .exact(npm)) }
         let afterNodeFailure = await store.snapshot()
         #expect(afterNodeFailure.nodes.isEmpty)
         #expect(afterNodeFailure.selections.isEmpty)
-        #expect(afterNodeFailure.proposal(for: .pnpm, on: node, retainingDefault: pnpm11, matching: { _ in true }) == nil)
+        #expect(afterNodeFailure.installedVersions(for: .pnpm).isEmpty)
 
         // Re-verifying Node alone must not revive pairings that depended on the failed check.
         await fixture.overrideVersion(for: npmSelection.nodeExecutable.path, to: "v" + node.version)
         _ = try await store.preflight(node: node)
-        #expect(await store.snapshot().proposal(for: .pnpm, on: node, retainingDefault: pnpm11, matching: { _ in true }) == nil)
+        #expect(await store.snapshot().installedVersions(for: .pnpm).isEmpty)
     }
 
     @Test func managerCoexistenceAndWorkloadControls() async throws {
@@ -229,8 +187,7 @@ struct ManagedToolchainTests {
             try await store.installAfterApproval(.init(pin: pin, node: node))
         }
         let reopened = fixture.store()
-        try await reopened.refreshOffline(.pnpm, on: node)
-        #expect(await reopened.snapshot().proposal(for: .pnpm, on: node, matching: { _ in true }) == pnpm12)
+        #expect(try await reopened.refreshInstalledVersions().installedVersions(for: .pnpm) == [pnpm12, pnpm11])
         let project = fixture.base.appendingPathComponent("registered")
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
         for pin in [pnpm11, pnpm12, pnpm11, npm] {
@@ -388,7 +345,7 @@ struct ManagedToolchainTests {
         let outside = fixture.base.appendingPathComponent("outside")
         try FileManager.default.moveItem(at: bundled.nodeExecutable, to: outside)
         try FileManager.default.createSymbolicLink(at: bundled.nodeExecutable, withDestinationURL: outside)
-        try await store.refreshOffline(.node)
+        _ = try await store.refreshInstalledVersions()
         #expect(await store.snapshot().nodes.isEmpty)
         await #expect(throws: Attention.self) { try await store.preflight(node: node) }
     }
@@ -430,8 +387,7 @@ struct ManagedToolchainTests {
         private var versions: [String: String] = [:]
         private var latest = "24.2.0"
         private var remoteWorks = true
-        private var remoteVersions: [String: [String]] = [:]
-        private var remoteOutput: String?
+
         private var interrupt = false
         private var interruptLookup = false
         private var beforeInventory: (@Sendable () async -> Void)?
@@ -458,8 +414,7 @@ struct ManagedToolchainTests {
                              }, boot: boot)
         }
         private func record(_ call: StructuredInvocation) { calls.append(call) }
-        func setRemoteVersions(_ versions: [String], for tool: ManagedToolchain.Tool) { remoteVersions[backend(tool)] = versions }
-        func setRemoteOutput(_ output: String) { remoteOutput = output }
+
         func setLatest(_ output: String) { latest = output }
         func overridePrefix(for pin: Pin, to prefix: URL) { installed[backend(pin.tool) + "@" + pin.version] = prefix }
         func remoteUnavailable() { remoteWorks = false }
@@ -534,13 +489,12 @@ struct ManagedToolchainTests {
             data = call.environment["MISE_DATA_DIR"].map { URL(fileURLWithPath: $0) }
             switch args[0] {
             case "latest":
-                #expect(args == ["latest", "core:node@lts"])
+                if args == ["latest", "aqua:pnpm/pnpm@12"] {
+                    return result(remoteWorks ? "12.1.0" : nil)
+                }
+                #expect(args == ["latest", "core:node@lts"] || args == ["latest", "core:node@24"])
                 return result(remoteWorks ? latest : nil)
-            case "ls-remote":
-                guard remoteWorks else { return result(nil) }
-                if let remoteOutput { return result(remoteOutput) }
-                let versions = remoteVersions[args[2]] ?? ["24.2.0", "24.10.0", "25.0.0", "99.0.0-rc.1", "latest", "--flag"]
-                return result((try? JSONEncoder().encode(versions.map { ["version": $0] })).map { String(decoding: $0, as: UTF8.self) })
+
             case "ls":
                 if let failedInventory, args[3] == backend(failedInventory) { return result(nil) }
                 if let pause = beforeInventory {

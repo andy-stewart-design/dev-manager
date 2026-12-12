@@ -51,23 +51,44 @@ struct Project: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
-/// Saved intent, not an inventory observation. Unconfirmed fields come from
-/// older registrations; only explicit requests may trigger a release lookup.
+/// An explicit request may be pending, but neither tool can be unspecified.
 nonisolated struct GuidedVersions: Codable, Equatable, Sendable {
     typealias Pin = ManagedToolchain.Pin
 
     enum Node: Equatable, Sendable {
-        case unconfirmed
         case exact(Pin)
         case lts
         case release(major: UInt64, minor: UInt64? = nil)
+
+        var value: String {
+            switch self {
+            case .lts: "lts"
+            case .exact(let pin): pin.version
+            case let .release(major, minor): minor.map { "\(major).\($0)" } ?? String(major)
+            }
+        }
     }
 
     enum Manager: Equatable, Sendable {
-        case unconfirmed
         case bundledNpm
         case exact(Pin)
         case latestPnpm
+
+        var tool: ManagedToolchain.Tool {
+            switch self {
+            case .bundledNpm: .npm
+            case .latestPnpm: .pnpm
+            case .exact(let pin): pin.tool
+            }
+        }
+
+        var value: String {
+            switch self {
+            case .bundledNpm: "bundled"
+            case .latestPnpm: "latest"
+            case .exact(let pin): pin.version
+            }
+        }
     }
 
     let nodeChoice: Node
@@ -84,45 +105,38 @@ nonisolated struct GuidedVersions: Codable, Equatable, Sendable {
         self.managerChoice = managerChoice
     }
 
-    /// Both choices can be saved even if one still needs a release lookup.
-    var hasBothChoices: Bool { nodeChoice != .unconfirmed && managerChoice != .unconfirmed }
-
-    // The pre-selection workflow knows only these two optional pins.
-    init(node: Pin? = nil, pnpm: Pin? = nil) throws {
-        guard pnpm == nil || pnpm?.tool == .pnpm else { throw ProjectStoreError.invalidFormat }
-        try self.init(nodeChoice: node.map(Node.exact) ?? .unconfirmed,
-                      managerChoice: pnpm.map(Manager.exact) ?? .unconfirmed)
-    }
-
     var node: Pin? {
         if case .exact(let pin) = nodeChoice { return pin }
         return nil
     }
 
-    var pnpm: Pin? {
-        if case .exact(let pin) = managerChoice, pin.tool == .pnpm { return pin }
-        return nil
+    var manager: ManagedToolchain.Manager? {
+        switch managerChoice {
+        case .bundledNpm: .bundledNpm
+        case .exact(let pin): .exact(pin)
+        case .latestPnpm: nil
+        }
     }
 
-    var fitsLegacySchema: Bool {
-        (nodeChoice == .unconfirmed || node != nil) && (managerChoice == .unconfirmed || pnpm != nil)
+    var label: String {
+        let nodeLabel = nodeChoice == .lts ? "Latest LTS" : nodeChoice.value
+        let managerLabel = managerChoice == .bundledNpm ? "Bundled npm" :
+            managerChoice.tool.rawValue + " " + (managerChoice == .latestPnpm ? "Latest supported" : managerChoice.value)
+        return "Node \(nodeLabel) · \(managerLabel)"
     }
 
-    // Keep the old flat pin format. A missing key is not an instruction
-    // to use LTS, bundled npm or the latest pnpm.
     init(from decoder: Decoder) throws {
-        var fields = try decoder.singleValueContainer().decode([String: String].self)
-        let node = try Self.decodeNode(fields.removeValue(forKey: "node"))
+        let fields = try decoder.singleValueContainer().decode([String: String].self)
+        guard fields.count == 2, let node = fields["node"] else { throw ProjectStoreError.invalidFormat }
         let manager: Manager
-        if let npm = fields.removeValue(forKey: "npm") {
+        if let npm = fields["npm"] {
             manager = npm == "bundled" ? .bundledNpm : .exact(try Self.pin(.npm, npm))
-        } else if let pnpm = fields.removeValue(forKey: "pnpm") {
+        } else if let pnpm = fields["pnpm"] {
             manager = pnpm == "latest" ? .latestPnpm : .exact(try Self.pin(.pnpm, pnpm))
         } else {
-            manager = .unconfirmed
+            throw ProjectStoreError.invalidFormat
         }
-        guard fields.isEmpty else { throw ProjectStoreError.invalidFormat }
-        try self.init(nodeChoice: node, managerChoice: manager)
+        try self.init(nodeChoice: Self.decodeNode(node), managerChoice: manager)
     }
 
     private static func pin(_ tool: ManagedToolchain.Tool, _ version: String) throws -> Pin {
@@ -130,8 +144,7 @@ nonisolated struct GuidedVersions: Codable, Equatable, Sendable {
         return pin
     }
 
-    private static func decodeNode(_ value: String?) throws -> Node {
-        guard let value else { return .unconfirmed }
+    static func decodeNode(_ value: String) throws -> Node {
         if value == "lts" { return .lts }
         if let pin = Pin(tool: .node, version: value) { return .exact(pin) }
         guard value.utf8.count <= 41 else { throw ProjectStoreError.invalidFormat }
@@ -143,20 +156,7 @@ nonisolated struct GuidedVersions: Codable, Equatable, Sendable {
     }
 
     func encode(to encoder: Encoder) throws {
-        var fields: [String: String] = [:]
-        switch nodeChoice {
-        case .unconfirmed: break
-        case .exact(let pin): fields["node"] = pin.version
-        case .lts: fields["node"] = "lts"
-        case let .release(major, minor):
-            fields["node"] = minor.map { "\(major).\($0)" } ?? String(major)
-        }
-        switch managerChoice {
-        case .unconfirmed: break
-        case .bundledNpm: fields["npm"] = "bundled"
-        case .exact(let pin): fields[pin.tool.rawValue] = pin.version
-        case .latestPnpm: fields["pnpm"] = "latest"
-        }
+        let fields = ["node": nodeChoice.value, managerChoice.tool.rawValue: managerChoice.value]
         var container = encoder.singleValueContainer()
         try container.encode(fields)
     }

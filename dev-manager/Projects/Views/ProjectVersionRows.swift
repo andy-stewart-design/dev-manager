@@ -1,89 +1,86 @@
 import SwiftUI
 
-/// These rows only edit the selection in the supplied offline preview.
+/// The same editable choices for Add and Settings, including missing releases.
 struct ProjectVersionRows: View {
-    typealias Pin = ManagedToolchain.Pin
-    let resolution: ProjectResolution
-    let versions: GuidedVersions
-    let onChoose: (Pin?, Pin?) -> Void
+    @Binding var draft: ProjectWorkflow.Draft
+    @Binding var script: String?
 
     var body: some View {
-        if let choice = resolution.nodeVersionChoice {
-            row("Node version", choice: choice, selected: versions.node, prefix: "") {
-                onChoose($0, versions.pnpm)
+        if draft.scripts.isEmpty && draft.inspection.metadata.recognized {
+            note("No usable scripts in the selected package.json.")
+        } else if !draft.scripts.isEmpty {
+            Picker("Primary script", selection: $script) {
+                if script == nil { Text("Choose a script").tag(nil as String?) }
+                ForEach(draft.scripts, id: \.self) { Text($0).tag(Optional($0)) }
             }
+
+            version("Node", tool: .node, value: $draft.nodeVersion, option: "lts", title: "Latest LTS")
+            note(draft.suggestions.nodeNote)
+            Picker("Package manager", selection: Binding(get: { draft.managerTool }, set: { tool in
+                guard let tool, tool != draft.managerTool else { return }
+                draft.managerTool = tool
+                if let hint = draft.suggestions.manager, hint.tool == tool {
+                    draft.managerVersion = hint.value
+                } else {
+                    draft.managerVersion = tool == .npm ? "bundled" : "latest"
+                }
+            })) {
+                if draft.managerTool == nil { Text("Choose a manager").tag(nil as ManagedToolchain.Tool?) }
+                Text("npm").tag(Optional(ManagedToolchain.Tool.npm))
+                Text("pnpm").tag(Optional(ManagedToolchain.Tool.pnpm))
+            }
+            if let tool = draft.managerTool {
+                version("Version", tool: tool, value: $draft.managerVersion,
+                        option: tool == .npm ? "bundled" : "latest",
+                        title: tool == .npm ? bundledTitle : "Latest supported pnpm")
+            }
+            note(draft.suggestions.managerNote)
+            if !draft.suggestions.engines.isEmpty { note(draft.suggestions.engines) }
+            if let message = draft.versionError { note(message) }
         }
-        if let choice = resolution.managerVersionChoice {
-            row("Package manager", choice: choice, selected: versions.pnpm,
-                prefix: (resolution.managerRequirement?.tool.rawValue ?? "pnpm") + " · ") {
-                onChoose(versions.node, $0)
-            }
+        ForEach(draft.inspection.metadata.diagnostics.indices, id: \.self) { index in
+            note(draft.inspection.metadata.diagnostics[index].message)
         }
     }
 
-    @ViewBuilder
-    private func row(_ title: String, choice: ProjectResolution.VersionChoice, selected: Pin?,
-                     prefix: String, onSelect: @escaping (Pin) -> Void) -> some View {
-        switch choice {
-        case .fixed(let pin):
-            LabeledContent(title, value: prefix + pin.version)
-                .help("Required by this project.")
-        case .bundledNpm:
-            LabeledContent(title, value: "npm · " + (resolution.bundledNpmVersion.map { "\($0.version), bundled with Node" } ?? "bundled with Node"))
-        case .flexible(let installed, let policy):
-            let missing = selected.flatMap { installed.contains($0) ? nil : $0 }
-            if installed.count > 1 {
-                Picker(title, selection: Binding(get: { selected }, set: { if let pin = $0 { onSelect(pin) } })) {
-                    if selected == nil {
-                        Text(policyTitle(policy)).tag(nil as Pin?)
-                    } else if let missing {
-                        Text(prefix + missing.version + " (not installed)").tag(Optional(missing))
+    private var bundledTitle: String {
+        guard let node = draft.selection?.node, let npm = draft.inventory.bundledNpmVersions[node] else {
+            return "Bundled with Node"
+        }
+        return "Bundled with Node (npm \(npm.version))"
+    }
+
+    private func version(_ name: String, tool: ManagedToolchain.Tool, value: Binding<String>,
+                         option: String, title: String) -> some View {
+        LabeledContent(name) {
+            if value.wrappedValue == option {
+                Text(title)
+            } else {
+                TextField("Enter version", text: value)
+                    .labelsHidden().accessibilityLabel(name).frame(width: 135)
+            }
+            Menu {
+                Button(title) { value.wrappedValue = option }
+                let installed = draft.inventory.installedVersions(for: tool)
+                if !installed.isEmpty {
+                    Section("Installed") {
+                        ForEach(installed, id: \.self) { pin in
+                            Button(pin.version) { value.wrappedValue = pin.version }
+                        }
                     }
-                    ForEach(installed, id: \.self) { Text(prefix + $0.version).tag(Optional($0)) }
                 }
-                .pickerStyle(.menu)
-            } else if let missing {
-                LabeledContent(title, value: prefix + missing.version + " (not installed)")
-                if let pin = installed.first {
-                    Button("Use \(prefix + pin.version)") { onSelect(pin) }
-                }
-            } else if selected == nil {
-                LabeledContent(title, value: prefix + policyTitle(policy))
-                if let pin = installed.first {
-                    Button("Use \(prefix + pin.version)") { onSelect(pin) }
-                }
-            } else if let selected {
-                LabeledContent(title, value: prefix + selected.version)
+                Button("Enter version…") { value.wrappedValue = "" }
+            } label: {
+                Image(systemName: "chevron.down")
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("Choose \(name)")
         }
     }
 
-    private func policyTitle(_ policy: ProjectResolution.DeferredPolicy) -> String {
-        switch policy {
-        case .latestLTS: "Latest LTS"
-        case .latestCompatible: "Latest compatible"
-        case .latestSupported: "Latest supported"
-        }
-    }
-}
-
-struct CompactProjectNotice: View {
-    let resolution: ProjectResolution
-
-    var body: some View {
-        if let attention = resolution.diagnostics.first(where: { $0.level == .attention }) {
-            Text(attention.message)
-                .font(.caption).foregroundStyle(.secondary)
-        } else if !resolution.scripts.contains(where: { resolution.command(for: $0) != nil }) {
-            Text("No usable package scripts were found.")
-                .font(.caption).foregroundStyle(.secondary)
-        } else {
-            ForEach(resolution.diagnostics.filter {
-                $0.level == .warning && ($0.message.contains("conflicting lockfiles") ||
-                                         $0.message.hasPrefix("Known Node pairings"))
-            }, id: \.message) { warning in
-                Text(warning.message).font(.caption).foregroundStyle(.secondary)
-            }
-        }
+    private func note(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
     }
 }

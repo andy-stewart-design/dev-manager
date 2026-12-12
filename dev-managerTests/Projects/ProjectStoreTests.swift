@@ -13,7 +13,7 @@ func projectSettingsRoundTrip() throws {
     let settingsURL = root.appendingPathComponent("settings.json")
 
     let store = ProjectStore(settingsURL: settingsURL)
-    let project = try store.addProject(folderURL: projectFolder, guidedScript: "dev")
+    let project = try store.addProject(folderURL: projectFolder, guidedScript: "dev", selection: testVersions())
 
     let restoredStore = ProjectStore(settingsURL: settingsURL)
     #expect(restoredStore.projects.count == 1)
@@ -69,7 +69,7 @@ func corruptSettingsAreRecoverable() throws {
     #expect(store.errorMessage != nil)
 
     do {
-        _ = try store.addProject(folderURL: projectFolder, guidedScript: "dev")
+        _ = try store.addProject(folderURL: projectFolder, guidedScript: "dev", selection: testVersions())
         Issue.record("A corrupt settings file was replaced")
     } catch let error as ProjectStoreError {
         #expect(error == .readOnly)
@@ -91,7 +91,7 @@ func projectRemovalPersistsWithoutTouchingDisk() throws {
     let settingsURL = root.appendingPathComponent("settings.json")
 
     let store = ProjectStore(settingsURL: settingsURL)
-    let project = try store.addProject(folderURL: projectFolder, guidedScript: "dev")
+    let project = try store.addProject(folderURL: projectFolder, guidedScript: "dev", selection: testVersions())
     try store.removeProject(id: project.id)
 
     #expect(store.projects.isEmpty)
@@ -112,7 +112,7 @@ func projectRemovalWriteFailureRetainsEntry() throws {
     try writePackage(at: projectFolder)
 
     let store = ProjectStore(settingsURL: settingsURL)
-    let project = try store.addProject(folderURL: projectFolder, guidedScript: "dev")
+    let project = try store.addProject(folderURL: projectFolder, guidedScript: "dev", selection: testVersions())
     try FileManager.default.removeItem(at: settingsURL)
     try FileManager.default.removeItem(at: settingsDirectory)
     let preservedPathBytes = Data("keep this path".utf8)
@@ -144,7 +144,7 @@ func unknownProjectRemovalIsSafe() throws {
     try writePackage(at: projectFolder)
     let settingsURL = root.appendingPathComponent("settings.json")
     let store = ProjectStore(settingsURL: settingsURL)
-    let project = try store.addProject(folderURL: projectFolder, guidedScript: "dev")
+    let project = try store.addProject(folderURL: projectFolder, guidedScript: "dev", selection: testVersions())
     let originalSettings = try Data(contentsOf: settingsURL)
 
     do {
@@ -173,7 +173,7 @@ func settingsWriteFailureIsVisible() throws {
 
     let store = ProjectStore(settingsURL: settingsURL)
     do {
-        _ = try store.addProject(folderURL: projectFolder, guidedScript: "dev")
+        _ = try store.addProject(folderURL: projectFolder, guidedScript: "dev", selection: testVersions())
         Issue.record("A write failure was not reported")
     } catch let error as ProjectStoreError {
         if case .writeFailed = error {
@@ -200,192 +200,53 @@ private func writePackage(at folder: URL) throws {
     try Data(#"{"scripts":{"dev":"false","start":"false"}}"#.utf8).write(to: folder.appendingPathComponent("package.json"))
 }
 
-@Test("legacy reads do not write; explicit saves emit only schema 3 fields", arguments: [1, 2])
+@Test("older projects retain only identity across an unrelated save and relaunch", arguments: [1, 2, 3])
 @MainActor
-func legacySettingsRoundTrip(schemaVersion: Int) throws {
+func oldProjectsRemainInactive(schema: Int) throws {
     let root = try makeTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
-    let folder = root.appendingPathComponent("project")
-    try writePackage(at: folder)
     let url = root.appendingPathComponent("settings.json")
     let id = UUID()
-    let inertID = UUID()
-    var row: [String: Any] = ["id": id.uuidString, "folderPath": folder.path, "command": "ignored"]
-    if schemaVersion == 2 {
+    var row: [String: Any] = ["id": id.uuidString, "folderPath": "/missing"]
+    if schema < 3 { row["command"] = "ignored" }
+    if schema > 1 {
         row["guidedScript"] = "dev"
-        row["guidedVersions"] = ["node": "24.2.0"]
+        row["guidedVersions"] = ["node": "22.2.0", "pnpm": "12.0.1"]
     }
-    let bytes = try JSONSerialization.data(withJSONObject: ["schemaVersion": schemaVersion, "projects": [
-        row, ["id": inertID.uuidString, "folderPath": folder.path, "command": "ignored too"]
-    ]])
+    let bytes = try JSONSerialization.data(withJSONObject: ["schemaVersion": schema, "projects": [row]])
     try bytes.write(to: url)
     let store = ProjectStore(settingsURL: url)
-    let first = try #require(store.currentProjectForLaunch(id))
-    let inert = try #require(store.currentProjectForLaunch(inertID))
-    #expect(!store.isReadOnly)
-    #expect(first.id == id && first.folderPath == folder.path)
-    #expect(first.guidedScript == (schemaVersion == 2 ? "dev" : nil))
-    #expect(first.guidedVersions?.node?.version == (schemaVersion == 2 ? "24.2.0" : nil))
-    #expect(inert.guidedScript == nil && inert.guidedVersions == nil && inert.commandSummary == "Needs attention")
-    #expect(throws: ProjectStoreError.invalidFormat) { try store.selectGuidedScript("dev", for: inert.id) }
-    #expect(throws: ProjectStoreError.invalidFormat) { try store.updateGuidedVersions(.init(), for: inert.id) }
+    let inactive = Project(id: id, folderPath: "/missing")
+    #expect(store.projects == [inactive])
+    #expect(throws: ProjectStoreError.invalidFormat) { try store.saveSelection(testVersions(), script: "dev", for: id) }
     #expect(try Data(contentsOf: url) == bytes)
-    #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted() == ["project", "settings.json"])
-
-    try store.removeProject(id: inertID)
-    let saved = try Data(contentsOf: url)
-    let object = try #require(JSONSerialization.jsonObject(with: saved) as? [String: Any])
-    let rows = try #require(object["projects"] as? [[String: Any]])
-    #expect(object["schemaVersion"] as? Int == 3)
-    #expect(rows.count == 1 && rows.allSatisfy { $0["command"] == nil })
-    #expect(ProjectStore(settingsURL: url).projects == [first])
-
-    // The prior reader allowed only schema 1 and 2 and required command on every row.
-    let oldSchema = try #require(object["schemaVersion"] as? Int)
-    #expect(![1, 2].contains(oldSchema))
-    struct OldRow: Decodable { let command: String }
-    struct OldSettings: Decodable { let projects: [OldRow] }
-    #expect(throws: DecodingError.self) { try JSONDecoder().decode(OldSettings.self, from: saved) }
-    #expect(try Data(contentsOf: url) == saved)
-}
-
-@Test("unsupported or ambiguous settings cannot be overwritten", arguments: [
-    "{\"schemaVersion\":5,\"projects\":[]}",
-    "{\"schemaVersion\":2,\"schemaVersion\":1,\"projects\":[]}",
-    #"{"schemaVersion":1,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":"pnpm dev","guidedScript":"dev"}]}"#,
-    #"{"schemaVersion":2,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":"pnpm dev","guidedScript":null}]}"#,
-    #"{"schemaVersion":2,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":12}]}"#,
-    #"{"schemaVersion":2,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":" "}]}"#,
-    #"{"schemaVersion":2,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp"}]}"#,
-    #"{"schemaVersion":3,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":"pnpm dev"}]}"#,
-])
-@MainActor
-func invalidGuidedSettingsAreProtected(json: String) throws {
-    let root = try makeTemporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: root) }
-    let url = root.appendingPathComponent("settings.json")
-    let bytes = Data(json.utf8)
-    try bytes.write(to: url)
-    let store = ProjectStore(settingsURL: url)
-    #expect(store.isReadOnly)
-    #expect(throws: ProjectStoreError.readOnly) { try store.addProject(folderURL: root, guidedScript: "dev") }
-    #expect(try Data(contentsOf: url) == bytes)
-}
-
-@Test("Guided version changes preserve project identity and commit only after the checked write")
-@MainActor
-func guidedVersionsRoundTrip() throws {
-    let root = try makeTemporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: root) }
-    let url = root.appendingPathComponent("settings.json")
-    let store = ProjectStore(settingsURL: url)
-    let deferred = try GuidedVersions()
     try writePackage(at: root)
-    #expect(throws: ProjectStoreError.invalidFormat) { try store.addProject(folderURL: root, guidedScript: " ", guidedVersions: deferred) }
-    let beforeAdd = ProjectStore(settingsURL: url)
-    let withoutChoices = try store.addProject(folderURL: root, guidedScript: "dev")
-    let initialBytes = try Data(contentsOf: url)
-    #expect(ProjectStore(settingsURL: url).projects == [withoutChoices])
-    #expect(try Data(contentsOf: url) == initialBytes)
-    let project = try store.addProject(folderURL: root, guidedScript: "dev", guidedVersions: deferred)
-    let addedBytes = try Data(contentsOf: url)
-    #expect(throws: ProjectStoreError.self) {
-        try beforeAdd.addProject(folderURL: root, guidedScript: "dev", guidedVersions: deferred)
-    }
-    #expect(beforeAdd.projects.isEmpty && beforeAdd.isReadOnly)
-    #expect(try Data(contentsOf: url) == addedBytes)
-    let other = ProjectStore(settingsURL: url)
-    #expect(other.projects.last?.guidedVersions == deferred)
-
-    let node = ManagedToolchain.Pin(tool: .node, version: "24.2.0")!
-    let pnpm = ManagedToolchain.Pin(tool: .pnpm, version: "12.0.1")!
-    #expect(throws: ProjectStoreError.invalidFormat) { try GuidedVersions(node: pnpm, pnpm: node) }
-    let exact = try GuidedVersions(node: node)
-    try store.updateGuidedVersions(exact, for: project.id)
-    try store.selectGuidedScript("start", for: project.id)
-    let updated = try #require(ProjectStore(settingsURL: url).projects.last)
-    #expect(updated.id == project.id && updated.guidedScript == "start")
-    #expect(updated.guidedVersions == exact)
-    let bytes = try Data(contentsOf: url)
-    #expect(throws: ProjectStoreError.self) { try other.updateGuidedVersions(exact, for: project.id) }
-    #expect(other.projects.last == project && other.isReadOnly)
-    #expect(try Data(contentsOf: url) == bytes)
+    let added = try store.addProject(folderURL: root, guidedScript: "dev", selection: testVersions())
+    let restored = ProjectStore(settingsURL: url)
+    #expect(restored.projects == [inactive, added])
+    try restored.removeProject(id: id)
+    #expect(ProjectStore(settingsURL: url).projects == [added])
 }
 
-@Test("invalid Guided version fields remain read-only", arguments: [
-    #""guidedVersions":{}"#,
-    #""guidedScript":"dev","guidedVersions":null"#,
-    #""guidedScript":"dev","guidedVersions":{"npm":"11.5.0"}"#,
-    #""guidedScript":"dev","guidedVersions":{"node":{"tool":"pnpm","version":"12.0.1"}}"#,
-    #""guidedScript":"dev","guidedVersions":{"node":"24.0.0-rc.1"}"#,
-    #""guidedScript":"dev","guidedVersions":{"pnpm":"10.0.1"}"#,
-    #""guidedScript":"dev","guidedVersions":{"pnpm":null}"#,
-    #""guidedScript":"dev","guidedVersions":{"node":"24.0.0","node":"25.0.0"}"#,
+@Test("bad identities and incomplete current registrations are protected", arguments: [
+    #"{"schemaVersion":5,"projects":[]}"#,
+    #"{"schemaVersion":3,"schemaVersion":1,"projects":[]}"#,
+    #"{"schemaVersion":1,"projects":[{"folderPath":"/tmp"}]}"#,
+    #"{"schemaVersion":3,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","unknown":true}]}"#,
+    #"{"schemaVersion":3,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"relative"}]}"#,
+    #"{"schemaVersion":4,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","guidedScript":"dev"}]}"#,
+    #"{"schemaVersion":4,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","guidedVersions":{"node":"lts","npm":"bundled"}}]}"#
 ])
 @MainActor
-func invalidGuidedVersionsAreProtected(fields: String) throws {
+func invalidRegistrations(json: String) throws {
     let root = try makeTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let url = root.appendingPathComponent("settings.json")
-    let json = #"{"schemaVersion":2,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","command":"pnpm dev",\#(fields)}]}"#
     let bytes = Data(json.utf8)
     try bytes.write(to: url)
     let store = ProjectStore(settingsURL: url)
     #expect(store.isReadOnly)
-    #expect(throws: ProjectStoreError.readOnly) { try store.addProject(folderURL: root, guidedScript: "dev") }
     #expect(try Data(contentsOf: url) == bytes)
-}
-
-@Test("confirming one selection preserves the other registrations without inspecting their folders", arguments: [2, 3])
-@MainActor
-func projectSelectionUpgrade(schema: Int) throws {
-    let root = try makeTemporaryDirectory()
-    defer { try? FileManager.default.removeItem(at: root) }
-    let url = root.appendingPathComponent("settings.json")
-    let ids = (0..<6).map { _ in UUID() }
-    let rows = ids.enumerated().map { index, id -> [String: Any] in
-        var row: [String: Any] = ["id": id.uuidString, "folderPath": root.appendingPathComponent("missing-\(index)").path]
-        if schema == 2 { row["command"] = "ignored" }
-        if index != 5 { row["guidedScript"] = "dev" }
-        switch index {
-        case 1: row["guidedVersions"] = ["pnpm": "12.0.1"]
-        case 2: row["guidedVersions"] = ["node": "22.3.0"]
-        case 3: row["guidedVersions"] = [String: String]()
-        case 4: row["guidedVersions"] = ["node": "24.2.0", "pnpm": "11.2.0"]
-        default: break
-        }
-        return row
-    }
-    let original = try JSONSerialization.data(withJSONObject: ["schemaVersion": schema, "projects": rows])
-    try original.write(to: url)
-    let store = ProjectStore(settingsURL: url)
-    try #require(store.projects.count == ids.count)
-    let before = store.projects
-    #expect(before[0].guidedVersions == nil)
-    #expect(before[1].guidedVersions?.nodeChoice == .unconfirmed)
-    #expect(before[1].guidedVersions?.managerChoice == .exact(.init(tool: .pnpm, version: "12.0.1")!))
-    #expect(before[2].guidedVersions?.managerChoice == .unconfirmed)
-    #expect(before[3].guidedVersions?.nodeChoice == .unconfirmed)
-    #expect(before[3].guidedVersions?.managerChoice == .unconfirmed)
-    #expect(before[4].guidedVersions?.hasBothChoices == true)
-    #expect(before[5].guidedScript == nil)
-    let selection = try GuidedVersions(nodeChoice: .lts, managerChoice: .bundledNpm)
-    #expect(throws: ProjectStoreError.invalidFormat) { try store.saveSelection(selection, script: "dev", for: ids[5]) }
-    #expect(throws: ProjectStoreError.invalidFormat) { try store.saveSelection(.init(), script: "dev", for: ids[0]) }
-    #expect(try Data(contentsOf: url) == original)
-    try store.saveSelection(selection, script: "serve", for: ids[0])
-    let bytes = try Data(contentsOf: url)
-    let object = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
-    #expect(object["schemaVersion"] as? Int == 4)
-    let restored = ProjectStore(settingsURL: url)
-    #expect(restored.projects.first?.guidedVersions == selection)
-    #expect(restored.projects.first?.guidedScript == "serve")
-    #expect(restored.projects.first?.id == ids[0])
-    #expect(restored.projects.dropFirst() == before.dropFirst())
-    #expect(try Data(contentsOf: url) == bytes)
-    try restored.removeProject(id: ids[1])
-    #expect(ProjectStore(settingsURL: url).projects == restored.projects)
-    #expect(ProjectStore(settingsURL: url).usesToolSelections)
 }
 
 @Test("exact and pending choices persist independently of inventory and other registrations")
@@ -408,9 +269,7 @@ func projectSelectionsRoundTrip() throws {
         .init(nodeChoice: .lts, managerChoice: .bundledNpm)
     ]
     #expect(throws: ProjectStoreError.invalidFormat) {
-        try store.addProject(folderURL: root, guidedScript: "dev", selection: .init())
-    }
-    #expect(throws: ProjectStoreError.invalidFormat) {
+
         try store.addProject(folderURL: root, guidedScript: "missing", selection: choices[0])
     }
     #expect(!FileManager.default.fileExists(atPath: url.path))
@@ -421,7 +280,7 @@ func projectSelectionsRoundTrip() throws {
     #expect(throws: ProjectStoreError.invalidFormat) { try GuidedVersions(nodeChoice: .exact(npm), managerChoice: .bundledNpm) }
     #expect(throws: ProjectStoreError.invalidFormat) { try GuidedVersions(nodeChoice: .lts, managerChoice: .exact(node)) }
     let bytes = try Data(contentsOf: url)
-    #expect(throws: ProjectStoreError.invalidFormat) { try restored.updateGuidedVersions(.init(), for: projects[0].id) }
+
     #expect(try Data(contentsOf: url) == bytes)
 
     // Resolving a pending choice changes only that registration.
@@ -440,18 +299,17 @@ func selectionUpgradeFailure() throws {
     let url = root.appendingPathComponent("settings.json")
     try writePackage(at: root)
     let store = ProjectStore(settingsURL: url)
-    let project = try store.addProject(folderURL: root, guidedScript: "dev")
+    let project = try store.addProject(folderURL: root, guidedScript: "dev", selection: testVersions())
     let replacement = Data(#"{"schemaVersion":3,"projects":[]}"#.utf8)
     try replacement.write(to: url)
     let selection = try GuidedVersions(nodeChoice: .lts, managerChoice: .latestPnpm)
     #expect(throws: ProjectStoreError.self) { try store.saveSelection(selection, script: "start", for: project.id) }
-    #expect(store.isReadOnly && !store.usesToolSelections)
+    #expect(store.isReadOnly)
     #expect(store.projects == [project])
     #expect(try Data(contentsOf: url) == replacement)
 }
 
-@Test("new selection keys belong only to schema 4; ambiguous selections stay read-only", arguments: [
-    (3, #"{"node":"lts"}"#), (3, #"{"npm":"bundled"}"#), (3, #"{"pnpm":"latest"}"#),
+@Test("ambiguous selections stay read-only", arguments: [
     (4, #"{"node":"lts"}"#), (4, #"{"pnpm":"latest"}"#),
     (4, #"{"node":"22.*","npm":"bundled"}"#), (4, #"{"node":"022","npm":"bundled"}"#),
     (4, #"{"node":"22.","npm":"bundled"}"#), (4, #"{"node":"22.1.2.3","pnpm":"latest"}"#),
@@ -482,6 +340,6 @@ func oversizedProjectSettingsAreProtected() throws {
     try bytes.write(to: url)
     let store = ProjectStore(settingsURL: url)
     #expect(store.isReadOnly)
-    #expect(throws: ProjectStoreError.readOnly) { try store.addProject(folderURL: root, guidedScript: "dev") }
+    #expect(throws: ProjectStoreError.readOnly) { try store.addProject(folderURL: root, guidedScript: "dev", selection: testVersions()) }
     #expect(try Data(contentsOf: url) == bytes)
 }

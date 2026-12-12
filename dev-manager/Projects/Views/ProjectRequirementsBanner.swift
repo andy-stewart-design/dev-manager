@@ -67,7 +67,7 @@ struct ProjectRequirementsBanner: View {
             checkAgainIcon
             Button(phase.isSetupFailure ? "Retry" : "Set up") { workflow.requestSetup(projectID: project.id) }
                 .buttonStyle(.bordered)
-                .help("May look up compatible versions. Nothing installs without approval.")
+                .help("May look up the selected releases. Nothing installs without approval.")
                 .disabled(!canStart)
         }
     }
@@ -110,42 +110,17 @@ struct ProjectRequirementsBanner: View {
 
     private func values(in summary: ProjectWorkflow.Summary) -> String? {
         if let pairing = summary.pairing { return "Node \(pairing.node.version) · \(pinLabel(pairing.manager))" }
-        let resolution = summary.resolution
-        let node = resolution.node.map { "Node \($0.version)" }
-            ?? policyLabel(resolution.nodeVersionChoice).map { "Node \($0)" }
-        let manager: String?
-        switch resolution.manager {
-        case .exact(let pin): manager = pinLabel(pin)
-        case .bundledNpm: manager = "Bundled npm"
-        case nil:
-            if let requirement = resolution.managerRequirement,
-               let policy = policyLabel(resolution.managerVersionChoice) {
-                manager = "\(requirement.tool.rawValue) \(policy)"
-            } else {
-                manager = nil
-            }
-        }
-        let labels = [node, manager].compactMap { $0 }
-        return labels.isEmpty ? nil : labels.joined(separator: " · ")
+        return summary.versions.label
     }
 
     private func pinLabel(_ pin: ManagedToolchain.Pin) -> String { "\(pin.tool.rawValue) \(pin.version)" }
-
-    private func policyLabel(_ choice: ProjectResolution.VersionChoice?) -> String? {
-        guard case .flexible(_, let policy) = choice else { return nil }
-        switch policy {
-        case .latestLTS: return "Latest LTS"
-        case .latestCompatible: return "Latest compatible"
-        case .latestSupported: return "Latest supported"
-        }
-    }
 
     private func details(_ phase: ProjectWorkflow.Phase, summary: ProjectWorkflow.Summary?) -> String {
         var lines: [String] = []
         switch phase {
         case .unchecked: lines.append("Check locally before starting.")
         case .developmentSetup: lines.append("The private tool provider is missing. Open Development Setup, then check again.")
-        case .deferred: lines.append("Set up to look up compatible versions.")
+        case .deferred: lines.append("Set up to look up the selected releases.")
         case .attention(let reason):
             lines += [reason, "If the project files or script changed, review them or change the script in Project Settings."]
         case .failed(let reason), .unresolved(let reason): lines.append(reason)
@@ -159,35 +134,13 @@ struct ProjectRequirementsBanner: View {
                 let pins = summary.observations.compactMap { $0.value == observation ? $0.key.name : nil }.sorted()
                 if !pins.isEmpty { lines.append("\(label): \(pins.joined(separator: ", "))") }
             }
-            let resolution = summary.resolution
-            for diagnostic in resolution.diagnostics where !lines.contains(diagnostic.message) {
-                lines.append(diagnostic.message)
-            }
-            for (label, requirement) in [("Node", resolution.nodeRequirement), ("Package manager", resolution.managerRequirement)] {
-                guard let requirement else { continue }
-                let source = requirement.origin == .policy ? "Dev Manager default" : declarations(requirement.sources)
-                if !source.isEmpty { lines.append("\(label) source: \(source)") }
-            }
-            if !resolution.checkedInheritedSelectors.isEmpty {
-                lines.append("Also checked: \(declarations(resolution.checkedInheritedSelectors))")
-            }
-            if let workspace = resolution.workspace {
-                lines.append("Workspace: \(workspace)")
-                lines.append(contentsOf: resolution.membershipSources)
-            }
-            if resolution.manager == .bundledNpm { lines.append("Uses the npm bundled with the selected Node.") }
-            if resolution.managerRequirement?.origin == .markers {
-                lines.append("Dev Manager inferred the package manager from the project files above and proposes a compatible version.")
-            }
+            lines.append(summary.versions.label)
         }
         lines += ["Script: \(script)", "Working folder: \(project.folderPath)",
                   "Project dependencies are not checked or installed here."]
         return lines.joined(separator: "\n")
     }
 
-    private func declarations(_ values: [ProjectMetadata.Declaration]) -> String {
-        values.map { "\($0.source): \($0.value)" }.joined(separator: "; ")
-    }
 }
 
 private extension ProjectWorkflow.Phase {

@@ -26,6 +26,8 @@ nonisolated struct ProjectMetadata: Equatable, Sendable {
     let registeredFolder: URL
     let recognized: Bool
     var package: Scope?
+    var repository: Scope?
+    var reservationRoot: String?
     var workspace: Scope?
     let membershipSources: [String]
     let scripts: [String]
@@ -40,40 +42,63 @@ nonisolated enum ProjectMetadataReader {
     private static let declarationLimit = 128
     private static let tokenLimit = 256
 
-    static func inspect(_ folder: URL) -> ProjectMetadata {
+    static func inspect(_ folder: URL, forInstall: Bool = false) -> ProjectMetadata {
         var diagnostics: [ProjectMetadata.Diagnostic] = []
-        var recognized = false
         var package: ProjectMetadata.Scope?
+        var repository: ProjectMetadata.Scope?
+        var reservationRoot: String?
         var inherited: (scope: ProjectMetadata.Scope, sources: [String])?
         var names: [String] = []
         var bodies: [String: String] = [:]
-        var uncertainWorkspace: String? = "/"
+        var uncertainWorkspace: String?
         do {
             let (paths, components) = try directories(for: folder)
-            do {
-                inherited = try workspace(in: paths, components: components)
-                uncertainWorkspace = nil
-            } catch {
-                // A broken nearer declaration doesn't rule out a common higher
-                // workspace. Take the whole nearest established repo boundary.
-                uncertainWorkspace = paths.first { directory in
-                    (try? directory.entry(".git", directoryAllowed: true)) != nil
-                }?.path ?? "/"
-                diagnostics.append(error as? ProjectMetadata.Diagnostic ?? problem("Workspace scope is unavailable."))
-            }
             let selected = paths[0]
+            // Reserve a shared physical ancestor without interpreting workspace patterns.
+            // A non-Git ancestor marker is never a source of version suggestions.
+            var root: Directory?
+            do {
+                root = try checkout(in: paths)
+                if root?.path != selected.path {
+                    for ancestor in paths.dropFirst() {
+                        if try ancestor.entry("package.json") != nil || ancestor.entry("pnpm-workspace.yaml") != nil {
+                            reservationRoot = ancestor.path
+                        }
+                        if ancestor.path == root?.path { break }
+                    }
+                }
+            } catch {
+                uncertainWorkspace = "/"
+                diagnostics.append(.init(level: .warning, message: error.localizedDescription))
+            }
             guard let manifest = try selected.manifest() else {
                 throw problem("No package.json in the selected folder.")
             }
-            recognized = true
             names = try scripts(in: manifest, source: selected.path + "/package.json", diagnostics: &diagnostics)
             bodies = (manifest["scripts"] as? [String: Any] ?? [:]).compactMapValues { $0 as? String }
-            package = try scope(selected, manifest: manifest)
+            let local = scope(selected, manifest: manifest, diagnostics: &diagnostics)
+            package = local
+            if forInstall {
+                inherited = try workspace(in: paths, components: components)
+            } else if let root, root.path != selected.path {
+                repository = scope(root, manifest: (try? root.manifest()) ?? [:], fallbackFor: local,
+                                   diagnostics: &diagnostics)
+            }
         } catch {
+            if package != nil { uncertainWorkspace = "/" }
             diagnostics.append(error as? ProjectMetadata.Diagnostic ?? problem("Project metadata is unavailable."))
         }
-        return .init(registeredFolder: folder, recognized: recognized, package: package, workspace: inherited?.scope,
-                     membershipSources: inherited?.sources ?? [], scripts: names, scriptBodies: bodies, uncertainWorkspace: uncertainWorkspace, diagnostics: diagnostics)
+        return .init(registeredFolder: folder, recognized: package != nil, package: package, repository: repository,
+                     reservationRoot: reservationRoot, workspace: inherited?.scope, membershipSources: inherited?.sources ?? [], scripts: names,
+                     scriptBodies: bodies, uncertainWorkspace: uncertainWorkspace, diagnostics: diagnostics)
+    }
+
+    private static func checkout(in paths: [Directory]) throws -> Directory? {
+        for (index, directory) in paths.enumerated() {
+            guard index <= ancestorLimit else { throw problem("Checkout search reached the ancestor limit.") }
+            if try directory.entry(".git", directoryAllowed: true) != nil { return directory }
+        }
+        return nil
     }
 
     private static func problem(_ message: String) -> ProjectMetadata.Diagnostic { .init(level: .attention, message: message) }
@@ -221,41 +246,50 @@ nonisolated enum ProjectMetadataReader {
         }
     }
 
-    private static func scope(_ directory: Directory, manifest: [String: Any]) throws -> ProjectMetadata.Scope {
+    private static func scope(_ directory: Directory, manifest: [String: Any],
+                              fallbackFor local: ProjectMetadata.Scope? = nil, diagnostics: inout [ProjectMetadata.Diagnostic]) -> ProjectMetadata.Scope {
         let source = directory.path + "/package.json"
-        func declaration(_ raw: Any?, source: String) throws -> ProjectMetadata.Declaration? {
+        func declaration(_ raw: Any?, source: String) -> ProjectMetadata.Declaration? {
             guard let raw else { return nil }
-            guard let value = raw as? String, !value.isEmpty, value.utf8.count <= tokenLimit else {
-                throw problem("Unsupported declaration in \(source): expected a bounded, nonempty string.")
+            guard let value = raw as? String, !value.isEmpty, !value.contains("\0"), value.utf8.count <= tokenLimit else {
+                diagnostics.append(.init(level: .warning, message: "Ignored invalid hint in \(source)."))
+                return nil
             }
             return .init(value: value, source: source)
         }
 
-        let manager = try declaration(manifest["packageManager"], source: source + " (packageManager)")
+        let needsManager = local?.manager == nil && local?.managerEvidence.isEmpty != false
+        let manager = needsManager ? declaration(manifest["packageManager"], source: source + " (packageManager)") : nil
         var engines: [ManagedToolchain.Tool: ProjectMetadata.Declaration] = [:]
-        if let raw = manifest["engines"] {
-            guard let map = raw as? [String: Any], map.count <= declarationLimit else {
-                throw problem("Unsupported engines object in \(source).")
-            }
-            for tool in [ManagedToolchain.Tool.node, .npm, .pnpm] {
-                engines[tool] = try declaration(map[tool.rawValue], source: source + " (engines.\(tool.rawValue))")
+        if let map = manifest["engines"] as? [String: Any] {
+            for tool in [ManagedToolchain.Tool.node, .npm, .pnpm] where local?.engines[tool] == nil {
+                engines[tool] = declaration(map[tool.rawValue], source: source + " (engines.\(tool.rawValue))")
             }
         }
-        let selectors = try [".nvmrc", ".node-version"].compactMap { name -> ProjectMetadata.Declaration? in
-            guard let data = try directory.bytes(name) else { return nil }
-            let source = directory.path + "/" + name
-            guard data.count <= tokenLimit, let text = String(data: data, encoding: .utf8) else {
-                throw problem("Unsupported Node selector in \(source).")
+        var selectors: [ProjectMetadata.Declaration] = []
+        for name in [".nvmrc", ".node-version"] where local?.selectors.isEmpty != false {
+            do {
+                guard let data = try directory.bytes(name) else { continue }
+                let value = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard data.count <= tokenLimit, let value, let hint = declaration(value, source: directory.path + "/" + name)
+                else { continue }
+                selectors.append(hint)
+            } catch {
+                diagnostics.append(.init(level: .warning, message: error.localizedDescription))
             }
-            return try declaration(text.trimmingCharacters(in: .whitespacesAndNewlines), source: source)
         }
         let markers = [("package-lock.json", "npm"), ("npm-shrinkwrap.json", "npm"),
                        ("pnpm-lock.yaml", "pnpm"), ("pnpm-workspace.yaml", "pnpm"),
                        ("yarn.lock", "yarn"), (".yarnrc.yml", "yarn"), (".yarnrc", "yarn"),
                        ("bun.lock", "bun"), ("bun.lockb", "bun"), ("bunfig.toml", "bun")]
-        let evidence = try markers.compactMap { name, manager -> ProjectMetadata.Declaration? in
-            guard try directory.entry(name) != nil else { return nil }
-            return .init(value: manager, source: directory.path + "/" + name)
+        let evidence = (needsManager ? markers : []).compactMap { name, manager -> ProjectMetadata.Declaration? in
+            do {
+                guard try directory.entry(name) != nil else { return nil }
+                return .init(value: manager, source: directory.path + "/" + name)
+            } catch {
+                diagnostics.append(.init(level: .warning, message: error.localizedDescription))
+                return nil
+            }
         }
         return .init(folder: directory.path, selectors: selectors, engines: engines, manager: manager, managerEvidence: evidence)
     }
@@ -301,7 +335,8 @@ nonisolated enum ProjectMetadataReader {
             }
             if answers.contains(where: \.matches) {
                 guard answers.allSatisfy(\.matches) else { throw problem("Workspace declarations disagree on membership in \(directory.path).") }
-                return (try scope(directory, manifest: manifest), answers.map(\.source))
+                var warnings: [ProjectMetadata.Diagnostic] = []
+                return (scope(directory, manifest: manifest, diagnostics: &warnings), answers.map(\.source))
             }
             if boundary { return nil }
         }

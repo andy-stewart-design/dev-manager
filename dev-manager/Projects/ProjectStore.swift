@@ -5,8 +5,6 @@ import Foundation
 @MainActor
 final class ProjectStore: ObservableObject {
     static let schemaVersion = 4
-    // Keep the old picker on schema 3 until it can save both choices.
-    private(set) var usesToolSelections = false
     private var loadedBytes: Data?
     private static let settingsByteLimit = 1024 * 1024
 
@@ -33,65 +31,31 @@ final class ProjectStore: ObservableObject {
             .appendingPathComponent("projects.json", isDirectory: false)
     }
 
-    func addProject(folderURL: URL, guidedScript: String, guidedVersions: GuidedVersions? = nil) throws -> Project {
-        guard !isReadOnly else { throw ProjectStoreError.readOnly }
-        guard !usesToolSelections, guidedVersions?.fitsLegacySchema != false else {
-            throw ProjectStoreError.invalidFormat
-        }
-        try Project.validate(folderURL: folderURL)
-        let folder = folderURL.standardizedFileURL
-        let resolution = ProjectResolution.resolve(ProjectMetadataReader.inspect(folder), using: .init(),
-                                                   preferences: guidedVersions, policy: .exactOnly)
-        guard resolution.command(for: guidedScript) != nil else { throw ProjectStoreError.invalidFormat }
-        let project = Project(id: UUID(), folderPath: folder.path, guidedScript: guidedScript, guidedVersions: guidedVersions)
-        try save(projects + [project])
-        return project
-    }
-
     /// Register the script and both choices in a single write, before setup.
     func addProject(folderURL: URL, guidedScript: String, selection: GuidedVersions) throws -> Project {
         guard !isReadOnly else { throw ProjectStoreError.readOnly }
         try Project.validate(folderURL: folderURL)
         let folder = folderURL.standardizedFileURL
-        guard selection.hasBothChoices, ProjectMetadataReader.inspect(folder).scripts.contains(guidedScript) else {
+        guard ProjectMetadataReader.inspect(folder).scripts.contains(guidedScript) else {
             throw ProjectStoreError.invalidFormat
         }
         let project = Project(id: UUID(), folderPath: folder.path, guidedScript: guidedScript, guidedVersions: selection)
-        try save(projects + [project], confirmingSelection: true)
+        try save(projects + [project])
         return project
     }
 
-    func selectGuidedScript(_ script: String, for projectID: UUID, guidedVersions: GuidedVersions? = nil) throws {
-        try updateGuidedProject(projectID, script: script, versions: guidedVersions)
-    }
-
-    /// Update only the choices, preserving the selected script.
-    func updateGuidedVersions(_ versions: GuidedVersions, for projectID: UUID) throws {
-        try updateGuidedProject(projectID, script: nil, versions: versions)
-    }
-
-    /// Explicit confirmation is the migration point, never load or refresh.
     func saveSelection(_ selection: GuidedVersions, script: String, for projectID: UUID) throws {
-        guard selection.hasBothChoices else { throw ProjectStoreError.invalidFormat }
-        try updateGuidedProject(projectID, script: script, versions: selection, confirmingSelection: true)
-    }
-
-    private func updateGuidedProject(_ projectID: UUID, script: String?, versions: GuidedVersions?,
-                                     confirmingSelection: Bool = false) throws {
         guard !isReadOnly else { throw ProjectStoreError.readOnly }
-        guard confirmingSelection || (!usesToolSelections && versions?.fitsLegacySchema != false) else {
-            throw ProjectStoreError.invalidFormat
-        }
         guard let index = projects.firstIndex(where: { $0.id == projectID }) else {
             throw ProjectStoreError.projectNotFound
         }
-        guard let previousScript = projects[index].guidedScript else { throw ProjectStoreError.invalidFormat }
-        let script = script ?? previousScript
-        guard ManagedToolchain.supportsScriptName(script) else { throw ProjectStoreError.invalidFormat }
+        guard projects[index].guidedScript != nil, ManagedToolchain.supportsScriptName(script) else {
+            throw ProjectStoreError.invalidFormat
+        }
         var updated = projects
         updated[index].guidedScript = script
-        if let versions { updated[index].guidedVersions = versions }
-        try save(updated, confirmingSelection: confirmingSelection)
+        updated[index].guidedVersions = selection
+        try save(updated)
     }
 
     func removeProject(id projectID: UUID) throws {
@@ -129,44 +93,45 @@ final class ProjectStore: ObservableObject {
         do {
             guard let data = try settingsBytes() else { return }
             guard !data.contains(0), String(data: data, encoding: .utf8) != nil else { throw ProjectStoreError.invalidFormat }
-            let settings = try JSONDecoder().decode(Settings.self, from: data)
-            guard (1...Self.schemaVersion).contains(settings.schemaVersion) else {
-                throw ProjectStoreError.unsupportedSchema(settings.schemaVersion)
-            }
             try ProjectMetadataReader.rejectDuplicateKeys(in: data, source: settingsURL.path)
             guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   Set(object.keys) == ["schemaVersion", "projects"],
-                  let rows = object["projects"] as? [[String: Any]],
-                  Set(settings.projects.map(\.id)).count == rows.count else { throw ProjectStoreError.invalidFormat }
-            for (row, project) in zip(rows, settings.projects) {
-                var keys: Set<String> = ["id", "folderPath"]
-                if settings.schemaVersion <= 2 {
-                    guard let command = row["command"] as? String, !command.contains("\0"),
-                          !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                        throw ProjectStoreError.invalidFormat
+                  let rows = object["projects"] as? [[String: Any]] else { throw ProjectStoreError.invalidFormat }
+
+            struct Header: Decodable { let schemaVersion: Int }
+            let version = try JSONDecoder().decode(Header.self, from: data).schemaVersion
+            guard (1...Self.schemaVersion).contains(version) else { throw ProjectStoreError.unsupportedSchema(version) }
+            let loaded: [Project]
+            if version == Self.schemaVersion {
+                loaded = try JSONDecoder().decode(Settings.self, from: data).projects
+                for (row, project) in zip(rows, loaded) {
+                    var keys: Set<String> = ["id", "folderPath"]
+                    if let script = project.guidedScript {
+                        guard ManagedToolchain.supportsScriptName(script), project.guidedVersions != nil else {
+                            throw ProjectStoreError.invalidFormat
+                        }
+                        keys.formUnion(["guidedScript", "guidedVersions"])
                     }
-                    keys.insert("command")
+                    guard Set(row.keys) == keys else { throw ProjectStoreError.invalidFormat }
                 }
-                if let script = project.guidedScript {
-                    guard settings.schemaVersion >= 2,
-                          ManagedToolchain.supportsScriptName(script) else { throw ProjectStoreError.invalidFormat }
-                    keys.insert("guidedScript")
-                }
-                if let versions = project.guidedVersions {
-                    guard project.guidedScript != nil,
-                          versions.fitsLegacySchema || (settings.schemaVersion >= 4 && versions.hasBothChoices) else {
-                        throw ProjectStoreError.invalidFormat
-                    }
-                    keys.insert("guidedVersions")
-                }
-                guard Set(row.keys) == keys, project.folderPath.hasPrefix("/"),
-                      !project.folderPath.contains("\0") else {
-                    throw ProjectStoreError.invalidFormat
+            } else {
+                // Old configurations are never decoded as runnable projects.
+                var allowed: Set<String> = ["id", "folderPath"]
+                if version < 3 { allowed.insert("command") }
+                if version >= 2 { allowed.formUnion(["guidedScript", "guidedVersions"]) }
+                loaded = try rows.map { row in
+                    guard Set(row.keys).isSubset(of: allowed),
+                          let rawID = row["id"] as? String, let id = UUID(uuidString: rawID),
+                          let path = row["folderPath"] as? String else { throw ProjectStoreError.invalidFormat }
+                    return Project(id: id, folderPath: path)
                 }
             }
+            guard Set(loaded.map(\.id)).count == rows.count,
+                  loaded.allSatisfy({ $0.folderPath.hasPrefix("/") && !$0.folderPath.contains("\0") }) else {
+                throw ProjectStoreError.invalidFormat
+            }
             loadedBytes = data
-            usesToolSelections = settings.schemaVersion >= 4
-            projects = settings.projects
+            projects = loaded
         } catch {
             isReadOnly = true
             errorMessage = ProjectStoreError.unreadableSettings(underlying: error).localizedDescription
@@ -188,10 +153,9 @@ final class ProjectStore: ObservableObject {
         return data
     }
 
-    private func save(_ projects: [Project], confirmingSelection: Bool = false) throws {
+    private func save(_ projects: [Project]) throws {
         do {
-            let version = usesToolSelections || confirmingSelection ? Self.schemaVersion : 3
-            let settings = Settings(schemaVersion: version, projects: projects)
+            let settings = Settings(schemaVersion: Self.schemaVersion, projects: projects)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(settings)
@@ -206,7 +170,6 @@ final class ProjectStore: ObservableObject {
             }
             try data.write(to: settingsURL, options: .atomic)
             loadedBytes = data
-            usesToolSelections = version >= 4
             self.projects = projects
             errorMessage = nil
         } catch {

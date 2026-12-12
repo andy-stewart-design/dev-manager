@@ -10,19 +10,12 @@ struct ProjectAddSheet: View {
     @State private var draft: ProjectWorkflow.Draft?
     @State private var script: String?
     @State private var errorMessage: String?
-    @State private var versionError: String?
     private let horizontalInset: CGFloat = 16
 
-    private var scripts: [String] {
-        guard let resolution = draft?.resolution else { return [] }
-        return resolution.scripts.filter { resolution.command(for: $0) != nil }
+    private var canAdd: Bool {
+        guard let draft, let script else { return false }
+        return draft.scripts.contains(script) && draft.selection != nil && errorMessage == nil
     }
-
-    private var guidedScript: String? {
-        script.flatMap { scripts.contains($0) ? $0 : nil }
-    }
-
-    private var canAdd: Bool { guidedScript != nil && errorMessage == nil && versionError == nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -34,19 +27,8 @@ struct ProjectAddSheet: View {
                 if let folder {
                     LabeledContent("Folder", value: folder.path).textSelection(.enabled)
                 }
-                if let draft {
-                    if !scripts.isEmpty {
-                        Picker("Primary command", selection: $script) {
-                            if script == nil { Text("Choose a script").tag(nil as String?) }
-                            ForEach(scripts, id: \.self) { Text($0).tag(Optional($0)) }
-                        }
-                        .pickerStyle(.menu)
-                        ProjectVersionRows(resolution: draft.resolution, versions: draft.guidedVersions, onChoose: chooseVersions)
-                    }
-                    CompactProjectNotice(resolution: draft.resolution)
-                    if let versionError {
-                        Text(versionError).font(.caption).foregroundStyle(.secondary)
-                    }
+                if let draft = Binding($draft) {
+                    ProjectVersionRows(draft: draft, script: $script)
                 } else if errorMessage == nil, folderError == nil {
                     ProgressView("Reading project metadata…")
                 }
@@ -64,39 +46,29 @@ struct ProjectAddSheet: View {
                 Spacer()
                 Button(errorMessage == nil && folderError == nil ? "Cancel" : "Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button(guidedScript == nil ? "Add" : "Add & Set Up", action: save)
+                Button("Add & Set Up", action: save)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canAdd)
             }
             .padding(.horizontal, horizontalInset)
             .padding(.vertical)
         }
-        .frame(width: 560, height: 310)
+        .frame(width: 560, height: 490)
         .task {
             guard let folder, draft == nil, errorMessage == nil else { return }
             do {
                 let result = try await workflow.previewAdd(folder: folder)
                 try Task.checkCancellation()
                 draft = result
-                script = result.resolution.suggestedScript ?? (scripts.count == 1 ? scripts.first : nil)
+                script = result.suggestedScript
             } catch {
                 if !Task.isCancelled { errorMessage = error.localizedDescription }
             }
         }
     }
 
-    private func chooseVersions(_ node: ManagedToolchain.Pin?, _ pnpm: ManagedToolchain.Pin?) {
-        guard let draft else { return }
-        do {
-            self.draft = try workflow.choosingVersions(GuidedVersions(node: node, pnpm: pnpm), in: draft)
-            versionError = nil
-        } catch {
-            versionError = error.localizedDescription
-        }
-    }
-
     private func save() {
-        guard canAdd, let draft, let guidedScript else { return }
+        guard canAdd, let draft, let guidedScript = script else { return }
         do {
             let project = try workflow.save(draft, guidedScript: guidedScript)
             onAdd(project)

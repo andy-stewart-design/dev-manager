@@ -37,13 +37,13 @@ struct ProjectMetadataTests {
         try fixture.write("{not JSON", "near/packages/app-one/sub/package.json")
         let unrelated = try fixture.directory("near/other")
         try fixture.write("{}", "near/other/package.json")
-        let inherited = ProjectMetadataReader.inspect(member)
+        let inherited = ProjectMetadataReader.inspect(member, forInstall: true)
         #expect(inherited.workspace?.manager?.value == "pnpm@12.20.0")
         #expect(inherited.workspace?.selectors.map(\.value) == ["24"])
         #expect(inherited.membershipSources.first?.hasSuffix("near/package.json (workspaces)") == true)
         #expect(inherited.registeredFolder == member)
         #expect(inherited.diagnostics.isEmpty)
-        let independent = ProjectMetadataReader.inspect(unrelated)
+        let independent = ProjectMetadataReader.inspect(unrelated, forInstall: true)
         #expect(independent.workspace == nil)
         #expect(independent.diagnostics.isEmpty)
     }
@@ -55,11 +55,11 @@ struct ProjectMetadataTests {
         try fixture.write("gitdir: not-followed", "inner/.git")
         try fixture.write("{}", "inner/app/package.json")
         let member = fixture.url("inner/app")
-        #expect(ProjectMetadataReader.inspect(member).workspace == nil)
+        #expect(ProjectMetadataReader.inspect(member, forInstall: true).workspace == nil)
         try fixture.write("packages:\n  # Members\n  - 'app' # literal\n", "inner/pnpm-workspace.yaml")
-        #expect(ProjectMetadataReader.inspect(member).membershipSources.first?.hasSuffix("inner/pnpm-workspace.yaml") == true)
+        #expect(ProjectMetadataReader.inspect(member, forInstall: true).membershipSources.first?.hasSuffix("inner/pnpm-workspace.yaml") == true)
         _ = try fixture.directory("inner/app/.git")
-        #expect(ProjectMetadataReader.inspect(member).workspace == nil)
+        #expect(ProjectMetadataReader.inspect(member, forInstall: true).workspace == nil)
     }
 
     @Test(arguments: ["packages:\n  - apps/*", #"'packages': ["apps/*",] # members"#])
@@ -81,10 +81,10 @@ struct ProjectMetadataTests {
             \(packages)
             overrides: { 'example': '1.0.0' }
             """, "pnpm-workspace.yaml")
-        let member = ProjectMetadataReader.inspect(fixture.url("apps/member"))
+        let member = ProjectMetadataReader.inspect(fixture.url("apps/member"), forInstall: true)
         #expect(member.membershipSources.first?.hasSuffix("pnpm-workspace.yaml") == true)
         #expect(member.diagnostics.isEmpty)
-        let excluded = ProjectMetadataReader.inspect(fixture.url("@scope/excluded"))
+        let excluded = ProjectMetadataReader.inspect(fixture.url("@scope/excluded"), forInstall: true)
         #expect(excluded.workspace == nil)
         #expect(excluded.diagnostics.isEmpty)
     }
@@ -97,7 +97,7 @@ struct ProjectMetadataTests {
         try fixture.write("{}", relative + "/package.json")
         if gitBoundary { try fixture.write("gitdir: not-followed", "inner/.git") }
         try fixture.write(gitBoundary ? #"{"workspaces":["inner/*"]}"# : #"{"workspaces":["*"]}"#, "package.json")
-        let metadata = ProjectMetadataReader.inspect(fixture.url(relative))
+        let metadata = ProjectMetadataReader.inspect(fixture.url(relative), forInstall: true)
         #expect(metadata.recognized)
         #expect(metadata.workspace == nil)
         #expect(metadata.diagnostics.isEmpty)
@@ -105,7 +105,7 @@ struct ProjectMetadataTests {
         // The same member must match when both physical levels are in scope.
         if gitBoundary { try FileManager.default.removeItem(at: fixture.url("inner/.git")) }
         try fixture.write(#"{"workspaces":["inner/*"]}"#, "package.json")
-        #expect(ProjectMetadataReader.inspect(fixture.url(relative)).membershipSources.count == 1)
+        #expect(ProjectMetadataReader.inspect(fixture.url(relative), forInstall: true).membershipSources.count == 1)
     }
 
     @Test(arguments: [
@@ -153,7 +153,7 @@ struct ProjectMetadataTests {
         let manifest = try JSONSerialization.data(withJSONObject: ["workspaces": ["packages/*", pattern]])
         try manifest.write(to: fixture.url("package.json"))
         try fixture.write("{}", "packages/app/package.json")
-        let metadata = ProjectMetadataReader.inspect(fixture.url("packages/app"))
+        let metadata = ProjectMetadataReader.inspect(fixture.url("packages/app"), forInstall: true)
         #expect(metadata.recognized)
         #expect(metadata.workspace == nil)
         #expect(metadata.diagnostics.contains { $0.level == .attention && $0.message.contains("Unsupported workspace pattern") })
@@ -165,7 +165,7 @@ struct ProjectMetadataTests {
         try fixture.write(#"{"workspaces":["apps/*"]}"#, "package.json")
         try fixture.write("packages:\n  - 'other/*'\n", "pnpm-workspace.yaml")
         try fixture.write("{}", "apps/app/package.json")
-        let metadata = ProjectMetadataReader.inspect(fixture.url("apps/app"))
+        let metadata = ProjectMetadataReader.inspect(fixture.url("apps/app"), forInstall: true)
         #expect(metadata.workspace == nil)
         #expect(metadata.diagnostics.contains { $0.message.contains("disagree") })
     }
@@ -218,11 +218,11 @@ struct ProjectMetadataTests {
         defer { fixture.remove() }
         let deep = Array(repeating: "d", count: 34).joined(separator: "/")
         try fixture.write("{}", deep + "/package.json")
-        #expect(ProjectMetadataReader.inspect(fixture.url(deep)).diagnostics.contains { $0.message.contains("32-ancestor") })
+        #expect(ProjectMetadataReader.inspect(fixture.url(deep), forInstall: true).diagnostics.contains { $0.message.contains("ancestor limit") })
         let manifest = try JSONSerialization.data(withJSONObject: ["workspaces": Array(repeating: "short", count: 129)])
         try manifest.write(to: fixture.url("package.json"))
         try fixture.write("{}", "short/package.json")
-        #expect(ProjectMetadataReader.inspect(fixture.url("short")).diagnostics.contains { $0.message.contains("Too many workspace declarations") })
+        #expect(ProjectMetadataReader.inspect(fixture.url("short"), forInstall: true).diagnostics.contains { $0.message.contains("Too many workspace declarations") })
     }
 }
 

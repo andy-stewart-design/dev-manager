@@ -7,16 +7,14 @@ struct ProjectSettingsSheet: View {
     @ObservedObject var runner: ProjectRunner
     @ObservedObject var workflow: ProjectWorkflow
     @Environment(\.dismiss) private var dismiss
-    @State private var draft: ProjectWorkflow.SettingsDraft?
+    @State private var draft: ProjectWorkflow.Draft?
     @State private var scriptDraft: String?
     @State private var draftError: String?
-    @State private var versionError: String?
     @State private var errorMessage: String?
 
     private var canSave: Bool {
-        guard canChangeProject, versionError == nil, let draft, let scriptDraft else { return false }
-        return draft.resolution.command(for: scriptDraft) != nil &&
-            (scriptDraft != project.guidedScript || draft.guidedVersions != project.guidedVersions)
+        guard canChangeProject, let draft, let scriptDraft, let selection = draft.selection else { return false }
+        return draft.scripts.contains(scriptDraft) && (scriptDraft != project.guidedScript || selection != project.guidedVersions)
     }
 
     private var canChangeProject: Bool {
@@ -69,13 +67,7 @@ struct ProjectSettingsSheet: View {
                     }
                 }
 
-                if project.guidedScript != nil {
-                    scriptSection
-                } else {
-                    Section {
-                        Text(Project.legacySetupMessage).foregroundStyle(.secondary)
-                    }
-                }
+                scriptSection
                 if let errorMessage {
                     Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red).textSelection(.enabled)
@@ -91,18 +83,16 @@ struct ProjectSettingsSheet: View {
 
                 Spacer(minLength: 16)
 
-                Button(project.guidedScript == nil ? "Close" : "Cancel") { dismiss() }
+                Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                if project.guidedScript != nil {
-                    Button("Save", action: saveSettings)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(!canSave)
-                }
+                Button("Save", action: saveSettings)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSave)
             }
             .padding()
         }
-        .frame(minWidth: 580, minHeight: 500)
-        .task { if project.guidedScript != nil { await loadSettings() } }
+        .frame(minWidth: 580, minHeight: 560)
+        .task { await loadSettings() }
 
     }
 
@@ -112,27 +102,12 @@ struct ProjectSettingsSheet: View {
                 Text("Wait for the current check, setup, or dependency installation to finish before changing this project.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if let draft {
-                let resolution = draft.resolution
-                let scripts = resolution.scripts.filter { resolution.command(for: $0) != nil }
-                if !scripts.isEmpty {
-                    Picker("Primary command", selection: $scriptDraft) {
-                        if scriptDraft == nil { Text("Choose a script").tag(nil as String?) }
-                        ForEach(scripts, id: \.self) { Text($0).tag(Optional($0)) }
-                    }
-                    .pickerStyle(.menu)
+            if let draft = Binding($draft) {
+                ProjectVersionRows(draft: draft, script: $scriptDraft)
                     .disabled(!canChangeProject)
-                    ProjectVersionRows(resolution: resolution, versions: draft.guidedVersions, onChoose: chooseVersions)
-                        .disabled(!canChangeProject)
-                    if let notice = savedVersionNotice(in: resolution) {
-                        Text(notice).font(.caption).foregroundStyle(.secondary)
-                    }
-                    if runner.state(for: project.id)?.isActive == true {
-                        Text("Changes apply the next time the project is started.").font(.caption).foregroundStyle(.secondary)
-                    }
+                if runner.state(for: project.id)?.isActive == true {
+                    Text("Changes apply the next time the project is started.").font(.caption).foregroundStyle(.secondary)
                 }
-                CompactProjectNotice(resolution: resolution)
-                if let versionError { Text(versionError).font(.caption).foregroundStyle(.secondary) }
             } else if draftError == nil {
                 ProgressView("Reading project metadata…")
             }
@@ -149,40 +124,9 @@ struct ProjectSettingsSheet: View {
             try Task.checkCancellation()
             guard store.projects.first(where: { $0.id == project.id }) == project else { throw ManagedStoreError.stale }
             draft = preview
-            scriptDraft = project.guidedScript.flatMap { preview.resolution.command(for: $0) == nil ? nil : $0 }
+            scriptDraft = project.guidedScript.flatMap { preview.scripts.contains($0) ? $0 : nil }
         } catch {
             if !Task.isCancelled { draftError = error.localizedDescription }
-        }
-    }
-
-    private func savedVersionNotice(in resolution: ProjectResolution) -> String? {
-        guard let saved = project.guidedVersions else { return nil }
-        var replaced: [String] = []
-        if let node = saved.node {
-            if case .flexible = resolution.nodeVersionChoice, resolution.nodeRequirement?.matches(node) == true {
-                // A compatible missing preference is shown in its row, not replaced.
-            } else {
-                replaced.append("Node \(node.version)")
-            }
-        }
-        if let pnpm = saved.pnpm {
-            if case .flexible = resolution.managerVersionChoice, resolution.managerRequirement?.matches(pnpm) == true {
-                // Keep the saved preference until the user chooses a replacement.
-            } else {
-                replaced.append("pnpm \(pnpm.version)")
-            }
-        }
-        guard !replaced.isEmpty else { return nil }
-        return "The project’s requirements supersede the saved choice: \(replaced.joined(separator: ", ")). Select Save to use the versions shown above."
-    }
-
-    private func chooseVersions(_ node: ManagedToolchain.Pin?, _ pnpm: ManagedToolchain.Pin?) {
-        guard canChangeProject, let draft else { return }
-        do {
-            self.draft = try workflow.choosingVersions(GuidedVersions(node: node, pnpm: pnpm), in: draft)
-            versionError = nil
-        } catch {
-            versionError = error.localizedDescription
         }
     }
 

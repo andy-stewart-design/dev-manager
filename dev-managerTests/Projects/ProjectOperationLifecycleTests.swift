@@ -10,10 +10,10 @@ struct ProjectOperationLifecycleTests {
     private let node = ManagedToolchain.Pin(tool: .node, version: "24.2.0")!
 
     @Test(arguments: [false, true])
-    func changedNodeRequiresFreshStartOrInstallReview(install: Bool) async throws {
+    func changedNodeHintNeverSelectsAnotherVersion(install: Bool) async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
-        _ = try await h.tools.discoverForSetup(.node) { _ in true }
+        _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm))
         let other = try #require(ManagedToolchain.Pin(tool: .node, version: "24.10.0"))
         try await h.fixture.addInstalled(node)
         try await h.fixture.addInstalled(other)
@@ -31,7 +31,7 @@ struct ProjectOperationLifecycleTests {
             #expect(h.runner.state(for: project.id)?.phase == .failed)
         }
         let refreshed = try await h.until(project.id, .ready)
-        #expect(refreshed.readyProject?.pairing.node == other)
+        #expect(refreshed.readyProject?.pairing.node == node)
         #expect(h.runner.output.buffer(for: project.id).isEmpty)
         #expect(h.runner.activeProjectIDs.isEmpty)
         #expect(await h.installs().isEmpty)
@@ -41,7 +41,7 @@ struct ProjectOperationLifecycleTests {
     @Test func changedBundledNpmIsRejectedBeforeProjectProbeAndRefreshesReady() async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
-        _ = try await h.tools.discoverForSetup(.node) { _ in true }
+        _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm))
         try await h.fixture.addInstalled(node)
         let project = try await h.add("changed-bundle")
         let original = try await ready(project, in: h)
@@ -66,11 +66,9 @@ struct ProjectOperationLifecycleTests {
             })
         })
         defer { h.fixture.remove() }
-        _ = try await h.tools.discoverForSetup(.node) { _ in true } // Initialize the fake store context.
+        _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm)) // Initialize the fake store context.
         try await h.fixture.addInstalled(node)
-        // A legacy Guided row has no persisted preferences. Its displayed, verified
-        // pairing is usable without silently adopting or persisting a version.
-        let project = try h.projects.addProject(folderURL: h.folder("legacy", selector: nil), guidedScript: "dev")
+        let project = try await h.add("saved")
         let ready = try await ready(project, in: h)
         let pairing = try #require(ready.summary?.pairing)
         try Data("""
@@ -112,7 +110,7 @@ struct ProjectOperationLifecycleTests {
         try await h.waitForRunToFinish(project.id)
         #expect(Array(output.entries.prefix(installed.count)) == installed)
         #expect(output.entries.dropFirst(installed.count).map(\.text) == ["[RUN] npm run dev\n", "verified-run\n"])
-        #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions == nil)
+        #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions == project.guidedVersions)
         #expect(entries(in: h.journal)?.isEmpty == true)
 
         let url = DependencyInstallHistory.fileURL(settingsURL: h.projects.settingsURL)
@@ -180,7 +178,7 @@ struct ProjectOperationLifecycleTests {
             })
         })
         defer { active.open(); h.fixture.remove() }
-        _ = try await h.tools.discoverForSetup(.node) { _ in true } // Initialize the fake store context.
+        _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm)) // Initialize the fake store context.
         try await h.fixture.addInstalled(node)
         let root = try h.folder("workspace", extra: ",\"workspaces\":[\"app\",\"peer\"]")
         let target = root.appendingPathComponent("app")
@@ -191,8 +189,8 @@ struct ProjectOperationLifecycleTests {
         }
         let alias = h.fixture.base.appendingPathComponent("alias")
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: peer)
-        let peerProject = try h.projects.addProject(folderURL: alias, guidedScript: "dev")
-        let guided = try h.projects.addProject(folderURL: target, guidedScript: "dev")
+        let peerProject = try h.projects.addProject(folderURL: alias, guidedScript: "dev", selection: testVersions())
+        let guided = try h.projects.addProject(folderURL: target, guidedScript: "dev", selection: testVersions())
         _ = try await ready(guided, in: h)
         let peerPairing = try #require(try await ready(peerProject, in: h).summary?.pairing)
         try Data("#!/bin/sh\nexec /bin/sleep 20\n".utf8).write(to: peerPairing.nodeExecutable)
@@ -236,11 +234,13 @@ struct ProjectOperationLifecycleTests {
         let ambiguousFolder = ambiguousRoot.appendingPathComponent("member")
         try FileManager.default.createDirectory(at: ambiguousFolder, withIntermediateDirectories: false)
         try Data(#"{"scripts":{"dev":"false"}}"#.utf8).write(to: ambiguousFolder.appendingPathComponent("package.json"))
-        let ambiguous = try h.projects.addProject(folderURL: ambiguousFolder, guidedScript: "dev")
+        let ambiguous = try h.projects.addProject(folderURL: ambiguousFolder, guidedScript: "dev", selection: testVersions())
         _ = try await ready(ambiguous, in: h)
         try Data(#"{"workspaces":{}}"#.utf8).write(to: ambiguousRoot.appendingPathComponent("package.json"))
-        #expect(ProjectMetadataReader.inspect(ambiguousFolder).uncertainWorkspace != nil)
-        #expect(h.workflow.start(projectID: ambiguous.id) == nil)
+        // Unsupported membership outside the claimed tree is not a launch requirement.
+        #expect(ProjectMetadataReader.inspect(ambiguousFolder, forInstall: true).uncertainWorkspace != nil)
+        _ = try #require(h.workflow.start(projectID: ambiguous.id))
+        try await h.waitForRunToFinish(ambiguous.id)
         _ = try #require(h.workflow.start(projectID: unrelated.id))
         try await h.waitForRunToFinish(unrelated.id)
         #expect(h.runner.output.buffer(for: unrelated.id).entries.contains { $0.text == "unrelated-run\n" })
@@ -271,7 +271,7 @@ struct ProjectOperationLifecycleTests {
             })
         })
         defer { gate.open(); h.fixture.remove() }
-        _ = try await h.tools.discoverForSetup(.node) { _ in true } // Initialize the fake store context.
+        _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm)) // Initialize the fake store context.
         try await h.fixture.addInstalled(node)
         let project = try await h.add("changing")
         _ = try await ready(project, in: h)
@@ -309,7 +309,7 @@ struct ProjectOperationLifecycleTests {
             })
         })
         defer { active.open(); h.fixture.remove() }
-        _ = try await h.tools.discoverForSetup(.node) { _ in true } // Initialize the fake store context.
+        _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm)) // Initialize the fake store context.
         try await h.fixture.addInstalled(node)
         let project = try await h.add("quit-install")
         _ = try await ready(project, in: h)

@@ -14,10 +14,11 @@ struct ProjectWorkflowTests {
         let h = try await Harness()
         defer { h.fixture.remove() }
         let folder = try h.folder("draft", selector: ">=24 <25")
-        let draft = try await h.workflow.previewAdd(folder: folder)
-        #expect(draft.resolution.status == .deferredDiscovery)
-        #expect(draft.resolution.scripts == ["dev"])
-        #expect(draft.resolution.suggestedScript == "dev")
+        var draft = try await h.workflow.previewAdd(folder: folder)
+        #expect(draft.selection == nil)
+        draft.nodeVersion = "24"
+        #expect(draft.scripts == ["dev"])
+        #expect(draft.suggestedScript == "dev")
         #expect(h.projects.projects.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: h.projects.settingsURL.path))
         #expect(await h.fixture.calls.isEmpty)
@@ -25,7 +26,7 @@ struct ProjectWorkflowTests {
         let project = try h.workflow.save(draft, guidedScript: "dev")
         #expect(ProjectStore(settingsURL: h.projects.settingsURL).projects == [project])
         #expect(project.guidedScript == "dev")
-        #expect(project.guidedVersions == (try GuidedVersions()))
+        #expect(project.guidedVersions == draft.selection)
         #expect(await h.fixture.calls.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("marker").path))
     }
@@ -39,7 +40,7 @@ struct ProjectWorkflowTests {
 
         let reopened = ProjectWorkflow(projects: h.projects, runner: h.runner, store: nil)
         await reopened.seedIfNeeded(projectID: initial.id)
-        #expect(reopened.states[initial.id]?.summary?.resolution.command(for: "dev") == ["npm", "run-script", "--", "dev"])
+        #expect(reopened.states[initial.id]?.summary?.versions == initial.guidedVersions)
         #expect(reopened.states[initial.id]?.phase == .unchecked)
 
         try Data(#"{"scripts":{"dev":"false","start":"false"}}"#.utf8)
@@ -54,12 +55,12 @@ struct ProjectWorkflowTests {
     @Test func selectedReopenVerifiesSavedToolsOfflineOnceDespiteCorruptHistory() async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
-        let versions = try GuidedVersions(node: node)
-        let selected = try h.projects.addProject(folderURL: h.folder("selected", selector: nil), guidedScript: "dev", guidedVersions: versions)
+        let versions = try testVersions()
+        let selected = try h.projects.addProject(folderURL: h.folder("selected", selector: nil), guidedScript: "dev", selection: versions)
         let other = try await h.add("other")
         let url = DependencyInstallHistory.fileURL(settingsURL: h.projects.settingsURL)
         try Data("{invalid".utf8).write(to: url)
-        _ = try await h.tools.discoverForSetup(.node) { _ in true } // Initialize the fake store context.
+        _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm)) // Initialize the fake store context.
         try await h.fixture.addInstalled(node)
         let before = await h.fixture.calls.count
 
@@ -112,12 +113,13 @@ struct ProjectWorkflowTests {
         let h = try await Harness()
         defer { h.fixture.remove() }
         let root = try h.folder("workspace", extra: ",\"workspaces\":[\"packages/*\"]")
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(".git"), withIntermediateDirectories: false)
         let folder = root.appendingPathComponent("packages/app", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data(#"{"scripts":{"dev":"not executed by the fake runtime"}}"#.utf8)
             .write(to: folder.appendingPathComponent("package.json"))
         let draft = try await h.workflow.previewAdd(folder: folder)
-        let workspace = try #require(draft.resolution.workspace)
+        let workspace = try #require(draft.inspection.metadata.repository?.folder)
         #expect(URL(fileURLWithPath: workspace).resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().path)
         let project = try h.workflow.save(draft, guidedScript: "dev")
         h.workflow.refresh(projectID: project.id)
@@ -149,7 +151,20 @@ struct ProjectWorkflowTests {
         #expect(await h.installs() == ["core:node@24.2.0"])
     }
 
-    @Test(arguments: [nil, "{invalid", #"{"packageManager":"yarn@4.0.0","scripts":{"dev":"false"}}"#,
+    @Test func unsupportedManagerRequiresExplicitChoice() async throws {
+        let h = try await Harness()
+        defer { h.fixture.remove() }
+        let folder = try h.folder("unsupported", extra: #","packageManager":"yarn@4.0.0""#)
+        var draft = try await h.workflow.previewAdd(folder: folder)
+        #expect(draft.selection == nil)
+        #expect(throws: ManagedStoreError.stale) { try h.workflow.save(draft, guidedScript: "dev") }
+        draft.managerTool = .npm
+        draft.managerVersion = "bundled"
+        let project = try h.workflow.save(draft, guidedScript: "dev")
+        #expect(project.guidedVersions?.manager == .bundledNpm)
+    }
+
+    @Test(arguments: [nil, "{invalid",
                       #"{"scripts":{"dev":" "}}"#] as [String?])
     func unsupportedFolderCannotBeSaved(manifest: String?) async throws {
         let h = try await Harness()
@@ -158,9 +173,9 @@ struct ProjectWorkflowTests {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         if let manifest { try Data(manifest.utf8).write(to: folder.appendingPathComponent("package.json")) }
         let draft = try await h.workflow.previewAdd(folder: folder)
-        #expect(draft.resolution.command(for: "dev") == nil)
+        #expect(!draft.scripts.contains("dev"))
         #expect(throws: ManagedStoreError.stale) { try h.workflow.save(draft, guidedScript: "dev") }
-        #expect(throws: ProjectStoreError.invalidFormat) { try h.projects.addProject(folderURL: folder, guidedScript: "dev") }
+        #expect(throws: ProjectStoreError.invalidFormat) { try h.projects.addProject(folderURL: folder, guidedScript: "dev", selection: testVersions()) }
         #expect(h.projects.projects.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: h.projects.settingsURL.path))
         #expect(await h.fixture.calls.isEmpty)
@@ -218,7 +233,8 @@ struct ProjectWorkflowTests {
     @Test func discoveryIsExplicitAndExactApprovalIsSingleUseAndReusable() async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
-        let project = try await h.add("first", selector: ">=24 <25")
+        await h.fixture.setLatest("24.10.0")
+        let project = try await h.add("first", selector: "24")
         h.workflow.refresh(projectID: project.id)
         _ = try await h.until(project.id, .deferred)
         #expect(await h.fixture.cliCalls.allSatisfy { $0[0] != "ls-remote" && $0[0] != "latest" })
@@ -226,10 +242,10 @@ struct ProjectWorkflowTests {
         h.workflow.requestSetup(projectID: project.id)
         let review = try await h.until(project.id, .approval)
         let id = try #require(review.approvalID)
-        let selected = try #require(review.summary?.resolution.node)
+        let selected = try #require(review.summary?.versions.node)
         #expect(selected.version == "24.10.0")
         #expect(review.summary?.missing == [selected])
-        #expect(await h.fixture.cliCalls.filter { $0[0] == "ls-remote" }.count == 1)
+        #expect(await h.fixture.cliCalls.filter { $0[0] == "latest" }.count == 1)
         #expect(await h.installs().isEmpty)
         h.workflow.confirmSetup(projectID: project.id, approvalID: UUID())
         #expect(h.workflow.states[project.id]?.phase == .approval)
@@ -249,8 +265,8 @@ struct ProjectWorkflowTests {
     @Test func resolvesDeferredNodeBeforeQueryingManager() async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
-        await h.fixture.setRemoteVersions(["11.3.0", "11.9.0", "12.1.0"], for: .pnpm)
-        let folder = try h.folder("pnpm", selector: ">=24 <25", extra: ",\"engines\":{\"pnpm\":\"^11\"}")
+        await h.fixture.setLatest("24.10.0")
+        let folder = try h.folder("pnpm", selector: "24", extra: ",\"engines\":{\"pnpm\":\"^11\"}")
         try Data().write(to: folder.appendingPathComponent("pnpm-lock.yaml"))
         let draft = try await h.workflow.previewAdd(folder: folder)
         let project = try h.workflow.save(draft, guidedScript: "dev")
@@ -259,18 +275,18 @@ struct ProjectWorkflowTests {
         #expect(await h.fixture.cliCalls.isEmpty)
         let review = try await h.review(project)
         let summary = try #require(h.workflow.states[project.id]?.summary)
-        #expect(Set(summary.missing.map(\.name)) == ["node@24.10.0", "pnpm@11.9.0"])
-        #expect(await h.fixture.cliCalls.filter { $0[0] == "ls-remote" }.map { $0[2] } == ["core:node", "aqua:pnpm/pnpm"])
+        #expect(Set(summary.missing.map(\.name)) == ["node@24.10.0", "pnpm@12.1.0"])
+        #expect(await h.fixture.cliCalls.filter { $0[0] == "latest" }.map { $0[1] } == ["core:node@24", "aqua:pnpm/pnpm@12"])
         #expect(await h.installs().isEmpty)
         #expect(h.projects.currentProjectForLaunch(project.id) == project)
         h.workflow.confirmSetup(projectID: project.id, approvalID: review)
         _ = try await h.until(project.id, .ready)
         let saved = h.projects.currentProjectForLaunch(project.id)?.guidedVersions
         #expect(saved?.node?.version == "24.10.0")
-        #expect(saved?.pnpm?.version == "11.9.0")
+        #expect(saved?.managerChoice.value == "12.1.0")
     }
 
-    @Test func deferredLTSRequiresSetupAndIsSavedOnlyAfterVerification() async throws {
+    @Test func deferredLTSRequiresSetupAndIsSavedOnlyOnConfirmation() async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
         await h.fixture.setLatest("24.10.0")
@@ -281,7 +297,7 @@ struct ProjectWorkflowTests {
         #expect(await h.fixture.calls.isEmpty)
         let review = try await h.review(project)
         #expect(await h.fixture.cliCalls.filter { ["latest", "ls-remote"].contains($0[0]) } == [["latest", "core:node@lts"]])
-        let selected = try #require(h.workflow.states[project.id]?.summary?.resolution.node)
+        let selected = try #require(h.workflow.states[project.id]?.summary?.versions.node)
         #expect(selected.version == "24.10.0")
         #expect(h.projects.currentProjectForLaunch(project.id) == project)
         h.workflow.confirmSetup(projectID: project.id, approvalID: review)
@@ -289,139 +305,82 @@ struct ProjectWorkflowTests {
         #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions?.node == selected)
     }
 
-    @Test func installedMenuAndSettingsKeepExactChoicesAndRejectStaleReviews() async throws {
+    @Test func settingsCanOverrideExactRequirementsAndRememberChoicesOffline() async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
-        let newer = try #require(ManagedToolchain.Pin(tool: .node, version: "24.10.0"))
-        // Prime the fake private directory without adding an installed candidate to the snapshot.
-        _ = try await h.tools.discoverForSetup(.node) { _ in true }
-        let gate = Gate()
-        defer { gate.open() }
-        try await h.fixture.addInstalled(node)
-        try await h.fixture.addInstalled(newer)
-        try await h.fixture.overrideInstalledVersion(newer, entry: "npm-cli.js", to: "12.0.0")
-        let folder = try h.folder("choose", selector: nil)
-        let constrained = try h.folder("constrained", selector: nil, extra: ",\"engines\":{\"npm\":\"^11.0.0\"}")
-        await h.fixture.pauseNextInventory { await gate.pause() }
-        h.workflow.warmInstalledVersions()
-        h.workflow.warmInstalledVersions()
-        try await gate.wait()
-        let concurrentPreview = Task { try await h.workflow.previewAdd(folder: constrained) }
-        await Task.yield()
-        gate.open()
-        let compatible = try await concurrentPreview.value
-        #expect(compatible.guidedVersions.node == node)
-        #expect(compatible.resolution.bundledNpmVersion?.version == "11.0.2")
-        #expect(compatible.resolution.status == .needsVerification)
-        let calls = await h.fixture.calls.count
-        let draft = try await h.workflow.previewAdd(folder: folder)
-        #expect(draft.resolution.node == newer)
-        #expect(await h.fixture.calls.count == calls)
-        #expect(await h.fixture.cliCalls.map { $0[0] } == ["ls-remote", "ls", "which", "which", "which", "which", "ls"])
-        let oldDraft = try h.workflow.choosingVersions(GuidedVersions(node: node), in: draft)
-        let project = try h.workflow.save(oldDraft, guidedScript: "dev")
-        try await h.fixture.removeInstalled(node)
-        _ = try await h.tools.refreshInstalledVersions()
-        let settings = try await h.workflow.previewSettings(projectID: project.id)
-        #expect(settings.guidedVersions.node == node)
-        let replacement = try h.workflow.choosingVersions(GuidedVersions(node: newer), in: settings)
-        h.workflow.requestSetup(projectID: project.id)
-        let review = try await h.until(project.id, .approval)
-        #expect(review.summary?.missing == [node])
-        try h.workflow.saveSettings(replacement, script: "dev")
+        let folder = try h.folder("override", selector: "22.1.0", extra: #", "packageManager":"pnpm@11.4.0","engines":{"node":"<23"}"#)
+        var draft = try await h.workflow.previewAdd(folder: folder)
+        #expect(draft.managerTool == .pnpm)
+        draft.nodeVersion = "24.2.0"
+        draft.managerTool = .npm
+        draft.managerVersion = "11.9.0"
+        let project = try h.workflow.save(draft, guidedScript: "dev")
+        #expect(project.guidedVersions?.manager == .exact(npm))
+        let reopened = ProjectStore(settingsURL: h.projects.settingsURL)
+        #expect(reopened.projects == [project])
+        try Data("26".utf8).write(to: folder.appendingPathComponent(".node-version"))
+        var settings = try await h.workflow.previewSettings(projectID: project.id)
+        #expect(settings.selection == project.guidedVersions)
+        #expect(settings.suggestions.node?.value == "26")
+        settings.managerVersion = "bundled"
+        try h.workflow.saveSettings(settings, script: "dev")
         #expect(throws: ManagedStoreError.stale) { try h.workflow.saveSettings(settings, script: "dev") }
-        h.workflow.confirmSetup(projectID: project.id, approvalID: try #require(review.approvalID))
-        #expect(await h.installs().isEmpty)
-        #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions?.node == newer)
-
-        try Data(node.version.utf8).write(to: folder.appendingPathComponent(".node-version"))
-        h.workflow.refresh(projectID: project.id)
-        _ = try await h.until(project.id) { if case .attention = $0 { true } else { false } }
-        #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions?.node == newer)
-        let repair = try await h.workflow.previewSettings(projectID: project.id)
-        #expect(repair.resolution.node == node)
-        #expect(repair.guidedVersions.node == nil)
-        try h.workflow.saveSettings(repair, script: "dev")
-        #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions?.node == nil)
+        #expect(await h.fixture.calls.isEmpty)
+        let approval = try await h.review(project)
+        h.workflow.confirmSetup(projectID: project.id, approvalID: approval)
+        let ready = try await h.until(project.id, .ready)
+        #expect(ready.summary?.pairing?.node == node)
+        #expect(ready.summary?.pairing?.bundledNpm == true)
     }
 
-    @Test func failedInventoryWarmDiscardsInstalledChoicesAndVerifiedPairings() async throws {
+    @Test func alreadyInstalledReleaseStillRequiresConfirmation() async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
-        let folder = try h.folder("warm", selector: nil)
-        _ = try await h.tools.discoverForSetup(.node) { _ in true }
+        _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm))
         try await h.fixture.addInstalled(node)
-        _ = try await h.tools.preflight(node: node)
         h.workflow.warmInstalledVersions()
-        let warm = try await h.workflow.previewAdd(folder: folder)
-        #expect(warm.resolution.nodeVersionChoice == .flexible(installed: [node], deferred: .latestLTS))
-        #expect(warm.resolution.status == .ready)
-        let project = try h.workflow.save(warm, guidedScript: "dev")
-        let candidates = await h.tools.snapshot().candidates
-        try #require(!candidates.isEmpty)
-
-        // Fail the second inventory read, after the Node probes have succeeded.
-        await h.fixture.failInventory(for: .pnpm)
-        h.workflow.warmInstalledVersions()
-        let fresh = try await h.workflow.previewAdd(folder: try h.folder("after-failure", selector: nil))
-        #expect(fresh.resolution.nodeVersionChoice == .flexible(installed: [], deferred: .latestLTS))
-        #expect(fresh.guidedVersions.node == nil)
-        #expect(fresh.resolution.status == .deferredDiscovery)
-        let snapshot = await h.tools.snapshot()
-        #expect(snapshot.nodes.isEmpty)
-        #expect(snapshot.selections.isEmpty)
-        #expect(snapshot.bundledNpmVersions.isEmpty)
-        #expect(snapshot.candidates == candidates)
-
-        let calls = await h.fixture.calls.count
-        let saved = try await h.workflow.previewSettings(projectID: project.id)
-        #expect(saved.guidedVersions.node == node)
-        #expect(saved.resolution.status == .needsVerification)
-        #expect(saved.resolution.bundledNpmVersion == nil)
-        #expect(await h.fixture.calls.count == calls)
-    }
-
-    @Test func settingsPreserveDeferredFieldsUntilExplicitlyChosen() async throws {
-        let h = try await Harness()
-        defer { h.fixture.remove() }
-        let folder = try h.folder("deferred-settings", selector: nil)
-        try Data(#"{"scripts":{"dev":"a","start":"b"}}"#.utf8).write(to: folder.appendingPathComponent("package.json"))
-        try Data().write(to: folder.appendingPathComponent("pnpm-lock.yaml"))
-        let project = try h.workflow.save(await h.workflow.previewAdd(folder: folder), guidedScript: "dev")
-        let pnpm = try #require(ManagedToolchain.Pin(tool: .pnpm, version: "11.0.0"))
-        _ = try await h.tools.discoverForSetup(.node) { _ in true }
-        try await h.fixture.addInstalled(node)
-        try await h.fixture.addInstalled(pnpm)
-        h.workflow.warmInstalledVersions()
-        let preview = try await h.workflow.previewSettings(projectID: project.id)
-        #expect(preview.guidedVersions == project.guidedVersions)
-        #expect(preview.resolution.nodeVersionChoice == .flexible(installed: [node], deferred: .latestLTS))
-        #expect(preview.resolution.managerVersionChoice == .flexible(installed: [pnpm], deferred: .latestSupported))
-        let calls = await h.fixture.calls.count
-        try h.workflow.saveSettings(preview, script: "start")
-        #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions == project.guidedVersions)
-        let reopened = try await h.workflow.previewSettings(projectID: project.id)
-        let chosen = try h.workflow.choosingVersions(GuidedVersions(pnpm: pnpm), in: reopened)
-        try h.workflow.saveSettings(chosen, script: "start")
-        #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions == (try GuidedVersions(pnpm: pnpm)))
-        #expect(await h.fixture.calls.count == calls)
-    }
-
-    @Test func explicitSetupChecksAndSavesADeferredChoiceThatIsNowInstalled() async throws {
-        let h = try await Harness()
-        defer { h.fixture.remove() }
-        let folder = try h.folder("now-installed", selector: nil)
-        let project = try h.workflow.save(await h.workflow.previewAdd(folder: folder), guidedScript: "dev")
-        _ = try await h.tools.discoverForSetup(.node) { _ in true }
-        let beforeSetup = await h.fixture.cliCalls.count
-        try await h.fixture.addInstalled(node)
-        h.workflow.refresh(projectID: project.id)
-        _ = try await h.until(project.id, .deferred)
+        let folder = try h.folder("pending", selector: nil)
+        let draft = try await h.workflow.previewAdd(folder: folder)
+        #expect(draft.inventory.installedVersions(for: .node) == [node])
+        #expect(draft.selection?.nodeChoice == .lts)
+        let project = try h.workflow.save(draft, guidedScript: "dev")
+        let declined = try await h.review(project)
+        #expect(h.workflow.states[project.id]?.summary?.missing.isEmpty == true)
+        h.workflow.declineSetup(projectID: project.id, approvalID: declined)
+        #expect(h.workflow.states[project.id]?.summary?.versions.nodeChoice == .lts)
         #expect(h.projects.currentProjectForLaunch(project.id) == project)
-        h.workflow.requestSetup(projectID: project.id)
+        let approval = try await h.review(project)
+        h.workflow.confirmSetup(projectID: project.id, approvalID: approval)
         _ = try await h.until(project.id, .ready)
         #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions?.node == node)
-        #expect(await h.fixture.cliCalls.dropFirst(beforeSetup).allSatisfy { !["latest", "ls-remote", "install"].contains($0[0]) })
+        #expect(await h.installs().isEmpty)
+    }
+
+    @Test func emptyLookupLeavesPendingChoiceAndOffersManualSelection() async throws {
+        let h = try await Harness()
+        defer { h.fixture.remove() }
+        await h.fixture.setLatest("")
+        let project = try await h.add("offline", selector: nil)
+        h.workflow.requestSetup(projectID: project.id)
+        _ = try await h.until(project.id) { if case .attention = $0 { true } else { false } }
+        #expect(h.projects.currentProjectForLaunch(project.id) == project)
+        var draft = try await h.workflow.previewSettings(projectID: project.id)
+        draft.nodeVersion = node.version
+        try h.workflow.saveSettings(draft, script: "dev")
+        #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions?.node == node)
+        #expect(await h.installs().isEmpty)
+    }
+
+    @Test func failedConfirmationSaveCannotQueueInstall() async throws {
+        let h = try await Harness()
+        defer { h.fixture.remove() }
+        let project = try await h.add("pending", selector: nil)
+        let approval = try await h.review(project)
+        try Data("external edit".utf8).write(to: h.projects.settingsURL)
+        h.workflow.confirmSetup(projectID: project.id, approvalID: approval)
+        #expect(h.projects.projects == [project])
+        #expect(await h.installs().isEmpty)
+        #expect(h.workflow.states[project.id]?.approvalID == nil)
     }
 
     @Test func twoQueuedApprovalsReuseSameExactPinBeforeReadinessIsCredited() async throws {
@@ -485,7 +444,7 @@ struct ProjectWorkflowTests {
         let h = try await Harness(beforeInstall: { _ in await gate.pause(); return nil })
         defer { gate.open(); h.fixture.remove() }
         let localNode = try #require(ManagedToolchain.Pin(tool: .node, version: "24.5.0"))
-        _ = try await h.tools.discoverForSetup(.node) { _ in true }
+        _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm))
         try await h.fixture.addInstalled(localNode)
         let local = try await h.add("local", selector: localNode.version)
         h.workflow.refresh(projectID: local.id)
@@ -518,7 +477,7 @@ struct ProjectWorkflowTests {
         try await h.waitForRunToFinish(local.id)
         #expect(FileManager.default.fileExists(atPath: local.folderURL.appendingPathComponent("marker").path))
         #expect(h.workflow.ownedProjectIDs.contains(first.id))
-        try h.projects.selectGuidedScript("start", for: first.id)
+        try h.projects.saveSelection(try #require(first.guidedVersions), script: "start", for: first.id)
         try FileManager.default.moveItem(at: third.folderURL, to: h.fixture.base.appendingPathComponent("previous-third"))
         _ = try h.folder("third", selector: "24.4.0")
         gate.open()
@@ -539,13 +498,16 @@ struct ProjectWorkflowTests {
             return nil
         })
         defer { h.fixture.remove() }
-        let project = try await h.add("pinned", extra: ",\"packageManager\":\"npm@11.9.0\"")
+        let project = try await h.add("pinned", selector: nil, extra: #","packageManager":"npm@11.9.0""#)
+        #expect(project.guidedVersions?.nodeChoice == .lts)
         let id = try await h.review(project)
         #expect(h.workflow.states[project.id]?.summary?.missing == [node, npm])
         h.workflow.confirmSetup(projectID: project.id, approvalID: id)
         let failed = try await h.until(project.id) { if case .failed = $0 { true } else { false } }
         #expect(failed.summary?.observations[node] == .verified)
         #expect(failed.summary?.missing == [npm])
+        #expect(ProjectStore(settingsURL: h.projects.settingsURL).projects.first?.guidedVersions?.node == node)
+        await h.fixture.remoteUnavailable()
         #expect(failed.summary?.pairing == nil)
         let retry = try await h.review(project)
         #expect(retry != id)
@@ -557,16 +519,15 @@ struct ProjectWorkflowTests {
         #expect(await h.installs() == ["core:node@24.2.0", "aqua:npm/cli@11.9.0", "aqua:npm/cli@11.9.0"])
     }
 
-    @Test func incompatibleBundledNpmCannotEarnReadyOrInstallStandaloneNpm() async throws {
+    @Test func enginesDoNotOverrideBundledNpm() async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
         let project = try await h.add("bundled", selector: nil, extra: ",\"engines\":{\"npm\":\">=12\"}")
         let id = try await h.review(project)
         #expect(h.workflow.states[project.id]?.summary?.missing == [node])
         h.workflow.confirmSetup(projectID: project.id, approvalID: id)
-        let failed = try await h.until(project.id) { if case .failed = $0 { true } else { false } }
-        #expect(failed.summary?.pairing == nil)
-        #expect(h.projects.currentProjectForLaunch(project.id) == project)
+        let ready = try await h.until(project.id, .ready)
+        #expect(ready.summary?.pairing?.bundledNpm == true)
         #expect(await h.installs() == ["core:node@24.2.0"])
     }
 
@@ -594,7 +555,7 @@ struct ProjectWorkflowTests {
         let interrupted = await previous.perform([.init(pin: node, node: node)], approvedMissing: [node], revalidate: {})
         #expect(interrupted.problem as? ManagedStoreError == .cleanupUnconfirmed)
         await h.fixture.interruptNextLookup()
-        let project = try await h.add("discovery", selector: ">=25 <26")
+        let project = try await h.add("discovery", selector: "24")
         h.workflow.requestSetup(projectID: project.id)
         _ = try await h.until(project.id, .unresolved(ManagedStoreError.unresolved.localizedDescription))
         #expect(await h.fixture.cliCalls.contains { $0[0] == "which" } == priorBoot)
@@ -614,7 +575,9 @@ struct ProjectWorkflowTests {
         _ = try await h.until(seed.id, .ready)
         let folder = try h.folder("defaults", selector: nil)
         try Data().write(to: folder.appendingPathComponent("pnpm-lock.yaml"))
-        let draft = try await h.workflow.previewAdd(folder: folder)
+        var draft = try await h.workflow.previewAdd(folder: folder)
+        draft.nodeVersion = node.version
+        draft.managerVersion = "11.3.0"
         let project = try h.workflow.save(draft, guidedScript: "dev")
         h.workflow.refresh(projectID: project.id)
         let shown = try await h.until(project.id, .ready)
@@ -626,22 +589,15 @@ struct ProjectWorkflowTests {
         let newApproval = try await h.review(newer)
         h.workflow.confirmSetup(projectID: newer.id, approvalID: newApproval)
         _ = try await h.until(newer.id, .ready)
-        let metadata = ProjectMetadataReader.inspect(folder)
-        let withoutPreference = ProjectResolution.resolve(metadata, using: await h.tools.snapshot())
-        #expect(withoutPreference.node?.version == "24.10.0")
-        #expect(withoutPreference.manager == .exact(try #require(ManagedToolchain.Pin(tool: .pnpm, version: "11.9.0"))))
+
         try Data("#!/bin/sh\nprintf 'retained-pnpm\\n'\n".utf8).write(to: pairing.managerEntry)
 
         for refresh in [false, true] {
             if refresh {
-                let remote = try #require(ManagedToolchain.Pin(tool: .pnpm, version: "12.0.0"))
-                await h.fixture.setRemoteVersions([remote.version], for: .pnpm)
-                let candidate = try await h.tools.discoverForSetup(.pnpm, on: node) { $0 == remote }
-                #expect(candidate == remote)
-                try await h.tools.refreshOffline(.node) // Clears pairings but keeps cached candidates.
-                let snapshot = await h.tools.snapshot()
-                #expect(snapshot.proposal(for: .pnpm, on: node) { _ in true } == remote)
-                #expect(snapshot.selections.isEmpty)
+                _ = try await h.tools.refreshInstalledVersions()
+                h.workflow.refresh(projectID: project.id)
+                let checked = try await h.until(project.id, .ready)
+                #expect(checked.summary?.pairing == pairing)
             }
             let before = await h.fixture.calls.count
             _ = try #require(h.workflow.start(projectID: project.id))
