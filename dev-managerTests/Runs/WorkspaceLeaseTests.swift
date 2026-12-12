@@ -61,4 +61,97 @@ import Testing
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: base.appendingPathComponent("absent"))
         #expect(throws: WorkspaceLeaseError.conflict) { try leases.check(scope(unrelated), owner: UUID()) }
     }
+
+    @Test func exclusiveInstallConflictsInBothDirectionsAndSurvivesRecovery() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let first = base.appendingPathComponent("first")
+        let second = base.appendingPathComponent("second")
+        for folder in [first, second] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let exclusive = try WorkspaceScope(folder: first, reservationRoot: first.path, exclusive: true)
+        let ordinary = try WorkspaceScope(folder: second, reservationRoot: second.path, exclusive: false)
+        let run = try WorkspaceScope(folder: second, metadata: ProjectMetadataReader.inspect(second))
+        let boot = UUID(), nextBoot = UUID(), installID = UUID(), otherID = UUID(), owner = UUID()
+        let url = base.appendingPathComponent("runs.json")
+        let journal = RunJournal(url: url, bootSession: { boot })
+        let live = WorkspaceOperations(journal: journal)
+        await live.recover()
+
+        try live.claimRun(projectID: otherID, scope: run, owner: owner)
+        #expect(throws: WorkspaceLeaseError.conflict) {
+            try live.claimDependencyInstall(projectID: installID, scope: exclusive, owner: UUID())
+        }
+        #expect(live.finishRun(projectID: otherID, owner: owner))
+        try live.claimSetup(projectID: otherID, scope: run, owner: owner)
+        #expect(throws: WorkspaceLeaseError.conflict) {
+            try live.claimDependencyInstall(projectID: installID, scope: exclusive, owner: UUID())
+        }
+        live.releaseSetup(projectID: otherID, owner: owner)
+        try live.claimDependencyInstall(projectID: otherID, scope: ordinary, owner: owner)
+        #expect(throws: WorkspaceLeaseError.conflict) {
+            try live.claimDependencyInstall(projectID: installID, scope: exclusive, owner: UUID())
+        }
+        #expect(live.finishDependencyInstall(projectID: otherID, owner: owner, cleanupConfirmed: true))
+
+        try live.claimDependencyInstall(projectID: installID, scope: exclusive, owner: owner)
+        try live.check(projectID: installID, scope: exclusive, owner: owner)
+        #expect(throws: WorkspaceLeaseError.conflict) { try live.claimRun(projectID: otherID, scope: run, owner: UUID()) }
+        #expect(throws: WorkspaceLeaseError.conflict) { try live.claimSetup(projectID: otherID, scope: run, owner: UUID()) }
+        #expect(throws: WorkspaceLeaseError.conflict) {
+            try live.claimDependencyInstall(projectID: otherID, scope: ordinary, owner: UUID())
+        }
+        #expect(!live.finishDependencyInstall(projectID: installID, owner: owner, cleanupConfirmed: false))
+        #expect(journal.recover()?.first?.scope == exclusive)
+
+        let sameBoot = WorkspaceOperations(journal: journal)
+        await sameBoot.recover()
+        #expect(sameBoot.hasDependencyOwnership(projectID: installID))
+        #expect(throws: WorkspaceLeaseError.conflict) { try sameBoot.claimRun(projectID: otherID, scope: run, owner: UUID()) }
+        let rebooted = WorkspaceOperations(journal: RunJournal(url: url, bootSession: { nextBoot }))
+        await rebooted.recover()
+        try rebooted.claimRun(projectID: otherID, scope: run, owner: owner)
+    }
+
+    @Test func ordinaryInstallRefreshKeepsPhysicalReservationAndFollowsRegistrationAlias() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let checkout = base.appendingPathComponent("checkout")
+        let selected = checkout.appendingPathComponent("selected")
+        let other = base.appendingPathComponent("other")
+        for folder in [selected, other] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let alias = base.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: selected)
+        let install = try WorkspaceScope(folder: alias, reservationRoot: checkout.path, exclusive: false)
+        let physicalTarget = try WorkspaceScope.Directory(selected)
+        let physicalRoot = try WorkspaceScope.Directory(checkout)
+        #expect(install.target == physicalTarget)
+        #expect(install.workspace == physicalRoot)
+        #expect(!install.exclusive)
+        // Legacy scope fields had no exclusivity bit.
+        let legacy = try WorkspaceScope(folder: alias, metadata: ProjectMetadataReader.inspect(alias))
+        let encoded = try JSONEncoder().encode(legacy)
+        let fields = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(fields["reservation"] == nil)
+        #expect(try JSONDecoder().decode(WorkspaceScope.self, from: encoded) == legacy)
+        #expect(throws: WorkspaceLeaseError.changed) {
+            try WorkspaceScope(folder: alias, reservationRoot: "checkout", exclusive: false)
+        }
+
+        let leases = WorkspaceLeaseRegistry()
+        leases.retainRecovered(install, owner: UUID())
+        // Broader generic metadata must not replace the saved install root.
+        try Data("{}".utf8).write(to: base.appendingPathComponent("package.json"))
+        let independent = try WorkspaceScope(folder: other, reservationRoot: other.path, exclusive: false)
+        let checkoutScope = try WorkspaceScope(folder: checkout, reservationRoot: checkout.path, exclusive: false)
+        try leases.check(independent, owner: UUID())
+        #expect(throws: WorkspaceLeaseError.conflict) { try leases.check(checkoutScope, owner: UUID()) }
+        try FileManager.default.removeItem(at: alias)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: other)
+        #expect(throws: WorkspaceLeaseError.conflict) { try leases.check(independent, owner: UUID()) }
+        #expect(throws: WorkspaceLeaseError.conflict) { try leases.check(checkoutScope, owner: UUID()) }
+    }
 }

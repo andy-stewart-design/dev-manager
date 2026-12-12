@@ -186,7 +186,7 @@ struct ContentView: View {
 
     private func canConfirmDependencies(_ review: DependencyReview) -> Bool {
         guard case .dependencies(let displayed) = sheet, displayed == review else { return false }
-        return selectedDependencyReview == review && runner.canStart(projectID: review.projectID)
+        return selectedDependencyReview == review && runner.workspaces.canClaim(projectID: review.projectID, scope: review.disclosure.scope)
     }
 
     private func updateApprovalSheets() {

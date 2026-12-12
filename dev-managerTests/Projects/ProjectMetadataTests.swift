@@ -19,93 +19,27 @@ struct ProjectMetadataTests {
         try fixture.write("{}", "app/package.json")
         result = ProjectMetadataReader.inspect(folder)
         #expect(result.recognized)
-        #expect(result.workspace == nil)
         #expect(result.diagnostics.isEmpty)
         #expect(result.registeredFolder == folder)
         #expect(!ProjectMetadataReader.inspect(fixture.url("missing")).recognized)
     }
 
-    @Test func nearestWorkspaceRequiresMembershipAndDoesNotScanDescendants() throws {
-        let fixture = try MetadataFixture()
-        defer { fixture.remove() }
-        try fixture.write(#"{"workspaces":["near/packages/*"],"packageManager":"npm@10.0.0"}"#, "package.json")
-        try fixture.write(#"{"workspaces":["./packages/app-*"],"packageManager":"pnpm@12.20.0"}"#, "near/package.json")
-        try fixture.write("24", "near/.node-version")
-        let member = try fixture.directory("near/packages/app-one")
-        try fixture.write("{}", "near/packages/app-one/package.json")
-        // A descendant would fail inspection if read; an unrelated ancestor supplies no requirements.
-        try fixture.write("{not JSON", "near/packages/app-one/sub/package.json")
-        let unrelated = try fixture.directory("near/other")
-        try fixture.write("{}", "near/other/package.json")
-        let inherited = ProjectMetadataReader.inspect(member, forInstall: true)
-        #expect(inherited.workspace?.manager?.value == "pnpm@12.20.0")
-        #expect(inherited.workspace?.selectors.map(\.value) == ["24"])
-        #expect(inherited.membershipSources.first?.hasSuffix("near/package.json (workspaces)") == true)
-        #expect(inherited.registeredFolder == member)
-        #expect(inherited.diagnostics.isEmpty)
-        let independent = ProjectMetadataReader.inspect(unrelated, forInstall: true)
-        #expect(independent.workspace == nil)
-        #expect(independent.diagnostics.isEmpty)
-    }
-
-    @Test func gitFileAndDirectoryBoundWorkspaceSearchButBoundaryMayBeWorkspace() throws {
-        let fixture = try MetadataFixture()
-        defer { fixture.remove() }
-        try fixture.write(#"{"workspaces":["inner/*"]}"#, "package.json")
-        try fixture.write("gitdir: not-followed", "inner/.git")
-        try fixture.write("{}", "inner/app/package.json")
-        let member = fixture.url("inner/app")
-        #expect(ProjectMetadataReader.inspect(member, forInstall: true).workspace == nil)
-        try fixture.write("packages:\n  # Members\n  - 'app' # literal\n", "inner/pnpm-workspace.yaml")
-        #expect(ProjectMetadataReader.inspect(member, forInstall: true).membershipSources.first?.hasSuffix("inner/pnpm-workspace.yaml") == true)
-        _ = try fixture.directory("inner/app/.git")
-        #expect(ProjectMetadataReader.inspect(member, forInstall: true).workspace == nil)
-    }
-
-    @Test(arguments: ["packages:\n  - apps/*", #"'packages': ["apps/*",] # members"#])
-    func pnpmOnlyReadsWorkspaceMembership(packages: String) throws {
-        let fixture = try MetadataFixture()
-        defer { fixture.remove() }
-        try fixture.write("{}", "package.json")
-        try fixture.write("{}", "apps/member/package.json")
-        try fixture.write("{}", "@scope/excluded/package.json")
-        try fixture.write("""
-            allowBuilds: { esbuild: true }
-            minimumReleaseAgeExclude:
-            - '@scope/excluded' # not a workspace member
-            - "@scope/other@0.0.2"
-            catalogs:
-              examples:
-                quoted: "café # not a comment"
-                packages: ["@scope/excluded"]
-            \(packages)
-            overrides: { 'example': '1.0.0' }
-            """, "pnpm-workspace.yaml")
-        let member = ProjectMetadataReader.inspect(fixture.url("apps/member"), forInstall: true)
-        #expect(member.membershipSources.first?.hasSuffix("pnpm-workspace.yaml") == true)
-        #expect(member.diagnostics.isEmpty)
-        let excluded = ProjectMetadataReader.inspect(fixture.url("@scope/excluded"), forInstall: true)
-        #expect(excluded.workspace == nil)
-        #expect(excluded.diagnostics.isEmpty)
-    }
-
     @Test(arguments: [true, false])
-    func combiningMarkDoesNotHidePhysicalPathSeparator(gitBoundary: Bool) throws {
+    func checkoutBoundaryAndStandaloneFolderUsePhysicalPaths(worktree: Bool) throws {
         let fixture = try MetadataFixture()
         defer { fixture.remove() }
         let relative = "inner/\u{0301}app"
         try fixture.write("{}", relative + "/package.json")
-        if gitBoundary { try fixture.write("gitdir: not-followed", "inner/.git") }
-        try fixture.write(gitBoundary ? #"{"workspaces":["inner/*"]}"# : #"{"workspaces":["*"]}"#, "package.json")
-        let metadata = ProjectMetadataReader.inspect(fixture.url(relative), forInstall: true)
-        #expect(metadata.recognized)
-        #expect(metadata.workspace == nil)
-        #expect(metadata.diagnostics.isEmpty)
-
-        // The same member must match when both physical levels are in scope.
-        if gitBoundary { try FileManager.default.removeItem(at: fixture.url("inner/.git")) }
-        try fixture.write(#"{"workspaces":["inner/*"]}"#, "package.json")
-        #expect(ProjectMetadataReader.inspect(fixture.url(relative), forInstall: true).membershipSources.count == 1)
+        if worktree { try fixture.write("gitdir: not-followed", "inner/.git") }
+        let folder = fixture.url(relative)
+        let scope = try ProjectMetadataReader.dependencyInputs(folder, tool: .npm).scope
+        #expect(!scope.exclusive)
+        #expect(scope.workspace == (try WorkspaceScope.Directory(worktree ? fixture.url("inner") : folder)))
+        try fixture.write(#"{"workspaces":["inner/**"]}"#, "package.json")
+        #expect(ProjectMetadataReader.inspect(folder).recognized)
+        #expect(throws: ProjectMetadata.Diagnostic.self) {
+            try ProjectMetadataReader.dependencyInputs(folder, tool: .npm)
+        }
     }
 
     @Test(arguments: [
@@ -144,30 +78,6 @@ struct ProjectMetadataTests {
             #expect(!metadata.recognized)
             #expect(metadata.diagnostics.contains { $0.level == .attention && $0.message.contains("encoding") })
         }
-    }
-
-    @Test(arguments: ["!packages/app", "packages/**", "../app", "packages/{app,other}"])
-    func unsupportedMembershipIsDiagnosedEvenAfterAMatchingPattern(pattern: String) throws {
-        let fixture = try MetadataFixture()
-        defer { fixture.remove() }
-        let manifest = try JSONSerialization.data(withJSONObject: ["workspaces": ["packages/*", pattern]])
-        try manifest.write(to: fixture.url("package.json"))
-        try fixture.write("{}", "packages/app/package.json")
-        let metadata = ProjectMetadataReader.inspect(fixture.url("packages/app"), forInstall: true)
-        #expect(metadata.recognized)
-        #expect(metadata.workspace == nil)
-        #expect(metadata.diagnostics.contains { $0.level == .attention && $0.message.contains("Unsupported workspace pattern") })
-    }
-
-    @Test func conflictingWorkspaceFormatsAreNotSilentlyForced() throws {
-        let fixture = try MetadataFixture()
-        defer { fixture.remove() }
-        try fixture.write(#"{"workspaces":["apps/*"]}"#, "package.json")
-        try fixture.write("packages:\n  - 'other/*'\n", "pnpm-workspace.yaml")
-        try fixture.write("{}", "apps/app/package.json")
-        let metadata = ProjectMetadataReader.inspect(fixture.url("apps/app"), forInstall: true)
-        #expect(metadata.workspace == nil)
-        #expect(metadata.diagnostics.contains { $0.message.contains("disagree") })
     }
 
     @Test func boundedParsedFilesButLockfileIsPresenceOnly() throws {
@@ -213,16 +123,15 @@ struct ProjectMetadataTests {
         #expect(safe.diagnostics.isEmpty)
     }
 
-    @Test func stopsAtFiniteAncestorAndDeclarationLimits() throws {
+    @Test func stopsAtFiniteAncestorLimit() throws {
         let fixture = try MetadataFixture()
         defer { fixture.remove() }
         let deep = Array(repeating: "d", count: 34).joined(separator: "/")
         try fixture.write("{}", deep + "/package.json")
-        #expect(ProjectMetadataReader.inspect(fixture.url(deep), forInstall: true).diagnostics.contains { $0.message.contains("ancestor limit") })
-        let manifest = try JSONSerialization.data(withJSONObject: ["workspaces": Array(repeating: "short", count: 129)])
-        try manifest.write(to: fixture.url("package.json"))
-        try fixture.write("{}", "short/package.json")
-        #expect(ProjectMetadataReader.inspect(fixture.url("short"), forInstall: true).diagnostics.contains { $0.message.contains("Too many workspace declarations") })
+        #expect(ProjectMetadataReader.inspect(fixture.url(deep)).diagnostics.contains { $0.message.contains("ancestor limit") })
+        #expect(throws: ProjectMetadata.Diagnostic.self) {
+            try ProjectMetadataReader.dependencyInputs(fixture.url(deep), tool: .pnpm)
+        }
     }
 }
 

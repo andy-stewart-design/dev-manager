@@ -83,11 +83,7 @@ final class ProjectWorkflow: ObservableObject {
         let id: UUID
         let command: Tools.DependencyInstallCommand
         let folder: URL
-        let effectRoot: String
-        let workingFolderIsEffectRoot: Bool
-        let affectsWorkspace: Bool
-        let lockfile: String?
-        let lifecycleWarning: String
+        let scope: WorkspaceScope
     }
 
     enum DependencyPhase: Equatable {
@@ -327,10 +323,7 @@ final class ProjectWorkflow: ObservableObject {
                 let review = try await backend.review(verified)
                 try Task.checkCancellation()
                 let disclosure = DependencyDisclosure(id: UUID(), command: review.command, folder: review.folder,
-                                                      effectRoot: review.effectRoot, workingFolderIsEffectRoot: review.workingFolderIsEffectRoot,
-                                                      affectsWorkspace: review.affectsWorkspace,
-                                                      lockfile: review.lockfile,
-                                                      lifecycleWarning: review.lifecycleWarning)
+                                                      scope: review.scope)
                 dependencyReviews[id] = review
                 dependencyStates[id] = .init(phase: .approval, disclosure: disclosure, scope: nil)
             } catch {

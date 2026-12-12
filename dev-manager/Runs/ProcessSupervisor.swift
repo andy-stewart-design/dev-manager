@@ -79,10 +79,10 @@ final class ProcessSupervisor {
 
         let runID = UUID()
         let scope = snapshot.inspection.scope
-        let executables: [DependencyFileStamp]
+        let executables: [ExecutableStamp]
         do {
             try revalidate(snapshot)
-            executables = try DependencyFileStamp.executables(verified.pairing)
+            executables = try ExecutableStamp.capture(verified.pairing)
             try workspaces.claimRun(projectID: project.id, scope: scope, owner: runID)
         } catch {
             stateHandler(project.id, RunState(id: runID, processID: nil, processGroupID: nil, phase: .failed, message: actionableMessage(for: error), cleanupError: nil))
@@ -118,7 +118,7 @@ final class ProcessSupervisor {
 
     // App-owned settings edits and Stop also run on the main actor. Do not
     // suspend between the final checks, spawn, and transfer of ownership.
-    private func commitLaunch(_ verified: VerifiedProject, executables: [DependencyFileStamp],
+    private func commitLaunch(_ verified: VerifiedProject, executables: [ExecutableStamp],
                               runID: UUID, prepared: PreparedScript) throws {
         let snapshot = verified.snapshot
         let project = snapshot.project
@@ -131,7 +131,7 @@ final class ProcessSupervisor {
         try workspaces.check(projectID: project.id, scope: scope, owner: runID)
         guard prepared.invocation.folder.path == project.folderURL.path,
               let target = scope.target.ancestry.last else { throw WorkspaceLeaseError.changed }
-        guard try DependencyFileStamp.executables(verified.pairing) == executables else { throw ManagedStoreError.stale }
+        guard try ExecutableStamp.capture(verified.pairing) == executables else { throw ManagedStoreError.stale }
         let label = prepared.outputCommand.map { "[RUN] \($0)" } ?? "[RUN]"
         run.logBuffer.begin(label, operationID: runID)
         let process = try ProcessLauncher.spawn(prepared.invocation, target: target)

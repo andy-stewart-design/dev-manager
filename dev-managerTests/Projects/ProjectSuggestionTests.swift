@@ -12,7 +12,6 @@ struct ProjectSuggestionTests {
         try f.write(#"{"scripts":{"dev":"false"},"engines":{"node":"<18"}}"#, "apps/web/package.json")
         let folder = f.url("apps/web")
         let metadata = ProjectMetadataReader.inspect(folder)
-        #expect(metadata.workspace == nil)
         let hints = ProjectSuggestions(metadata)
         #expect(hints.node == .release(major: 22))
         #expect(hints.manager == .latestPnpm)

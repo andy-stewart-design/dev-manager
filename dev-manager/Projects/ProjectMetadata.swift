@@ -28,8 +28,6 @@ nonisolated struct ProjectMetadata: Equatable, Sendable {
     var package: Scope?
     var repository: Scope?
     var reservationRoot: String?
-    var workspace: Scope?
-    let membershipSources: [String]
     let scripts: [String]
     let scriptBodies: [String: String]
     let uncertainWorkspace: String?
@@ -42,17 +40,16 @@ nonisolated enum ProjectMetadataReader {
     private static let declarationLimit = 128
     private static let tokenLimit = 256
 
-    static func inspect(_ folder: URL, forInstall: Bool = false) -> ProjectMetadata {
+    static func inspect(_ folder: URL) -> ProjectMetadata {
         var diagnostics: [ProjectMetadata.Diagnostic] = []
         var package: ProjectMetadata.Scope?
         var repository: ProjectMetadata.Scope?
         var reservationRoot: String?
-        var inherited: (scope: ProjectMetadata.Scope, sources: [String])?
         var names: [String] = []
         var bodies: [String: String] = [:]
         var uncertainWorkspace: String?
         do {
-            let (paths, components) = try directories(for: folder)
+            let paths = try directories(for: folder)
             let selected = paths[0]
             // Reserve a shared physical ancestor without interpreting workspace patterns.
             // A non-Git ancestor marker is never a source of version suggestions.
@@ -78,18 +75,15 @@ nonisolated enum ProjectMetadataReader {
             bodies = (manifest["scripts"] as? [String: Any] ?? [:]).compactMapValues { $0 as? String }
             let local = scope(selected, manifest: manifest, diagnostics: &diagnostics)
             package = local
-            if forInstall {
-                inherited = try workspace(in: paths, components: components)
-            } else if let root, root.path != selected.path {
+            if let root, root.path != selected.path {
                 repository = scope(root, manifest: (try? root.manifest()) ?? [:], fallbackFor: local,
                                    diagnostics: &diagnostics)
             }
         } catch {
-            if package != nil { uncertainWorkspace = "/" }
             diagnostics.append(error as? ProjectMetadata.Diagnostic ?? problem("Project metadata is unavailable."))
         }
         return .init(registeredFolder: folder, recognized: package != nil, package: package, repository: repository,
-                     reservationRoot: reservationRoot, workspace: inherited?.scope, membershipSources: inherited?.sources ?? [], scripts: names,
+                     reservationRoot: reservationRoot, scripts: names,
                      scriptBodies: bodies, uncertainWorkspace: uncertainWorkspace, diagnostics: diagnostics)
     }
 
@@ -109,7 +103,7 @@ nonisolated enum ProjectMetadataReader {
             .map { String(decoding: $0, as: UTF8.self) }
     }
 
-    private static func directories(for folder: URL) throws -> ([Directory], [String]) {
+    private static func directories(for folder: URL) throws -> [Directory] {
         guard folder.isFileURL, folder.path.utf8.first == 0x2F, !folder.path.contains("\0"),
               let resolved = realpath(folder.path, nil) else { throw problem("Cannot access the selected folder.") }
         defer { free(resolved) }
@@ -124,7 +118,7 @@ nonisolated enum ProjectMetadataReader {
             chain.append(try Directory(parent: parent.fd, name: name, path: path))
             if chain.count > ancestorLimit + 2 { chain.removeFirst() }
         }
-        return (Array(chain.reversed()), components)
+        return Array(chain.reversed())
     }
 
     private final class Directory {
@@ -311,402 +305,99 @@ nonisolated enum ProjectMetadataReader {
         return names
     }
 
-    private static func workspace(in paths: [Directory], components: [String]) throws -> (scope: ProjectMetadata.Scope, sources: [String])? {
+    /// Inspect possible configuration locations, never workspace members. Managers
+    /// can discover a workspace above a nested checkout, so continue to /.
+    static func dependencyInputs(_ folder: URL, tool: ManagedToolchain.Tool) throws -> DependencyInputs {
+        let paths = try directories(for: folder)
+        guard paths.last?.path == "/" else { throw problem("Cannot check all enclosing install locations.") }
         let selected = paths[0]
-        if try selected.entry(".git", directoryAllowed: true) != nil { return nil }
-        for (index, directory) in paths.dropFirst().enumerated() {
-            guard index < ancestorLimit else { throw problem("Workspace inspection reached the \(ancestorLimit)-ancestor limit.") }
-            let boundary = try directory.entry(".git", directoryAllowed: true) != nil
-            let manifest = try directory.manifest() ?? [:]
-            // Each descriptor step corresponds to one canonical path component.
-            let segments = components.suffix(index + 1)
-            var answers: [(matches: Bool, source: String)] = []
-            if let raw = manifest["workspaces"] {
-                // npm array form only; object form (e.g. Yarn) needs explicit interpretation.
-                guard let patterns = raw as? [String] else {
-                    throw problem("Unsupported workspaces declaration in \(directory.path)/package.json; expected an array.")
-                }
-                let source = directory.path + "/package.json (workspaces)"
-                answers.append((try matches(patterns, segments: segments, source: source), source))
-            }
-            if let yaml = try directory.bytes("pnpm-workspace.yaml") {
-                let source = directory.path + "/pnpm-workspace.yaml"
-                answers.append((try matches(pnpmWorkspace(yaml, source: source).patterns, segments: segments, source: source), source))
-            }
-            if answers.contains(where: \.matches) {
-                guard answers.allSatisfy(\.matches) else { throw problem("Workspace declarations disagree on membership in \(directory.path).") }
-                var warnings: [ProjectMetadata.Diagnostic] = []
-                return (scope(directory, manifest: manifest, diagnostics: &warnings), answers.map(\.source))
-            }
-            if boundary { return nil }
-        }
-        return nil
-    }
-
-    // Read membership, not pnpm settings. Other values are opaque, including
-    // nested maps and lists. Require a simple top-level block mapping so a
-    // merge, alias, escaped key or second document cannot hide membership.
-    private static func pnpmWorkspace(_ data: Data, source: String) throws -> (patterns: [String], keys: Set<String>) {
-        let unsupported = problem("Unsupported workspace membership in \(source): expected simple top-level keys and a simple packages list.")
-        guard let text = String(data: data, encoding: .utf8), !data.contains(0) else { throw unsupported }
-        let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")
-        let horizontal = CharacterSet(charactersIn: " \t")
-        func uncomment(_ line: String) -> String {
-            // Only used for membership values, where paths cannot contain # or spaces.
-            var separated = true
-            for index in line.indices {
-                let character = line[index]
-                if character == "#", separated { return line[..<index].trimmingCharacters(in: horizontal) }
-                separated = character == " " || character == "\t"
-            }
-            return line.trimmingCharacters(in: horizontal)
-        }
-        func pattern(_ token: String) throws -> String {
-            guard token.utf8.count <= tokenLimit + 2 else { throw unsupported }
-            let quoted = token.first == "'" || token.first == "\""
-            if quoted {
-                guard token.count >= 2, token.last == token.first else { throw unsupported }
-            } else {
-                // Avoid interpreting aliases, tags and YAML implicit scalars as paths.
-                let scalars = ["null", "true", "false", "yes", "no", "on", "off", "y", "n", ".inf", "-.inf", ".nan", "-"]
-                guard token.first != "*", token.first != "@", !scalars.contains(token.lowercased()),
-                      token.range(of: #"\A-?\.?[0-9]"#, options: .regularExpression) == nil else { throw unsupported }
-            }
-            let value = quoted ? String(token.dropFirst().dropLast()) : token
-            guard value.range(of: #"\A[A-Za-z0-9_./@*-]+\z"#, options: .regularExpression) != nil else { throw unsupported }
-            return value
-        }
-
-        var keys: Set<String> = []
-        var active: String?
-        var patterns: [String] = []
-        var blockPackages = false
-        var indentation: Int?
-        var emptyMapping = false
-        for raw in lines {
-            let line = raw.trimmingCharacters(in: horizontal)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            guard !emptyMapping else { throw unsupported }
-            let sequenceItem = line == "-" || line.hasPrefix("- ") || line.hasPrefix("-\t")
-            if raw.first == " " || raw.first == "\t" || sequenceItem {
-                guard let active else { throw unsupported }
-                if active == "packages" {
-                    let spaces = raw.prefix(while: { $0 == " " }).count
-                    guard blockPackages, sequenceItem, raw.dropFirst(spaces).first == "-",
-                          indentation == nil || indentation == spaces, patterns.count < declarationLimit else { throw unsupported }
-                    indentation = spaces
-                    patterns.append(try pattern(uncomment(String(line.dropFirst()))))
-                }
-                continue
-            }
-            guard active != "packages" || !blockPackages || !patterns.isEmpty else { throw unsupported }
-            if keys.isEmpty, line.hasPrefix("{"), uncomment(line) == "{}" {
-                emptyMapping = true
-                continue
-            }
-            guard let colon = line.firstIndex(of: ":") else { throw unsupported }
-            let spelling = line[..<colon].trimmingCharacters(in: horizontal)
-            let quoted = spelling.first == "'" || spelling.first == "\""
-            if quoted {
-                guard spelling.count >= 2, spelling.last == spelling.first else { throw unsupported }
-            }
-            let key = quoted ? String(spelling.dropFirst().dropLast()) : spelling
-            let value = line[line.index(after: colon)...]
-            guard key.range(of: #"\A[A-Za-z_$][A-Za-z0-9_.-]*\z"#, options: .regularExpression) != nil,
-                  quoted || value.isEmpty || value.first == " " || value.first == "\t" else { throw unsupported }
-            let inserted = keys.insert(key).inserted
-            active = key
-            guard key == "packages" else { continue }
-            guard inserted else { throw unsupported }
-            let list = uncomment(String(value))
-            blockPackages = list.isEmpty
-            if blockPackages { continue }
-            guard list.first == "[", list.last == "]" else { throw unsupported }
-            let items = list.dropFirst().dropLast().trimmingCharacters(in: horizontal)
-            if !items.isEmpty {
-                let content = items.hasSuffix(",") ? items.dropLast() : items[...]
-                let tokens = content.split(separator: ",", maxSplits: declarationLimit, omittingEmptySubsequences: false)
-                guard !tokens.isEmpty, tokens.count <= declarationLimit else { throw unsupported }
-                patterns = try tokens.map { try pattern($0.trimmingCharacters(in: horizontal)) }
-            }
-        }
-        guard active != "packages" || !blockPackages || !patterns.isEmpty else { throw unsupported }
-        // pnpm adds the root itself. Missing packages defaults to root only;
-        // an explicit [] likewise selects no descendants.
-        return (patterns, keys)
-    }
-
-    private static func workspacePatterns(_ patterns: [String], source: String) throws -> [[String]] {
-        guard patterns.count <= declarationLimit else { throw problem("Too many workspace declarations in \(source).") }
-        return try patterns.map { pattern in
-            guard pattern.utf8.count <= tokenLimit else { throw problem("Workspace pattern too long in \(source).") }
-            var parts = pathComponents(pattern, omittingEmpty: false)[...]
-            if parts.first == ".", parts.count > 1 { parts = parts.dropFirst() }
-            guard parts.count <= 16, parts.allSatisfy({ part in
-                part != "." && part != ".." && !part.contains("**") &&
-                part.range(of: #"\A[A-Za-z0-9_.@*-]+\z"#, options: .regularExpression) != nil
-            }) else {
-                throw problem("Unsupported workspace pattern \(String(reflecting: pattern)) in \(source); only relative literals and * within a segment are supported (no exclusions or **).")
-            }
-            return Array(parts)
-        }
-    }
-
-    private static func matches(_ patterns: [String], segments: ArraySlice<String>, source: String) throws -> Bool {
-        try workspacePatterns(patterns, source: source).contains { parts in
-            parts.count == segments.count && zip(parts, segments).allSatisfy { matchesSegment($0, $1) }
-        }
-    }
-
-    private static func matchesSegment(_ pattern: String, _ segment: String) -> Bool {
-        if !pattern.contains("*") { return pattern.utf8.elementsEqual(segment.utf8) }
-        if segment.utf8.first == 0x2E, !pattern.hasPrefix(".") { return false }
-        // A segment wildcard can never cross a slash. Retry only at the last star,
-        // avoiding regex backtracking across a series of repository-controlled stars.
-        let glob = Array(pattern.utf8)
-        let name = Array(segment.utf8)
-        var g = 0
-        var n = 0
-        var star: Int?
-        var consumedByStar = 0
-        while n < name.count {
-            if g < glob.count, glob[g] == 42 {
-                star = g
-                consumedByStar = n
-                g += 1
-            } else if g < glob.count, glob[g] == name[n] {
-                g += 1
-                n += 1
-            } else if let star {
-                consumedByStar += 1
-                n = consumedByStar
-                g = star + 1
-            } else {
-                return false
-            }
-        }
-        return glob[g...].allSatisfy { $0 == 42 }
-    }
-
-}
-
-extension ProjectMetadataReader {
-    private static func dependencyMembers(_ patterns: [[String]], root: Directory) throws -> [String: DependencyFileStamp] {
-        // Charge each enumerated entry once, even when several declarations match.
-        // Keep one stamp pair per member.
-        var remainingEntries = 4096
-        let memberLimit = 256
-        var members: [String: DependencyFileStamp] = [:]
-
-        func walk(_ directory: Directory, _ patterns: [ArraySlice<String>]) throws {
-            guard !patterns.isEmpty else { return }
-            let groups = Dictionary(grouping: patterns, by: { $0.first! })
-            let heads = groups.map { pattern, matches in
-                (pattern: pattern, folded: pattern.lowercased(), suffixes: matches.map { $0.dropFirst() })
-            }
-            let fd = openat(directory.fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard fd >= 0 else { throw problem("Cannot enumerate workspace directory \(directory.path).") }
-            guard let stream = fdopendir(fd) else {
-                close(fd)
-                throw problem("Cannot enumerate workspace directory \(directory.path).")
-            }
-            defer { closedir(stream) }
-            var before = stat()
-            guard fstat(fd, &before) == 0 else { throw problem("Cannot inspect workspace directory \(directory.path).") }
-            while true {
-                errno = 0
-                guard let item = readdir(stream) else {
-                    guard errno == 0 else { throw problem("Cannot enumerate workspace directory \(directory.path).") }
-                    break
-                }
-                remainingEntries -= 1
-                guard remainingEntries >= 0 else { throw problem("Dependency approval reached the 4096-entry workspace limit.") }
-                let length = Int(item.pointee.d_namlen)
-                guard let name = withUnsafeBytes(of: &item.pointee.d_name, { String(bytes: $0.prefix(length), encoding: .utf8) }) else {
-                    throw problem("Unsupported workspace path in \(directory.path).")
-                }
-                if name == "." || name == ".." { continue }
-                // Do not infer a manager's case/normalization rules from this filesystem.
-                let folded = name.precomposedStringWithCanonicalMapping.lowercased()
-                var suffixes: [ArraySlice<String>] = []
-                for head in heads {
-                    if matchesSegment(head.pattern, name) {
-                        suffixes.append(contentsOf: head.suffixes)
-                    } else if matchesSegment(head.folded, folded) {
-                        throw problem("Ambiguous workspace path \(directory.path)/\(name).")
-                    }
-                }
-                guard !suffixes.isEmpty else { continue }
-                let path = directory.path + "/" + name
-                guard let entry = try directory.entry(name, directoryAllowed: true) else {
-                    throw problem("Changed workspace path \(path).")
-                }
-                if entry.st_mode & S_IFMT == S_IFREG { continue }
-                guard name.range(of: #"\A[A-Za-z0-9_.@-]+\z"#, options: .regularExpression) != nil else {
-                    throw problem("Unsupported workspace path \(path).")
-                }
-                let child = try Directory(parent: directory.fd, name: name, path: path)
-                var opened = stat()
-                guard fstat(child.fd, &opened) == 0, opened.st_dev == entry.st_dev, opened.st_ino == entry.st_ino else {
-                    throw problem("Workspace directory changed: \(path).")
-                }
-                if suffixes.contains(where: \.isEmpty), let manifest = try child.entry("package.json") {
-                    guard manifest.st_nlink == 1 else { throw problem("Unsafe hard-linked workspace manifest at \(path).") }
-                    members[path] = .init(opened, identityOnly: true)
-                    members[path + "/package.json"] = .init(manifest)
-                    guard members.count <= 2 * memberLimit else { throw problem("Dependency approval reached the \(memberLimit)-member workspace limit.") }
-                }
-                try walk(child, suffixes.filter { !$0.isEmpty })
-                guard let current = try directory.entry(name, directoryAllowed: true),
-                      current.st_dev == opened.st_dev, current.st_ino == opened.st_ino else {
-                    throw problem("Workspace directory changed: \(path).")
-                }
-            }
-            var after = stat()
-            guard fstat(fd, &after) == 0, DependencyFileStamp(after) == DependencyFileStamp(before) else {
-                throw problem("Workspace directory changed during inspection: \(directory.path).")
-            }
-        }
-
-        try walk(root, patterns.map { $0[...] })
-        return members
-    }
-
-    // These settings can change the lock reviewed, the workspace affected, or
-    // load other tooling before the approved install. Leave ordinary settings
-    // (including dependency build policy) to pnpm, as well as its diagnostics.
-    private static let pnpmInstallOverrides: [(key: String, kebab: String)] = [
-        ("configDependencies", "config-dependencies"),
-        ("lockfileDir", "lockfile-dir"), ("sharedWorkspaceLockfile", "shared-workspace-lockfile"),
-        ("lockfile", "lockfile"), ("packageLock", "package-lock"),
-        ("gitBranchLockfile", "git-branch-lockfile"), ("mergeGitBranchLockfiles", "merge-git-branch-lockfiles"),
-        ("mergeGitBranchLockfilesBranchPattern", "merge-git-branch-lockfiles-branch-pattern"),
-        ("workspacePackagePatterns", "workspace-package-patterns"), ("global", "global"),
-        ("modulesDir", "modules-dir")
-    ]
-
-    private static func rejectPnpmInstallOverrides(_ keys: Set<String>, source: String) throws {
-        if let setting = pnpmInstallOverrides.first(where: { keys.contains($0.key) || keys.contains($0.kebab) }) {
-            throw problem("Cannot review dependency installation with \(setting.key) in \(source).")
-        }
-    }
-
-    /// Bounded install-only policy. Never open a lockfile or .npmrc. Only the
-    /// selected package or a proven, manager-specific root can supply a lock.
-    /// Other workspace declarations may change manager discovery.
-    static func dependencyInputs(_ metadata: ProjectMetadata, tool: ManagedToolchain.Tool) throws -> DependencyInputs {
-        guard let package = metadata.package, metadata.uncertainWorkspace == nil else {
-            throw problem("Cannot establish the dependency install workspace.")
-        }
-        let root = metadata.workspace?.folder ?? package.folder
-        let (paths, _) = try directories(for: metadata.registeredFolder)
-        guard paths.first?.path == package.folder, paths.last?.path == "/", paths.contains(where: { $0.path == root }) else {
-            throw problem("Cannot verify all dependency configuration locations.")
-        }
-        var manifests: [String: Data] = [:]
-        var stamps: [String: DependencyFileStamp] = [:]
-        var locks: [String: DependencyFileStamp] = [:]
-        var members: [String: DependencyFileStamp] = [:]
-        let lockNames = tool == .npm ? ["npm-shrinkwrap.json", "package-lock.json"] : ["pnpm-lock.yaml"]
+        let root = try checkout(in: paths) ?? selected
+        var outside = false
+        var exclusive = false
+        var configuration: [String: Data] = [:]
         for directory in paths {
-            let selected = directory.path == package.folder
-            let isRoot = directory.path == root
-            // Both managers load project .npmrc at their effective root, not
-            // throughout the ancestor chain. User/global config is private.
-            if isRoot, try directory.entry(".npmrc") != nil {
-                throw problem("Dependency installation does not support repository configuration at \(directory.path)/.npmrc.")
-            }
-            // Keep the install safeguards, but don't bind consent to version hints.
-            let stampNames = ["pnpm-workspace.yaml", ".git"] + (selected || isRoot ? [] : ["package.json"])
-            for name in stampNames {
-                if let entry = try directory.entry(name, directoryAllowed: name == ".git") {
-                    // Changes to the contents of a .git directory aren't install inputs.
-                    stamps[directory.path + "/" + name] = .init(entry, identityOnly: name == ".git")
+            let path = directory.path
+            let local = directory === selected
+            let yaml = tool == .pnpm ? try directory.bytes("pnpm-workspace.yaml") : nil
+            let manifest = (local || tool == .npm || yaml != nil) ? try directory.manifest() : nil
+            guard !local || manifest != nil else { throw problem("Missing package.json in the selected folder.") }
+            let workspace = tool == .npm ? manifest?["workspaces"] != nil : yaml != nil
+            if workspace {
+                guard !outside else {
+                    throw problem("An enclosing workspace at \(path) is outside the install folder or checkout. Review it before installing outside Dev Manager.")
                 }
+                // Even a simple pattern can include a symlink into another checkout.
+                exclusive = true
             }
-            let packageJSON = try directory.manifest()
-            if selected && packageJSON == nil { throw problem("Missing project manifest.") }
-            let manifest = packageJSON ?? [:]
-            if (selected || isRoot), var relevant = packageJSON {
-                relevant.removeValue(forKey: "engines")
-                relevant.removeValue(forKey: "packageManager")
-                manifests[directory.path + "/package.json"] = try JSONSerialization.data(withJSONObject: relevant, options: .sortedKeys)
+            if directory === root { outside = true }
+            guard local || workspace else { continue }
+            try checkInstallPaths(directory, tool: tool)
+            if let yaml {
+                let source = path + "/pnpm-workspace.yaml"
+                try checkPnpmConfiguration(yaml, source: source)
+                configuration[source] = yaml
             }
-            if tool == .npm && isRoot && manifest["devEngines"] != nil {
-                throw problem("Dependency installation cannot verify manager configuration in \(directory.path)/package.json.")
-            }
-            if tool == .pnpm && (selected || isRoot) {
-                let source = directory.path + "/package.json"
-                if manifest["configDependencies"] != nil {
-                    try rejectPnpmInstallOverrides(["configDependencies"], source: source)
+            if var manifest {
+                let source = path + "/package.json"
+                if tool == .npm, manifest["devEngines"] != nil {
+                    throw problem("Cannot verify manager configuration in \(source) (devEngines).")
                 }
-                if let settings = manifest["pnpm"] as? [String: Any] {
-                    try rejectPnpmInstallOverrides(Set(settings.keys), source: source + " (pnpm)")
-                }
-            }
-            if let workspaces = manifest["workspaces"] {
-                guard isRoot, tool == .npm, let patterns = workspaces as? [String] else {
-                    throw problem("Cannot verify npm workspace effects at \(directory.path).")
-                }
-                members = try dependencyMembers(workspacePatterns(patterns, source: directory.path + "/package.json"), root: directory)
-            } else if isRoot && !selected && tool == .npm {
-                throw problem("No proven npm workspace root.")
-            }
-            if let yaml = try directory.bytes("pnpm-workspace.yaml") {
-                guard isRoot, tool == .pnpm else { throw problem("Cannot verify pnpm workspace effects at \(directory.path).") }
-                let source = directory.path + "/pnpm-workspace.yaml"
-                let workspace = try pnpmWorkspace(yaml, source: source)
-                try rejectPnpmInstallOverrides(workspace.keys, source: source)
-                members = try dependencyMembers(workspacePatterns(workspace.patterns, source: source), root: directory)
-            } else if isRoot && !selected && tool == .pnpm {
-                throw problem("No proven pnpm workspace root.")
-            }
-            // Do not even inspect locks at unrelated ancestors.
-            if selected || isRoot {
-                for name in lockNames {
-                    guard let entry = try directory.entry(name) else { continue }
-                    guard isRoot, entry.st_nlink == 1 else {
-                        throw problem("Ambiguous or unsafe dependency lockfile at \(directory.path)/\(name).")
+                if tool == .pnpm {
+                    let settings = manifest["pnpm"] as? [String: Any] ?? [:]
+                    if manifest["configDependencies"] != nil || settings.keys.contains(where: isPnpmOverride) {
+                        throw problem("Cannot review dependency installation with a path or startup override in \(source).")
                     }
-                    locks[directory.path + "/" + name] = .init(entry)
                 }
+                // Keep reviewed lifecycle scripts and configuration fresh, not tool hints.
+                manifest.removeValue(forKey: "engines")
+                manifest.removeValue(forKey: "packageManager")
+                configuration[source] = try JSONSerialization.data(withJSONObject: manifest, options: .sortedKeys)
             }
         }
-        // The selected package may also appear in the member inventory.
-        for path in manifests.keys { members.removeValue(forKey: path) }
-        return .init(root: root, manifests: manifests, stamps: stamps, members: members, locks: locks, lockfile: lockNames.map { root + "/" + $0 }.first { locks[$0] != nil })
+        let scope = try WorkspaceScope(folder: folder, reservationRoot: root.path, exclusive: exclusive)
+        return .init(scope: scope, configuration: configuration)
+    }
+
+    private static func checkInstallPaths(_ directory: Directory, tool: ManagedToolchain.Tool) throws {
+        if try directory.entry(".npmrc") != nil {
+            throw problem("Dependency installation does not support project configuration at \(directory.path)/.npmrc.")
+        }
+        if let modules = try directory.entry("node_modules", directoryAllowed: true),
+           modules.st_mode & S_IFMT != S_IFDIR {
+            throw problem("Expected a normal directory at \(directory.path)/node_modules.")
+        }
+        // Reject aliases without reading, selecting or recording a lockfile.
+        let names = tool == .npm ? ["npm-shrinkwrap.json", "package-lock.json"] : ["pnpm-lock.yaml"]
+        for name in names {
+            if let info = try directory.entry(name), info.st_nlink != 1 {
+                throw problem("Unsafe hard-linked file at \(directory.path)/\(name).")
+            }
+        }
+    }
+
+    private static func isPnpmOverride(_ token: String) -> Bool {
+        switch token.lowercased().replacingOccurrences(of: "-", with: "") {
+        case "configdependencies", "lockfiledir", "modulesdir", "virtualstoredir", "storedir",
+             "global", "globaldir", "globalbindir": true
+        default: false
+        }
+    }
+
+    // A conservative safety screen, not a YAML parser. Don't interpret patterns,
+    // aliases, build settings or lockfile policy. Escapes can disguise a setting.
+    private static func checkPnpmConfiguration(_ data: Data, source: String) throws {
+        guard let text = String(data: data, encoding: .utf8), !text.contains("\0"), !text.contains("\\") else {
+            throw problem("Cannot check escaped or non-UTF-8 settings in \(source) before installation.")
+        }
+        for word in text.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "-" }) {
+            if isPnpmOverride(String(word)) {
+                throw problem("Cannot review dependency installation with \(word) in \(source).")
+            }
+        }
     }
 }
 
 nonisolated struct DependencyInputs: Equatable, Sendable {
-    let root: String
-    let manifests: [String: Data]
-    let stamps: [String: DependencyFileStamp]
-    let members: [String: DependencyFileStamp]
-    var locks: [String: DependencyFileStamp]
-    var lockfile: String?
-}
-
-/// Cheap identity + change stamp, not a lockfile parser or adversarial filesystem snapshot.
-nonisolated struct DependencyFileStamp: Equatable, Sendable {
-    let identity: WorkspaceScope.Directory.Identity
-    let size: Int64
-    let times: [Int]
-
-    init(_ info: stat, identityOnly: Bool = false) {
-        identity = .init(device: info.st_dev, inode: info.st_ino)
-        size = identityOnly ? 0 : info.st_size
-        times = identityOnly ? [] : [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
-                                     info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
-    }
-
-    static func executables(_ selection: ManagedToolchain.Selection) throws -> [Self] {
-        try [selection.nodeExecutable, selection.managerEntry].map { path in
-            var info = stat()
-            guard path.path.hasPrefix("/"), lstat(path.path, &info) == 0,
-                  info.st_mode & S_IFMT == S_IFREG, access(path.path, X_OK) == 0 else { throw ManagedStoreError.stale }
-            return Self(info)
-        }
-    }
+    let scope: WorkspaceScope
+    let configuration: [String: Data]
 }

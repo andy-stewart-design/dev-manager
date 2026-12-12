@@ -54,13 +54,9 @@ actor ManagedToolchain {
         let arguments: [String]
 
         var outputCommand: String {
-            let npm = selection.manager.tool == .npm
-            // Show the package operation and lockfile policy, not private tool paths
-            // or the app's internal package-manager startup controls.
-            let summary = npm ? Array(arguments.dropFirst()) : arguments.filter {
-                $0 == "install" || $0 == "--frozen-lockfile" || $0 == "--no-frozen-lockfile"
-            }
-            return ([selection.manager.tool.rawValue] + summary).joined(separator: " ")
+            let manager = selection.manager.tool
+            let flags = manager == .npm ? arguments.dropFirst() : arguments[...]
+            return ([manager.rawValue] + flags).joined(separator: " ")
         }
 
         fileprivate init(selection: Selection, executable: URL, arguments: [String]) {
@@ -70,15 +66,14 @@ actor ManagedToolchain {
         }
     }
 
-    nonisolated static func dependencyInstallCommand(for selection: Selection, locked: Bool) throws -> DependencyInstallCommand {
+    nonisolated static func dependencyInstallCommand(for selection: Selection) throws -> DependencyInstallCommand {
         let pin = selection.manager
         switch pin.tool {
         case .npm:
             return .init(selection: selection, executable: selection.nodeExecutable,
-                         arguments: [selection.managerEntry.path, locked ? "ci" : "install"])
+                         arguments: [selection.managerEntry.path, "install"])
         case .pnpm:
-            var arguments = ["install", "--pm-on-fail=ignore", "--no-runtime", "--ignore-pnpmfile",
-                             locked ? "--frozen-lockfile" : "--no-frozen-lockfile"]
+            var arguments = ["install", "--pm-on-fail=ignore", "--no-runtime", "--ignore-pnpmfile"]
             // v11 has a generic config override. v12 startup must see no
             // config dependencies; dependency review rejects that setting.
             switch pin.majorVersion {

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// The folder and workspace observed together, before or after registration.
@@ -65,5 +66,28 @@ final class VerifiedProject {
         self.snapshot = snapshot
         self.pairing = pairing
         self.script = script
+    }
+}
+
+/// Recheck both selected entry points across asynchronous preparation.
+nonisolated struct ExecutableStamp: Equatable, Sendable {
+    let identity: WorkspaceScope.Directory.Identity
+    let size: Int64
+    let times: [Int]
+
+    private init(_ info: stat) {
+        identity = .init(device: info.st_dev, inode: info.st_ino)
+        size = info.st_size
+        times = [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec,
+                 info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
+    }
+
+    static func capture(_ selection: ManagedToolchain.Selection) throws -> [Self] {
+        try [selection.nodeExecutable, selection.managerEntry].map { path in
+            var info = stat()
+            guard path.path.hasPrefix("/"), lstat(path.path, &info) == 0,
+                  info.st_mode & S_IFMT == S_IFREG, access(path.path, X_OK) == 0 else { throw ManagedStoreError.stale }
+            return Self(info)
+        }
     }
 }

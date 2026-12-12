@@ -284,45 +284,42 @@ struct ManagedToolchainTests {
         }
         for manager in managers {
             let selection = try await store.preflight(node: node, manager: manager)
-            for locked in [true, false] {
-                let command = try ManagedToolchain.dependencyInstallCommand(for: selection, locked: locked)
-                let count = await fixture.calls.count
-                let install = try await store.prepareDependencyInstall(command, registeredFolder: folder, target: target)
-                defer { try? install.prepared.removeLaunchDirectory() }
-                let invocation = install.prepared.invocation
-                let env = invocation.environment
-                #expect(invocation.arguments == command.arguments)
-                #expect(invocation.executable == command.executable)
-                #expect(invocation.folder == folder)
-                #expect(env["npm_config_offline"] == "false")
-                let bin = try #require(install.prepared.launchDirectory).appendingPathComponent("bin/node")
-                #expect(try FileManager.default.destinationOfSymbolicLink(atPath: bin.path) == selection.nodeExecutable.path)
-                if selection.manager.tool == .npm {
-                    #expect(command.arguments == [selection.managerEntry.path, locked ? "ci" : "install"])
-                    #expect(command.executable == selection.nodeExecutable)
-                } else {
-                    let expected = ["install", "--pm-on-fail=ignore", "--no-runtime", "--ignore-pnpmfile",
-                                    locked ? "--frozen-lockfile" : "--no-frozen-lockfile"]
-                    #expect(command.arguments == expected + (selection.manager.version.hasPrefix("11.") ? ["--config.config-dependencies=false"] : []))
-                    #expect(command.executable == selection.managerEntry)
-                    #expect(env["pnpm_config_offline"] == "false")
-                    #expect(env["pnpm_config_runtime_on_fail"] == "ignore")
-                    #expect(env["pnpm_config_pm_on_fail"] == "ignore")
-                    #expect(env["pnpm_config_script_shell"] == env["npm_config_script_shell"])
-                }
-                let probes = await fixture.calls.dropFirst(count)
-                #expect(probes.allSatisfy { $0.folder != folder })
-                let wrappedProbe = try #require(probes.first { $0.environment["npm_config_script_shell"] != nil })
-                #expect(wrappedProbe.arguments.last == "--version")
-                #expect(wrappedProbe.environment["npm_config_offline"] == "true")
-                #expect(probes.allSatisfy { $0.environment["MISE_OFFLINE"] == "1" })
+            let command = try ManagedToolchain.dependencyInstallCommand(for: selection)
+            let count = await fixture.calls.count
+            let install = try await store.prepareDependencyInstall(command, registeredFolder: folder, target: target)
+            defer { try? install.prepared.removeLaunchDirectory() }
+            let invocation = install.prepared.invocation
+            let env = invocation.environment
+            #expect(invocation.arguments == command.arguments)
+            #expect(invocation.executable == command.executable)
+            #expect(invocation.folder == folder)
+            #expect(env["npm_config_offline"] == "false")
+            let bin = try #require(install.prepared.launchDirectory).appendingPathComponent("bin/node")
+            #expect(try FileManager.default.destinationOfSymbolicLink(atPath: bin.path) == selection.nodeExecutable.path)
+            if selection.manager.tool == .npm {
+                #expect(command.arguments == [selection.managerEntry.path, "install"])
+                #expect(command.executable == selection.nodeExecutable)
+            } else {
+                let expected = ["install", "--pm-on-fail=ignore", "--no-runtime", "--ignore-pnpmfile"]
+                #expect(command.arguments == expected + (selection.manager.version.hasPrefix("11.") ? ["--config.config-dependencies=false"] : []))
+                #expect(command.executable == selection.managerEntry)
+                #expect(env["pnpm_config_offline"] == "false")
+                #expect(env["pnpm_config_runtime_on_fail"] == "ignore")
+                #expect(env["pnpm_config_pm_on_fail"] == "ignore")
+                #expect(env["pnpm_config_script_shell"] == env["npm_config_script_shell"])
             }
+            let probes = await fixture.calls.dropFirst(count)
+            #expect(probes.allSatisfy { $0.folder != folder })
+            let wrappedProbe = try #require(probes.first { $0.environment["npm_config_script_shell"] != nil })
+            #expect(wrappedProbe.arguments.last == "--version")
+            #expect(wrappedProbe.environment["npm_config_offline"] == "true")
+            #expect(probes.allSatisfy { $0.environment["MISE_OFFLINE"] == "1" })
         }
         let selected = try await store.preflight(node: node)
         let unknown = ManagedToolchain.Selection(node: selected.node, nodeExecutable: selected.nodeExecutable,
             manager: try #require(Pin(tool: .pnpm, version: "13.0.0")), managerEntry: selected.managerEntry, bundledNpm: false)
-        #expect(throws: Attention.self) { try ManagedToolchain.dependencyInstallCommand(for: unknown, locked: false) }
-        let command = try ManagedToolchain.dependencyInstallCommand(for: selected, locked: true)
+        #expect(throws: Attention.self) { try ManagedToolchain.dependencyInstallCommand(for: unknown) }
+        let command = try ManagedToolchain.dependencyInstallCommand(for: selected)
         await fixture.overrideVersion(for: selected.managerEntry.path, to: "11.0.3")
         await #expect(throws: ManagedStoreError.stale) {
             try await store.prepareDependencyInstall(command, registeredFolder: folder, target: target)

@@ -139,7 +139,7 @@ struct ProjectOperationLifecycleTests {
         #expect(launches.isEmpty)
         #expect(displayed.command.selection == pairing)
         #expect(displayed.folder == project.folderURL)
-        #expect(displayed.lifecycleWarning.contains("lifecycle scripts"))
+        #expect(!displayed.scope.exclusive)
         h.workflow.confirmDependencyInstall(projectID: project.id, approvalID: displayed.id)
         h.workflow.confirmDependencyInstall(projectID: project.id, approvalID: displayed.id)
         try await until { if case .succeeded = h.workflow.dependencyStates[project.id]?.phase { true } else { false } }
@@ -151,7 +151,7 @@ struct ProjectOperationLifecycleTests {
         let installed = output.entries
         #expect(installed.filter { $0.stream == nil }.map(\.text) == ["[RUN] npm run dev\n", "[INSTALL] npm install\n"])
         #expect(installed.filter { $0.text == "verified-run\n" }.count == 1)
-        #expect(installed.last?.text == displayed.effectRoot + "\n")
+        #expect(installed.last?.text == NSString.path(withComponents: displayed.scope.target.path) + "\n")
         _ = try await h.until(project.id, .ready)
         _ = try #require(h.workflow.start(projectID: project.id))
         try await h.waitForRunToFinish(project.id)
@@ -189,11 +189,12 @@ struct ProjectOperationLifecycleTests {
         #expect(reopen().lastDependencyInstall(projectID: project.id) == record)
 
         let stale = try await review(project, in: h)
-        try Data().write(to: project.folderURL.appendingPathComponent("package-lock.json"))
+        try Data().write(to: project.folderURL.appendingPathComponent(".npmrc"))
         h.workflow.confirmDependencyInstall(projectID: project.id, approvalID: stale.id)
         _ = try await h.until(project.id, .ready)
         #expect(launches.count == 1)
         #expect(reopen().lastDependencyInstall(projectID: project.id) == record)
+        try FileManager.default.removeItem(at: project.folderURL.appendingPathComponent(".npmrc"))
 
         // The fake provider still reports the expected versions, but the finite
         // runner cannot spawn an executable with a nonexistent interpreter.
@@ -210,7 +211,8 @@ struct ProjectOperationLifecycleTests {
         #expect(reopen().lastDependencyInstall(projectID: project.id) == nil)
     }
 
-    @Test func aliasConflictsInBothDirectionsAndPendingCancelNeverDispatches() async throws {
+    @Test(arguments: [false, true])
+    func aliasConflictsInBothDirectionsAndPendingCancelNeverDispatches(exclusive: Bool) async throws {
         let active = Gate()
         var launches = 0
         let h = try await Harness(dependencyBackend: { projects, store in
@@ -227,7 +229,8 @@ struct ProjectOperationLifecycleTests {
         defer { active.open(); h.fixture.remove() }
         _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm)) // Initialize the fake store context.
         try await h.fixture.addInstalled(node)
-        let root = try h.folder("workspace", extra: ",\"workspaces\":[\"app\",\"peer\"]")
+        let root = try h.folder("workspace", extra: exclusive ? ",\"workspaces\":[\"**\",\"!internal\"]" : "")
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(".git"), withIntermediateDirectories: false)
         let target = root.appendingPathComponent("app")
         let peer = root.appendingPathComponent("peer")
         for path in [target, peer] {
@@ -242,6 +245,7 @@ struct ProjectOperationLifecycleTests {
         let peerPairing = try #require(try await ready(peerProject, in: h).summary?.pairing)
         try Data("#!/bin/sh\nexec /bin/sleep 20\n".utf8).write(to: peerPairing.nodeExecutable)
         let displayed = try await review(guided, in: h)
+        #expect(displayed.scope.exclusive == exclusive)
         _ = try #require(h.workflow.start(projectID: peerProject.id)) // owns scope before its launch task executes
         h.workflow.confirmDependencyInstall(projectID: guided.id, approvalID: displayed.id)
         guard case .failed(let conflict) = h.workflow.dependencyStates[guided.id]?.phase else {
@@ -277,20 +281,14 @@ struct ProjectOperationLifecycleTests {
         #expect(liveOutput.entries.contains { $0.text == "active install" })
         #expect(liveOutput.entries.first { $0.stream == .stderr }?.text.utf8.count == 64 * 1024)
         liveOutput.clear()
-        let ambiguousRoot = try h.folder("ambiguous")
-        let ambiguousFolder = ambiguousRoot.appendingPathComponent("member")
-        try FileManager.default.createDirectory(at: ambiguousFolder, withIntermediateDirectories: false)
-        try Data(#"{"scripts":{"dev":"false"}}"#.utf8).write(to: ambiguousFolder.appendingPathComponent("package.json"))
-        let ambiguous = try h.projects.addProject(folderURL: ambiguousFolder, guidedScript: "dev", selection: testVersions())
-        _ = try await ready(ambiguous, in: h)
-        try Data(#"{"workspaces":{}}"#.utf8).write(to: ambiguousRoot.appendingPathComponent("package.json"))
-        // Unsupported membership outside the claimed tree is not a launch requirement.
-        #expect(ProjectMetadataReader.inspect(ambiguousFolder, forInstall: true).uncertainWorkspace != nil)
-        _ = try #require(h.workflow.start(projectID: ambiguous.id))
-        try await h.waitForRunToFinish(ambiguous.id)
-        _ = try #require(h.workflow.start(projectID: unrelated.id))
-        try await h.waitForRunToFinish(unrelated.id)
-        #expect(h.runner.output.buffer(for: unrelated.id).entries.contains { $0.text == "unrelated-run\n" })
+        if exclusive {
+            #expect(h.workflow.start(projectID: unrelated.id) == nil)
+            #expect(!h.workflow.canReviewDependencies(projectID: unrelated.id))
+        } else {
+            _ = try #require(h.workflow.start(projectID: unrelated.id))
+            try await h.waitForRunToFinish(unrelated.id)
+            #expect(h.runner.output.buffer(for: unrelated.id).entries.contains { $0.text == "unrelated-run\n" })
+        }
         #expect(liveOutput.isEmpty)
         h.workflow.cancelDependencyInstall(projectID: guided.id)
         active.open()
@@ -323,12 +321,13 @@ struct ProjectOperationLifecycleTests {
         let project = try await h.add("changing")
         _ = try await ready(project, in: h)
         let stale = try await review(project, in: h)
-        let lock = project.folderURL.appendingPathComponent("package-lock.json")
-        try Data("lock added after review".utf8).write(to: lock)
+        try Data(#"{"scripts":{"dev":"touch marker"},"workspaces":["apps/**"]}"#.utf8)
+            .write(to: project.folderURL.appendingPathComponent("package.json"))
         h.workflow.confirmDependencyInstall(projectID: project.id, approvalID: stale.id)
         #expect(entries(in: h.journal)?.isEmpty == true)
         _ = try await h.until(project.id, .ready)
         let current = try await review(project, in: h)
+        #expect(current.scope.exclusive && !stale.scope.exclusive)
         h.workflow.confirmDependencyInstall(projectID: project.id, approvalID: current.id)
         try await gate.wait()
         try Data(#"{"scripts":{"other":"false"}}"#.utf8).write(to: project.folderURL.appendingPathComponent("package.json"))

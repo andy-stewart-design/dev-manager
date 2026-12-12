@@ -37,7 +37,13 @@ final class WorkspaceOperations: ObservableObject {
         }
     }
 
-    func canClaim(projectID: UUID) -> Bool { active[projectID] == nil && permitsWork(projectID) }
+    var hasExclusiveInstall: Bool { leases.hasExclusiveClaim }
+
+    func canClaim(projectID: UUID, scope: WorkspaceScope? = nil) -> Bool {
+        guard active[projectID] == nil, permitsWork(projectID) else { return false }
+        if let scope { return !leases.conflicts(with: scope) }
+        return !hasExclusiveInstall
+    }
 
     /// Setup and install ownership comes from claims, not from UI progress.
     /// Live runs are joined separately by the process supervisor on Quit.

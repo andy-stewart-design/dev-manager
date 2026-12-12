@@ -62,6 +62,10 @@ struct ProjectDetailView: View {
     private var executionSection: some View {
         let state = runner.state(for: project.id)
         Section("Run") {
+            if runner.workspaces.hasExclusiveInstall && !runner.workspaces.hasDependencyOwnership(projectID: project.id) {
+                Label("Another project is installing dependencies. Start and setup will be available after cleanup.",
+                      systemImage: "lock")
+            }
             if let verified = workflow.states[project.id]?.readyProject, !verified.scriptAvailable {
                 HStack {
                     Label("The script “\(verified.script)” is unavailable. Choose a script in Settings.",

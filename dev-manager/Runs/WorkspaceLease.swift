@@ -38,12 +38,40 @@ nonisolated struct WorkspaceScope: Codable, Equatable, Sendable {
     let target: Directory
     let workspace: Directory?
 
+    // Older journals and ordinary run/setup scopes have no install reservation.
+    private enum Reservation: String, Codable { case local, exclusive }
+    private let reservation: Reservation?
+    var exclusive: Bool { reservation == .exclusive }
+
+    init(folder: URL, reservationRoot: String, exclusive: Bool) throws {
+        guard reservationRoot.hasPrefix("/"), !reservationRoot.contains("\0") else {
+            throw WorkspaceLeaseError.changed
+        }
+        registeredPath = folder.path
+        target = try Directory(folder)
+        workspace = try Directory(URL(fileURLWithPath: reservationRoot, isDirectory: true))
+        reservation = exclusive ? .exclusive : .local
+    }
+
     init(folder: URL, metadata: ProjectMetadata) throws {
         registeredPath = folder.path
         target = try Directory(folder)
-        workspace = try (metadata.uncertainWorkspace ?? metadata.reservationRoot ?? metadata.workspace?.folder).map {
+        workspace = try (metadata.uncertainWorkspace ?? metadata.reservationRoot).map {
             try Directory(URL(fileURLWithPath: $0, isDirectory: true))
         }
+        reservation = nil
+    }
+
+    private init(refreshingTarget folder: URL, scope: Self) throws {
+        registeredPath = scope.registeredPath
+        target = try Directory(folder)
+        workspace = scope.workspace
+        reservation = scope.reservation
+    }
+
+    fileprivate func refreshed(at folder: URL) throws -> Self {
+        if reservation != nil { return try Self(refreshingTarget: folder, scope: self) }
+        return try Self(folder: folder, metadata: ProjectMetadataReader.inspect(folder))
     }
 
     var hasPhysicalIdentity: Bool {
@@ -51,10 +79,11 @@ nonisolated struct WorkspaceScope: Codable, Equatable, Sendable {
             guard directory.path.first == "/", directory.path.count == directory.ancestry.count else { return false }
             return directory.path.dropFirst().allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") }
         }
-        return registeredPath.hasPrefix("/") && valid(target) && (workspace.map(valid) ?? true)
+        return registeredPath.hasPrefix("/") && valid(target) && (workspace.map(valid) ?? (reservation == nil))
     }
 
     func overlaps(_ other: Self) -> Bool {
+        if exclusive || other.exclusive { return true }
         let lhs = URL(fileURLWithPath: registeredPath).pathComponents
         let rhs = URL(fileURLWithPath: other.registeredPath).pathComponents
         return lhs.starts(with: rhs) || rhs.starts(with: lhs) || [target, workspace].compactMap { $0 }.contains { dir in
@@ -79,6 +108,13 @@ nonisolated enum WorkspaceLeaseError: LocalizedError {
 final class WorkspaceLeaseRegistry {
     private var claims: [UUID: WorkspaceScope] = [:]
 
+    var hasExclusiveClaim: Bool { claims.values.contains(where: \.exclusive) }
+
+    // Advisory UI check; acquisition also checks the current alias targets.
+    func conflicts(with scope: WorkspaceScope) -> Bool {
+        claims.values.contains { $0.overlaps(scope) }
+    }
+
     func acquire(_ scope: WorkspaceScope, owner: UUID) throws {
         guard claims[owner] == nil else { throw WorkspaceLeaseError.conflict }
         try check(scope, owner: owner)
@@ -90,7 +126,7 @@ final class WorkspaceLeaseRegistry {
             let folder = URL(fileURLWithPath: held.registeredPath, isDirectory: true)
             guard !held.overlaps(scope) else { throw WorkspaceLeaseError.conflict }
             if registrationIsMissing(folder) { continue }
-            guard let current = try? WorkspaceScope(folder: folder, metadata: ProjectMetadataReader.inspect(folder)),
+            guard let current = try? held.refreshed(at: folder),
                   !current.overlaps(scope) else { throw WorkspaceLeaseError.conflict }
         }
     }

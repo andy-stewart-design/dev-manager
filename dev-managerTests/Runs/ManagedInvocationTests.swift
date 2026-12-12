@@ -51,7 +51,7 @@ struct ManagedInvocationTests {
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: entry.path)
             let selection = ManagedToolchain.Selection(node: node, nodeExecutable: URL(fileURLWithPath: "/bin/sh"),
                                                        manager: manager, managerEntry: entry, bundledNpm: false)
-            let install = try ManagedToolchain.dependencyInstallCommand(for: selection, locked: true)
+            let install = try ManagedToolchain.dependencyInstallCommand(for: selection)
             for workload in [ManagedExecutionEnvironment.Workload.script("dev"), .install(install)] {
                 let launch = try ManagedExecutionEnvironment(selection: selection, workload: workload, folder: folder,
                                                               context: (folder, [:]))

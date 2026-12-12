@@ -89,39 +89,35 @@ struct DependencyInstallReviewView: View {
         let manager = command.selection.manager
         return VStack(alignment: .leading, spacing: 12) {
             Text("Install dependencies").font(.title2)
-            Text("\(projectName) · \(manager.tool.rawValue) \(manager.version)")
+            Text("\(projectName) · Node \(command.selection.node.version) · \(manager.tool.rawValue) \(manager.version)")
                 .foregroundStyle(.secondary)
-            Label("Install scripts may run", systemImage: "exclamationmark.triangle")
-            if disclosure.affectsWorkspace {
-                Text("This install may change shared dependencies and lockfiles for other packages in the workspace.")
+            reviewValue("Command", command.outputCommand)
+            reviewValue("Working folder", disclosure.folder.path)
+            if disclosure.scope.exclusive {
+                Label("Reserves all projects in Dev Manager", systemImage: "lock.fill")
+                Text("This workspace may reach other folders. No other project can start, set up tools or install dependencies until cleanup finishes.")
+            } else if let root = disclosure.scope.workspace {
+                reviewValue("Reserved in Dev Manager", NSString.path(withComponents: root.path))
             }
+            Text("This may update lockfiles and shared dependencies. Project and dependency scripts can run with your permissions. Cancelling won’t undo changes.")
+                .fixedSize(horizontal: false, vertical: true)
             DisclosureGroup("Details", isExpanded: $showsDetails) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         reviewValue("Command", ([command.executable.path] + command.arguments).map(shellArgument).joined(separator: " "))
-                        reviewValue("Verified tools", "Node \(command.selection.node.version) · \(manager.tool.rawValue) \(manager.version)")
                         if manager.tool == .pnpm {
                             reviewValue("Node executable", command.selection.nodeExecutable.path)
                         }
-                        let sameFolder = disclosure.workingFolderIsEffectRoot
-                        reviewValue(sameFolder ? "Working folder and install root" : "Working folder", disclosure.folder.path)
-                        if !sameFolder {
-                            reviewValue("Workspace or package root", disclosure.effectRoot)
-                        }
-                        if let lockfile = disclosure.lockfile {
-                            reviewValue("Lockfile", lockfile)
-                        }
-                        Text(disclosure.lifecycleWarning)
-                            .textSelection(.enabled)
+                        Text("The reservation prevents conflicting operations in Dev Manager. It does not restrict where scripts or tools can write.")
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 6)
                 }
-                .frame(maxHeight: 300)
+                .frame(maxHeight: 150)
             }
             if !canConfirm {
-                Text("Stop the project or wait for cleanup before installing.")
+                Text(disclosure.scope.exclusive ? "Stop other projects or wait for their operations to finish first." : "Stop conflicting projects or wait for cleanup before installing.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Divider()
