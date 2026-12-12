@@ -123,9 +123,8 @@ struct ProjectWorkflowTests {
         h.workflow.refresh(projectID: project.id)
         _ = try await h.until(project.id, .missing)
 
-        _ = try #require(h.runner.start(project: project))
-        try await h.waitForRunToFinish(project.id)
-        #expect(h.runner.state(for: project.id)?.phase == .failed)
+        #expect(h.workflow.start(projectID: project.id) == nil)
+        #expect(h.runner.state(for: project.id) == nil)
         #expect(await h.installs().isEmpty)
 
         let approval = try await h.review(project)
@@ -142,7 +141,7 @@ struct ProjectWorkflowTests {
             /bin/pwd -P
 
             """.utf8).write(to: node)
-        _ = try #require(h.runner.start(project: project))
+        _ = try #require(h.workflow.start(projectID: project.id))
         try await h.waitForRunToFinish(project.id)
         let output = h.runner.output.buffer(for: project.id).entries.map(\.text).joined()
         #expect(output.contains("guided-fixture-ok"))
@@ -277,9 +276,8 @@ struct ProjectWorkflowTests {
         await h.fixture.setLatest("24.10.0")
         let folder = try h.folder("lts", selector: nil)
         let project = try h.workflow.save(await h.workflow.previewAdd(folder: folder), guidedScript: "dev")
-        _ = try #require(h.runner.start(project: project))
-        try await h.waitForRunToFinish(project.id)
-        #expect(h.runner.state(for: project.id)?.message?.contains("Set up requirements") == true)
+        #expect(h.workflow.start(projectID: project.id) == nil)
+        #expect(h.runner.state(for: project.id) == nil)
         #expect(await h.fixture.calls.isEmpty)
         let review = try await h.review(project)
         #expect(await h.fixture.cliCalls.filter { ["latest", "ls-remote"].contains($0[0]) } == [["latest", "core:node@lts"]])
@@ -511,12 +509,12 @@ struct ProjectWorkflowTests {
         #expect(!h.runner.canRemove(projectID: second.id))
         #expect(!h.workflow.canChangeProject(projectID: second.id))
         #expect(throws: (any Error).self) { try h.workflow.removeProject(second) }
-        #expect(h.runner.start(project: second) == nil)
+        #expect(h.workflow.start(projectID: second.id) == nil)
         h.workflow.cancel(projectID: second.id)
         _ = try await h.until(second.id, .cancelled)
         #expect(h.runner.canRemove(projectID: second.id))
         #expect(h.workflow.canChangeProject(projectID: second.id))
-        _ = try #require(h.runner.start(project: local, preferredPairing: pairing))
+        _ = try #require(h.workflow.start(projectID: local.id))
         try await h.waitForRunToFinish(local.id)
         #expect(FileManager.default.fileExists(atPath: local.folderURL.appendingPathComponent("marker").path))
         #expect(h.workflow.ownedProjectIDs.contains(first.id))
@@ -646,7 +644,7 @@ struct ProjectWorkflowTests {
                 #expect(snapshot.selections.isEmpty)
             }
             let before = await h.fixture.calls.count
-            _ = try #require(h.runner.start(project: project))
+            _ = try #require(h.workflow.start(projectID: project.id))
             try await h.waitForRunToFinish(project.id)
             let logs = h.runner.output.buffer(for: project.id).entries.map(\.text).joined()
             #expect(logs.contains("retained-pnpm"))
@@ -685,7 +683,7 @@ struct ProjectWorkflowTests {
             self.store = store
             journal = RunJournal(url: fixture.base.appendingPathComponent("runs.json"))
             runner = ProjectRunner(journal: journal,
-                                   prepareGuided: { try await store.prepareGuided($0, script: $1, preferredPairing: $2, preferredVersions: $3) },
+                                   prepareGuided: { try await store.prepareGuided($0) },
                                    currentProject: { projects.currentProjectForLaunch($0) })
             workflow = ProjectWorkflow(projects: projects, runner: runner, store: store, dependencyInstall: dependencyBackend?(projects, store))
             await runner.recoverStaleRuns()

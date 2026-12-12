@@ -238,7 +238,12 @@ struct ManagedToolchainTests {
             #expect(selection.manager == pin)
             #expect(selection.nodeExecutable == bundled.nodeExecutable)
             #expect(!selection.bundledNpm)
-            _ = try await reopened.runVerificationFixture(node: node, manager: .exact(pin), registeredFolder: project, script: "dev:fixture", timeout: 3)
+            let before = await fixture.calls.count
+            await #expect(throws: Attention.self) {
+                try await reopened.runVerificationFixture(selection, registeredFolder: project, script: "--recursive", timeout: 3)
+            }
+            #expect(await fixture.calls.count == before)
+            _ = try await reopened.runVerificationFixture(selection, registeredFolder: project, script: "dev:fixture", timeout: 3)
             let call = try #require(await fixture.calls.last)
             #expect(call.folder.path == project.path)
             #expect(Array(call.arguments.suffix(3)) == [pin == npm ? "run-script" : "run", "--", "dev:fixture"])
@@ -281,11 +286,6 @@ struct ManagedToolchainTests {
         let unknown = Pin(tool: .pnpm, version: "13.0.0")!
         await #expect(throws: Attention.self) { try await reopened.preflight(node: node, manager: .exact(unknown)) }
         await #expect(throws: Attention.self) { try await reopened.installAfterApproval(.init(pin: unknown, node: node)) }
-        for pin in [pnpm11, pnpm12] {
-            await #expect(throws: Attention.self) {
-                try await reopened.runVerificationFixture(node: node, manager: .exact(pin), registeredFolder: project, script: "--recursive", timeout: 3)
-            }
-        }
         #expect(await fixture.calls.count == calls)
 
         let last = try #require(await fixture.calls.last)
@@ -323,7 +323,7 @@ struct ManagedToolchainTests {
             for locked in [true, false] {
                 let command = try ManagedToolchain.dependencyInstallCommand(for: selection, locked: locked)
                 let count = await fixture.calls.count
-                let install = try await store.prepareDependencyInstall(command, manager: manager, registeredFolder: folder, target: target)
+                let install = try await store.prepareDependencyInstall(command, registeredFolder: folder, target: target)
                 defer { try? install.prepared.removeLaunchDirectory() }
                 let invocation = install.prepared.invocation
                 let env = invocation.environment
@@ -361,7 +361,7 @@ struct ManagedToolchainTests {
         let command = try ManagedToolchain.dependencyInstallCommand(for: selected, locked: true)
         await fixture.overrideVersion(for: selected.managerEntry.path, to: "11.0.3")
         await #expect(throws: ManagedStoreError.stale) {
-            try await store.prepareDependencyInstall(command, manager: .bundledNpm, registeredFolder: folder, target: target)
+            try await store.prepareDependencyInstall(command, registeredFolder: folder, target: target)
         }
         #expect(await fixture.cliCalls.dropFirst(setupCalls).allSatisfy { $0.first != "install" })
     }

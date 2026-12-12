@@ -3,6 +3,14 @@ import Testing
 @testable import dev_manager
 
 @MainActor
+func verifiedRunFixture(_ project: Project) throws -> VerifiedProject {
+    let pairing = ManagedToolchain.Selection(node: .init(tool: .node, version: "24.2.0")!,
+        nodeExecutable: URL(fileURLWithPath: "/fixture/node"), manager: .init(tool: .npm, version: "11.0.0")!,
+        managerEntry: URL(fileURLWithPath: "/fixture/npm"), bundledNpm: true)
+    return try VerifiedProject(snapshot: ProjectSnapshot(project), pairing: pairing)
+}
+
+@MainActor
 @Suite(.serialized)
 struct GuidedRunTests {
     @Test func streamsLiteralInvocationFromRegisteredFolderAndQuits() async throws {
@@ -12,17 +20,17 @@ struct GuidedRunTests {
         try FileManager.default.createDirectory(at: launch, withIntermediateDirectories: false)
         let argument = "$(not-evaluated); *"
         let environmentValue = "literal env=; $(not-evaluated)"
-        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { metadata, script, _, _ in
-            #expect(script == "dev")
+        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { verified in
+            #expect(verified.script == "dev")
             return .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/sh"), arguments: [
                 "-c", #"if read -r line; then exit 11; fi; test -z "${HOME+x}" || exit 12; /bin/pwd -P; printf '%s\n' "$1" "$FIXTURE_VALUE"; printf 'stderr-ok\n' >&2; exec /bin/sleep 30"#,
                 "fixture", argument
-            ], folder: metadata.registeredFolder, environment: ["FIXTURE_VALUE": environmentValue]), launchDirectory: launch)
+            ], folder: verified.snapshot.project.folderURL, environment: ["FIXTURE_VALUE": environmentValue]), launchDirectory: launch)
         })
-        #expect(runner.start(project: project) == nil) // Can't bypass startup recovery.
+        #expect(runner.start(try verifiedRunFixture(project)) == nil) // Can't bypass startup recovery.
         await runner.recoverStaleRuns()
-        let run = try #require(runner.start(project: project))
-        #expect(runner.start(project: project) == nil)
+        let run = try #require(runner.start(try verifiedRunFixture(project)))
+        #expect(runner.start(try verifiedRunFixture(project)) == nil)
         try await until {
             let logs = runner.output.buffer(for: project.id).entries
             return logs.filter { $0.stream == .stdout }.count == 3 &&
@@ -51,20 +59,20 @@ struct GuidedRunTests {
         current.guidedVersions = try GuidedVersions(node: ManagedToolchain.Pin(tool: .node, version: "24.2.0"))
         let initial = current
         var resume: CheckedContinuation<Void, Never>?
-        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { metadata, _, _, versions in
-            #expect(versions == initial.guidedVersions)
+        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { verified in
+            #expect(verified.snapshot.project.guidedVersions == initial.guidedVersions)
             await withCheckedContinuation { resume = $0 }
             return .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/echo"), arguments: ["must not start"],
-                                           folder: metadata.registeredFolder, environment: [:]), launchDirectory: launch)
+                                           folder: verified.snapshot.project.folderURL, environment: [:]), launchDirectory: launch)
         }, currentProject: { _ in current })
         await runner.recoverStaleRuns()
-        _ = try #require(runner.start(project: initial))
+        _ = try #require(runner.start(try verifiedRunFixture(initial)))
         try await until { resume != nil }
         let cancel = change == "cancel"
         if cancel {
             runner.stop(projectID: project.id)
             #expect(runner.activeProjectIDs.contains(project.id))
-            #expect(runner.start(project: project) == nil)
+            #expect(runner.start(try verifiedRunFixture(project)) == nil)
         } else if change == "selection" {
             current.guidedScript = "preview"
         } else if change == "versions" {
@@ -95,9 +103,9 @@ struct GuidedRunTests {
         let journal = RunJournal(url: folder.appendingPathComponent("runs.json"))
         weak var owner: ProcessSupervisor?
         var stopRequested = false
-        let supervisor = ProcessSupervisor(journal: journal, output: .init(), prepareGuided: { metadata, _, _, _ in
+        let supervisor = ProcessSupervisor(journal: journal, output: .init(), prepareGuided: { verified in
             .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"],
-                                    folder: metadata.registeredFolder, environment: [:]), launchDirectory: nil)
+                                    folder: verified.snapshot.project.folderURL, environment: [:]), launchDirectory: nil)
         }, stateHandler: { id, state in
             if state.phase == .launching, state.processID != nil, !stopRequested {
                 stopRequested = true
@@ -106,7 +114,7 @@ struct GuidedRunTests {
             }
         })
         owner = supervisor
-        _ = try #require(supervisor.start(project: project))
+        _ = try #require(supervisor.start(try verifiedRunFixture(project)))
         try await until { stopRequested }
         #expect(await supervisor.stopAll())
         #expect(supervisor.activeProjectIDs.isEmpty)
@@ -117,14 +125,14 @@ struct GuidedRunTests {
         let (folder, project) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }
         var preparations = 0
-        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { metadata, _, _, _ in
+        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { verified in
             preparations += 1
             return .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/sh"),
                                            arguments: ["-c", "printf 'early stderr\\n' >&2; exit 7"],
-                                           folder: metadata.registeredFolder, environment: [:]), launchDirectory: nil)
+                                           folder: verified.snapshot.project.folderURL, environment: [:]), launchDirectory: nil)
         })
         await runner.recoverStaleRuns()
-        _ = try #require(runner.start(project: project))
+        _ = try #require(runner.start(try verifiedRunFixture(project)))
         try await until { runner.activeProjectIDs.isEmpty }
         let state = try #require(runner.state(for: project.id))
         #expect(state.phase == .failed)
@@ -145,9 +153,9 @@ struct GuidedRunTests {
         })
         let managed = ManagedStoreOperations(mise: mise, tools: tools)
         let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")),
-                                   prepareGuided: { try await managed.prepareGuided($0, script: $1, preferredPairing: $2, preferredVersions: $3) })
+                                   prepareGuided: { try await managed.prepareGuided($0) })
         await runner.recoverStaleRuns()
-        _ = try #require(runner.start(project: project))
+        _ = try #require(runner.start(try verifiedRunFixture(project)))
         try await until { runner.activeProjectIDs.isEmpty }
         #expect(runner.state(for: project.id)?.phase == .failed)
         #expect(runner.state(for: project.id)?.message?.contains("verified private mise") == true)
@@ -164,7 +172,7 @@ struct GuidedRunTests {
         let journal = RunJournal(url: folder.appendingPathComponent("runs.json"))
         let runner = ProjectRunner(journal: journal)
         await runner.recoverStaleRuns()
-        _ = try #require(runner.start(project: project))
+        _ = try #require(runner.start(try verifiedRunFixture(project)))
         try await until { runner.activeProjectIDs.isEmpty }
         let state = try #require(runner.state(for: project.id))
         #expect(state.phase == .failed)
@@ -178,12 +186,12 @@ struct GuidedRunTests {
         defer { try? FileManager.default.removeItem(at: folder) }
         let legacy = Project(id: UUID(), folderPath: folder.path)
         let journal = RunJournal(url: folder.appendingPathComponent("runs.json"))
-        let runner = ProjectRunner(journal: journal, prepareGuided: { _, _, _, _ in
+        let runner = ProjectRunner(journal: journal, prepareGuided: { _ in
             Issue.record("Scriptless registrations must not prepare a launch")
             throw CancellationError()
         })
         await runner.recoverStaleRuns()
-        #expect(runner.start(project: legacy) == nil)
+        #expect(throws: ProjectMetadata.Diagnostic.self) { try verifiedRunFixture(legacy) }
         #expect(runner.states.isEmpty)
         #expect(runner.activeProjectIDs.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: journal.url.path))

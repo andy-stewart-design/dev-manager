@@ -24,9 +24,9 @@ struct dev_managerApp: App {
         }
         let store = managedStore
         let issue = managedStoreIssue
-        let runner = ProjectRunner(prepareGuided: { metadata, script, preferredPairing, preferredVersions in
+        let runner = ProjectRunner(prepareGuided: { verified in
             guard let store else { throw ManagedStoreError.unresolved }
-            return try await store.prepareGuided(metadata, script: script, preferredPairing: preferredPairing, preferredVersions: preferredVersions)
+            return try await store.prepareGuided(verified)
         }, currentProject: { id in projects.currentProjectForLaunch(id) })
         _projectRunner = StateObject(wrappedValue: runner)
         _workflow = StateObject(wrappedValue: ProjectWorkflow(projects: projects, runner: runner, store: store, storeIssue: issue))

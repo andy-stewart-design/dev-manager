@@ -10,14 +10,14 @@ final class ProjectWorkflow: ObservableObject {
     struct Draft {
         let resolution: ProjectResolution
         let guidedVersions: GuidedVersions
-        fileprivate let inspection: Inspection
+        fileprivate let inspection: ProjectInspection
         fileprivate let snapshot: Tools.Snapshot
     }
 
     struct SettingsDraft {
         let resolution: ProjectResolution
         let guidedVersions: GuidedVersions
-        fileprivate let binding: Binding
+        fileprivate let binding: ProjectSnapshot
         fileprivate let snapshot: Tools.Snapshot
     }
 
@@ -25,7 +25,8 @@ final class ProjectWorkflow: ObservableObject {
         let resolution: ProjectResolution
         let observations: [Tools.Pin: Tools.Observation]
         /// A current offline effective-version check, never merely cached resolution readiness.
-        let pairing: Tools.Selection?
+        let verified: VerifiedProject?
+        var pairing: Tools.Selection? { verified?.pairing }
         var missing: Set<Tools.Pin> { Set(observations.filter { $0.value == .missing }.keys) }
     }
 
@@ -39,6 +40,7 @@ final class ProjectWorkflow: ObservableObject {
         let summary: Summary?
         /// UI must echo the ID of the review it actually displayed, not confirm the latest review implicitly.
         let approvalID: UUID?
+        var readyProject: VerifiedProject? { phase == .ready ? summary?.verified : nil }
     }
 
     struct DependencyDisclosure {
@@ -68,23 +70,13 @@ final class ProjectWorkflow: ObservableObject {
     private let dependencyInstall: DependencyInstall?
     private var dependencyHistory: DependencyInstallHistory
     private var dependencyReviews: [UUID: DependencyInstall.Review] = [:]
-    private var verifiedBindings: [UUID: Binding] = [:]
 
-    fileprivate struct Inspection: Equatable {
-        let metadata: ProjectMetadata
-        let scope: WorkspaceScope
-    }
-
-    fileprivate struct Binding: Equatable {
-        let project: Project
-        let inspection: Inspection
-    }
 
     private final class Verification { var pairing: Tools.Selection? }
 
     private struct Review {
         let id: UUID
-        let binding: Binding
+        let binding: ProjectSnapshot
         let summary: Summary
         let approval: Store.Approval
         let verification: Verification
@@ -131,7 +123,7 @@ final class ProjectWorkflow: ObservableObject {
     func previewAdd(folder: URL) async throws -> Draft {
         let folder = folder.standardizedFileURL
         let snapshot = try await previewSnapshot()
-        let inspection = try inspect(folder)
+        let inspection = try ProjectInspection(folder)
         let resolution = ProjectResolution.resolve(inspection.metadata, using: snapshot, policy: .installedOnly)
         return Draft(resolution: resolution, guidedVersions: try choices(in: resolution), inspection: inspection, snapshot: snapshot)
     }
@@ -145,7 +137,7 @@ final class ProjectWorkflow: ObservableObject {
     func save(_ draft: Draft, guidedScript: String) throws -> Project {
         guard !stopping else { throw ManagedStoreError.stopping }
         let folder = draft.inspection.metadata.registeredFolder
-        guard try inspect(folder) == draft.inspection, draft.resolution.command(for: guidedScript) != nil else {
+        guard try ProjectInspection(folder) == draft.inspection, draft.resolution.command(for: guidedScript) != nil else {
             throw ManagedStoreError.stale
         }
         let project = try projects.addProject(folderURL: folder, guidedScript: guidedScript, guidedVersions: draft.guidedVersions)
@@ -251,7 +243,7 @@ final class ProjectWorkflow: ObservableObject {
               let project = projects.currentProjectForLaunch(id), project.guidedScript != nil else { return }
         do {
             let snapshot = await store?.projectSnapshot() ?? .init()
-            let inspection = try inspect(project.folderURL)
+            let inspection = try ProjectInspection(project.folderURL)
             let resolution = ProjectResolution.resolve(inspection.metadata, using: snapshot, preferences: project.guidedVersions)
             guard !Task.isCancelled, !stopping, states[id] == nil,
                   projects.currentProjectForLaunch(id) == project else { return }
@@ -264,7 +256,7 @@ final class ProjectWorkflow: ObservableObject {
     }
 
     private func seed(_ id: UUID, _ resolution: ProjectResolution) {
-        publish(id, .unchecked, Summary(resolution: resolution, observations: [:], pairing: nil))
+        publish(id, .unchecked, Summary(resolution: resolution, observations: [:], verified: nil))
     }
 
     /// App-owned, coalesced offline inventory read. Add never calls this.
@@ -302,16 +294,29 @@ final class ProjectWorkflow: ObservableObject {
         }
     }
 
+    func canStart(projectID id: UUID) -> Bool {
+        !stopping && tasks[id] == nil && jobs[id] == nil && reviews[id] == nil && dependencyReviews[id] == nil
+            && states[id]?.readyProject != nil && runner.canStart(projectID: id)
+    }
+
+    @discardableResult
+    func start(projectID id: UUID) -> UUID? {
+        guard canStart(projectID: id), let verified = states[id]?.readyProject else { return nil }
+        return runner.start(verified) { [weak self] in
+            // A delayed failure must not invalidate a newer verification.
+            guard let self, self.states[id]?.readyProject === verified else { return }
+            self.refresh(projectID: id)
+        }
+    }
+
     /// Eligibility is advisory; review and confirmation recheck the actual inputs.
     func canReviewDependencies(projectID id: UUID) -> Bool {
-        !stopping && dependencyInstall != nil && tasks[id] == nil && jobs[id] == nil
-            && reviews[id] == nil && dependencyReviews[id] == nil && verifiedBindings[id] != nil
-            && states[id]?.phase == .ready && states[id]?.summary?.pairing != nil && runner.canStart(projectID: id)
+        dependencyInstall != nil && canStart(projectID: id)
     }
 
     func requestDependencyReview(projectID id: UUID) {
         guard canReviewDependencies(projectID: id), let backend = dependencyInstall,
-              let expected = verifiedBindings[id], let pairing = states[id]?.summary?.pairing else { return }
+              let verified = states[id]?.readyProject else { return }
         tasks[id] = Task {
             var refreshAfter = false
             defer {
@@ -319,10 +324,8 @@ final class ProjectWorkflow: ObservableObject {
                 if refreshAfter { refresh(projectID: id) }
             }
             do {
-                try validate(expected)
-                let review = try await backend.review(projectID: id, verifiedPairing: pairing)
+                let review = try await backend.review(verified)
                 try Task.checkCancellation()
-                try validate(expected)
                 let disclosure = DependencyDisclosure(id: UUID(), command: review.command, folder: review.folder,
                                                       effectRoot: review.effectRoot, workingFolderIsEffectRoot: review.workingFolderIsEffectRoot,
                                                       affectsWorkspace: review.affectsWorkspace,
@@ -442,7 +445,6 @@ final class ProjectWorkflow: ObservableObject {
     }
 
     private func publishCleared(_ id: UUID) {
-        verifiedBindings[id] = nil
         states[id] = nil
     }
 
@@ -499,27 +501,17 @@ final class ProjectWorkflow: ObservableObject {
 
     func resume() { store?.resume(); stopping = false }
 
-    private func inspect(_ folder: URL) throws -> Inspection {
-        try Project.validate(folderURL: folder)
-        let target = try WorkspaceScope.Directory(folder)
-        let metadata = ProjectMetadataReader.inspect(folder)
-        let scope = try WorkspaceScope(folder: folder, metadata: metadata)
-        guard target == scope.target else { throw ManagedStoreError.stale }
-        return Inspection(metadata: metadata, scope: scope)
-    }
-
-    private func binding(_ id: UUID) throws -> Binding {
+    private func binding(_ id: UUID) throws -> ProjectSnapshot {
         guard let project = projects.currentProjectForLaunch(id) else { throw ManagedStoreError.stale }
         guard project.guidedScript != nil else { throw ProjectWorkflowError.attention(Project.legacySetupMessage) }
-        return Binding(project: project, inspection: try inspect(project.folderURL))
+        return try ProjectSnapshot(project)
     }
 
-    private func validate(_ expected: Binding) throws {
-        guard (try? binding(expected.project.id)) == expected else { throw ManagedStoreError.stale }
+    private func validate(_ expected: ProjectSnapshot) throws {
+        try expected.validate(current: projects.currentProjectForLaunch(expected.project.id))
     }
 
-    private func publish(_ id: UUID, _ phase: Phase, _ summary: Summary? = nil, approvalID: UUID? = nil, verified: Binding? = nil) {
-        verifiedBindings[id] = verified
+    private func publish(_ id: UUID, _ phase: Phase, _ summary: Summary? = nil, approvalID: UUID? = nil) {
         states[id] = State(phase: phase, summary: summary, approvalID: approvalID)
     }
 
@@ -538,7 +530,7 @@ final class ProjectWorkflow: ObservableObject {
                 let snapshot = await store?.projectSnapshot() ?? .init()
                 let metadata = initial.inspection.metadata
                 let local = ProjectResolution.resolve(metadata, using: snapshot, preferences: initial.project.guidedVersions)
-                let advisory = Summary(resolution: local, observations: [:], pairing: nil)
+                let advisory = Summary(resolution: local, observations: [:], verified: nil)
                 try validate(initial)
                 try Task.checkCancellation()
                 guard local.command(for: script) != nil else {
@@ -571,7 +563,7 @@ final class ProjectWorkflow: ObservableObject {
                 }
                 try Task.checkCancellation()
                 try validate(initial)
-                let proposed = Summary(resolution: resolution, observations: [:], pairing: nil)
+                let proposed = Summary(resolution: resolution, observations: [:], verified: nil)
                 guard resolution.command(for: script) != nil else {
                     publish(id, .attention(resolution.diagnostics.last?.message ?? "Review the selected script and requirements."), proposed)
                     return
@@ -595,7 +587,7 @@ final class ProjectWorkflow: ObservableObject {
                     approval = nil
                     observations = try await store.withProjectInspection { try await $0.review(inputs.requests) }
                 }
-                let observed = Summary(resolution: resolution, observations: observations, pairing: nil)
+                let observed = Summary(resolution: resolution, observations: observations, verified: nil)
                 try validate(initial)
                 try Task.checkCancellation()
                 publish(id, .inspecting, observed)
@@ -611,9 +603,7 @@ final class ProjectWorkflow: ObservableObject {
                     }
                     try validate(initial)
                     try Task.checkCancellation()
-                    let summary = try verifiedSummary(observed, pairing: pairing, input: initial)
-                    if setupRequested { try persistDeferredChoices(from: observed.resolution, input: initial) }
-                    publish(id, .ready, summary, verified: verifiedBinding(after: initial))
+                    try publishReady(observed, pairing: pairing, input: initial, saveChoices: setupRequested)
                 } else if let approval {
                     let review = Review(id: UUID(), binding: initial, summary: observed, approval: approval, verification: verification)
                     reviews[id] = review
@@ -628,7 +618,7 @@ final class ProjectWorkflow: ObservableObject {
         publish(id, .inspecting)
     }
 
-    private func resolve(_ input: Binding, tools: Tools, previous: Tools.Selection?, discover: Bool) async throws -> ProjectResolution {
+    private func resolve(_ input: ProjectSnapshot, tools: Tools, previous: Tools.Selection?, discover: Bool) async throws -> ProjectResolution {
         let metadata = input.inspection.metadata
         let id = input.project.id
         if let saved = input.project.guidedVersions {
@@ -642,7 +632,7 @@ final class ProjectWorkflow: ObservableObject {
             for requirement in resolution.deferred {
                 try validate(input)
                 try Task.checkCancellation()
-                publish(id, .discovering, Summary(resolution: resolution, observations: [:], pairing: nil))
+                publish(id, .discovering, Summary(resolution: resolution, observations: [:], verified: nil))
                 if requirement.tool == .node {
                     if case .flexible(_, .latestLTS) = resolution.nodeVersionChoice {
                         let pin = try await tools.discoverLatestNodeLTSForSetup()
@@ -673,7 +663,7 @@ final class ProjectWorkflow: ObservableObject {
         if discover, result.node == nil, let requirement = result.deferred.first(where: { $0.tool == .node }) {
             try validate(input)
             try Task.checkCancellation()
-            publish(id, .discovering, Summary(resolution: result, observations: [:], pairing: nil))
+            publish(id, .discovering, Summary(resolution: result, observations: [:], verified: nil))
             _ = try await tools.discoverForSetup(.node, matching: requirement.matches)
             result = await proposal()
         }
@@ -684,7 +674,7 @@ final class ProjectWorkflow: ObservableObject {
             if discover, result.deferred.contains(where: { $0.tool == requirement.tool }) {
                 try validate(input)
                 try Task.checkCancellation()
-                publish(id, .discovering, Summary(resolution: result, observations: [:], pairing: nil))
+                publish(id, .discovering, Summary(resolution: result, observations: [:], verified: nil))
                 _ = try await tools.discoverForSetup(requirement.tool, on: node, matching: requirement.matches)
                 result = await proposal()
             }
@@ -703,7 +693,7 @@ final class ProjectWorkflow: ObservableObject {
         return result
     }
 
-    private func revalidation(for initial: Binding, inputs: Store.Inputs) -> @MainActor @Sendable () throws -> Store.Inputs {
+    private func revalidation(for initial: ProjectSnapshot, inputs: Store.Inputs) -> @MainActor @Sendable () throws -> Store.Inputs {
         { [weak self] in
             guard let self else { throw ManagedStoreError.stale }
             try self.validate(initial)
@@ -715,7 +705,7 @@ final class ProjectWorkflow: ObservableObject {
         }
     }
 
-    private func completionCheck(for initial: Binding, proposed: Summary,
+    private func completionCheck(for initial: ProjectSnapshot, proposed: Summary,
                                  verification: Verification) -> Store.CompletionCheck {
         { [weak self] in
             guard let self, let store = self.store, let job = self.jobs[initial.project.id] else { throw ManagedStoreError.stale }
@@ -733,7 +723,7 @@ final class ProjectWorkflow: ObservableObject {
         return pairing
     }
 
-    private func persistDeferredChoices(from resolution: ProjectResolution, input: Binding) throws {
+    private func persistDeferredChoices(from resolution: ProjectResolution, input: ProjectSnapshot) throws {
         guard !stopping else { throw CancellationError() }
         guard let saved = input.project.guidedVersions else { return }
         let proposed = try choices(in: resolution)
@@ -741,14 +731,15 @@ final class ProjectWorkflow: ObservableObject {
         if saved != updated { try projects.updateGuidedVersions(updated, for: input.project.id) }
     }
 
-    private func verifiedBinding(after input: Binding) -> Binding? {
-        projects.currentProjectForLaunch(input.project.id).map { Binding(project: $0, inspection: input.inspection) }
-    }
-
-    private func verifiedSummary(_ observed: Summary, pairing: Tools.Selection, input: Binding) throws -> Summary {
-        let facts = Tools.Snapshot(nodes: [pairing.node], selections: [pairing])
-        return Summary(resolution: .resolve(input.inspection.metadata, using: facts, preferences: try choices(in: observed.resolution)),
-                       observations: observed.observations, pairing: pairing)
+    private func publishReady(_ observed: Summary, pairing: Tools.Selection, input: ProjectSnapshot, saveChoices: Bool) throws {
+        if saveChoices { try persistDeferredChoices(from: observed.resolution, input: input) }
+        // Setup can persist newly resolved choices. Bind Ready to that saved
+        // registration, but never credit changed project files or a new target.
+        let current = try binding(input.project.id)
+        guard current.inspection == input.inspection else { throw ManagedStoreError.stale }
+        let verified = try VerifiedProject(snapshot: current, pairing: pairing)
+        publish(current.project.id, .ready, Summary(resolution: verified.resolution,
+                                                    observations: observed.observations, verified: verified))
     }
 
     private func storeChanged(_ snapshot: [UUID: Store.State]) {
@@ -780,19 +771,17 @@ final class ProjectWorkflow: ObservableObject {
             }
             let pins = pairing.bundledNpm ? [pairing.node] : [pairing.node, pairing.manager]
             let verified = Summary(resolution: original.resolution,
-                                   observations: Dictionary(uniqueKeysWithValues: pins.map { ($0, .verified) }), pairing: nil)
+                                   observations: Dictionary(uniqueKeysWithValues: pins.map { ($0, .verified) }), verified: nil)
             do {
                 try runner.checkSetup(projectID: id, scope: job.review.binding.inspection.scope, owner: job.lease)
-                let summary = try verifiedSummary(verified, pairing: pairing, input: job.review.binding)
-                try persistDeferredChoices(from: original.resolution, input: job.review.binding)
-                publish(id, .ready, summary, verified: verifiedBinding(after: job.review.binding))
+                try publishReady(verified, pairing: pairing, input: job.review.binding, saveChoices: true)
             } catch {
                 publish(id, error is CancellationError ? .cancelled : .failed(error.localizedDescription))
             }
         case .failed(let detail, let observed):
-            publish(id, .failed(detail), current ? Summary(resolution: original.resolution, observations: observed, pairing: nil) : nil)
+            publish(id, .failed(detail), current ? Summary(resolution: original.resolution, observations: observed, verified: nil) : nil)
         case .cancelled(let observed):
-            publish(id, .cancelled, current ? Summary(resolution: original.resolution, observations: observed, pairing: nil) : nil)
+            publish(id, .cancelled, current ? Summary(resolution: original.resolution, observations: observed, verified: nil) : nil)
         default: break
         }
     }

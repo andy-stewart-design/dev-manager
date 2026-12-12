@@ -18,17 +18,13 @@ final class DependencyInstall {
         fileprivate weak var issuer: DependencyInstall?
         fileprivate let binding: Binding
         fileprivate let tools: [DependencyFileStamp]
-        fileprivate let manager: ManagedToolchain.Manager
-        fileprivate let requirement: ProjectResolution.Requirement
 
         fileprivate init(issuer: DependencyInstall, binding: Binding, command: ManagedToolchain.DependencyInstallCommand,
-                         tools: [DependencyFileStamp], manager: ManagedToolchain.Manager, requirement: ProjectResolution.Requirement) {
+                         tools: [DependencyFileStamp]) {
             self.issuer = issuer
             self.binding = binding
             self.command = command
             self.tools = tools
-            self.manager = manager
-            self.requirement = requirement
             projectID = binding.project.id
             folder = binding.project.folderURL
             scope = binding.scope
@@ -101,8 +97,7 @@ final class DependencyInstall {
             try await store.withProjectInspection { try await $0.preflight(node: node, manager: manager) }
         }, prepare: { review, target in
             try await store.withProjectInspection {
-                try await $0.prepareDependencyInstall(review.command, manager: review.manager, registeredFolder: review.folder,
-                                                       target: target, managerRequirement: review.requirement)
+                try await $0.prepareDependencyInstall(review.command, registeredFolder: review.folder, target: target)
             }
         }, dispatch: dispatch)
     }
@@ -116,36 +111,19 @@ final class DependencyInstall {
         self.dispatch = dispatch
     }
 
-    func review(projectID: UUID, verifiedPairing: ManagedToolchain.Selection? = nil) async throws -> Review {
+    func review(_ verified: VerifiedProject) async throws -> Review {
         try Task.checkCancellation()
-        guard let project = projects.currentProjectForLaunch(projectID), let script = project.guidedScript else {
-            throw attention("Dependency installation requires a Guided project with verified tools.")
-        }
-        let target = try WorkspaceScope.Directory(project.folderURL)
-        let metadata = ProjectMetadataReader.inspect(project.folderURL)
-        // Legacy Guided rows may use only the pairing already verified for display.
-        // Never fill a deferred field in an actual saved preference container.
-        let preferences = try project.guidedVersions ?? verifiedPairing.map {
-            try GuidedVersions(node: $0.node, pnpm: $0.manager.tool == .pnpm ? $0.manager : nil)
-        }
-        let resolution = ProjectResolution.resolve(metadata, using: .init(), preferences: preferences, policy: .exactOnly)
-        guard resolution.command(for: script) != nil, let node = resolution.node,
-              let manager = resolution.manager, let requirement = resolution.managerRequirement else {
-            throw resolution.diagnostics.last(where: { $0.level == .attention }) ?? attention("Set up compatible exact tool choices before reviewing an install.")
-        }
-        let initial = try binding(project, metadata: metadata, tool: requirement.tool)
-        guard initial.scope.target == target else { throw ManagedStoreError.stale }
-        let selection = try await select(node, manager)
+        let snapshot = verified.snapshot
+        try snapshot.validate(current: projects.currentProjectForLaunch(snapshot.project.id))
+        let expected = verified.pairing
+        let initial = try binding(snapshot, tool: expected.manager.tool)
+        let selection = try await select(expected.node, expected.managerChoice)
         try Task.checkCancellation()
-        guard verifiedPairing == nil || verifiedPairing == selection else { throw ManagedStoreError.stale }
-        guard selection.node == node, requirement.matches(selection.manager),
-              (manager == .bundledNpm ? selection.bundledNpm : manager == .exact(selection.manager) && !selection.bundledNpm) else {
-            throw attention("The verified package manager does not match the project requirements.")
-        }
-        try validate(initial, tool: requirement.tool)
+        guard selection == expected else { throw ManagedStoreError.stale }
+        try validate(initial, tool: expected.manager.tool)
         let tools = try DependencyFileStamp.executables(selection)
         let command = try ManagedToolchain.dependencyInstallCommand(for: selection, locked: initial.inputs.lockfile != nil)
-        return Review(issuer: self, binding: initial, command: command, tools: tools, manager: manager, requirement: requirement)
+        return Review(issuer: self, binding: initial, command: command, tools: tools)
     }
 
     func validateApproval(_ review: Review) throws {
@@ -198,22 +176,16 @@ final class DependencyInstall {
 
     private func currentBinding(_ id: UUID, tool: ManagedToolchain.Tool) throws -> Binding {
         guard let project = projects.currentProjectForLaunch(id) else { throw ManagedStoreError.stale }
-        let target = try WorkspaceScope.Directory(project.folderURL)
-        let metadata = ProjectMetadataReader.inspect(project.folderURL)
-        let result = try binding(project, metadata: metadata, tool: tool)
-        guard result.scope.target == target else { throw ManagedStoreError.stale }
-        return result
+        return try binding(ProjectSnapshot(project), tool: tool)
     }
 
-    private func binding(_ project: Project, metadata: ProjectMetadata, tool: ManagedToolchain.Tool) throws -> Binding {
-        let scope = try WorkspaceScope(folder: project.folderURL, metadata: metadata)
-        let inputs = try ProjectMetadataReader.dependencyInputs(metadata, tool: tool)
-        return .init(project: project, metadata: metadata, scope: scope, inputs: inputs)
+    private func binding(_ snapshot: ProjectSnapshot, tool: ManagedToolchain.Tool) throws -> Binding {
+        let inspection = snapshot.inspection
+        let inputs = try ProjectMetadataReader.dependencyInputs(inspection.metadata, tool: tool)
+        return .init(project: snapshot.project, metadata: inspection.metadata, scope: inspection.scope, inputs: inputs)
     }
 
     private func validate(_ expected: Binding, tool: ManagedToolchain.Tool) throws {
         guard (try? currentBinding(expected.project.id, tool: tool)) == expected else { throw ManagedStoreError.stale }
     }
-
-    private func attention(_ message: String) -> ProjectMetadata.Diagnostic { .init(level: .attention, message: message) }
 }

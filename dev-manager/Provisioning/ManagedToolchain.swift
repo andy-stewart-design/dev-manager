@@ -107,6 +107,8 @@ actor ManagedToolchain {
         let manager: Pin
         let managerEntry: URL
         let bundledNpm: Bool
+
+        var managerChoice: Manager { bundledNpm ? .bundledNpm : .exact(manager) }
     }
 
     /// Previously observed facts, not permission to launch. Phase 3 applies repo constraints.
@@ -760,36 +762,31 @@ actor ManagedToolchain {
 
     /// Runs a literal package script for bounded Step 2.4 verification only.
     /// Guided dev servers need a streaming supervisor, not this finite capture runner.
-    func runVerificationFixture(node: Pin, manager: Manager, registeredFolder: URL, script: String,
+    func runVerificationFixture(_ selection: Selection, registeredFolder: URL, script: String,
                                 timeout: TimeInterval) async throws -> ProvisioningProcessResult {
         guard timeout.isFinite, timeout > 0 else { throw Attention.workloadBlocked }
-        let prepared = try await prepareScript(node: node, manager: manager, registeredFolder: registeredFolder, script: script)
+        let prepared = try await prepareScript(selection, registeredFolder: registeredFolder, script: script)
         let result = await run(prepared.invocation, timeout)
         if !result.cleanupUnconfirmed { try? prepared.removeLaunchDirectory() }
         return result
     }
 
-    func prepareScript(node: Pin, manager: Manager, registeredFolder: URL, script: String,
-                       managerRequirement: ProjectResolution.Requirement? = nil) async throws -> PreparedScript {
+    func prepareScript(_ pairing: Selection, registeredFolder: URL, script: String) async throws -> PreparedScript {
         guard Self.supportsScriptName(script) else { throw Attention.workloadBlocked }
-        return try await prepareWorkload(node: node, manager: manager, folder: registeredFolder,
-                                         managerRequirement: managerRequirement, workload: .script(script))
+        return try await prepareWorkload(pairing, folder: registeredFolder, workload: .script(script))
     }
 
-    /// Reverify the approved pairing offline. No acquisition or default selection.
-    /// The caller must revalidate approval inputs and reject unsupported repository
-    /// config (including config dependencies and lockfile-root overrides).
-    func prepareDependencyInstall(_ command: DependencyInstallCommand, manager: Manager, registeredFolder: URL,
-                                  target: WorkspaceScope.Directory.Identity,
-                                  managerRequirement: ProjectResolution.Requirement? = nil) async throws -> PreparedDependencyInstall {
-        let prepared = try await prepareWorkload(node: command.selection.node, manager: manager, folder: registeredFolder,
-                                                 managerRequirement: managerRequirement, workload: .install(command))
+    /// Only the reviewed command supplies the install pairing and arguments.
+    func prepareDependencyInstall(_ command: DependencyInstallCommand, registeredFolder: URL,
+                                  target: WorkspaceScope.Directory.Identity) async throws -> PreparedDependencyInstall {
+        let prepared = try await prepareWorkload(command.selection, folder: registeredFolder, workload: .install(command))
         return .init(prepared: prepared, target: target)
     }
 
-    private func prepareWorkload(node: Pin, manager: Manager, folder: URL,
-                                 managerRequirement: ProjectResolution.Requirement?,
+    private func prepareWorkload(_ expected: Selection, folder: URL,
                                  workload: ManagedExecutionEnvironment.Workload) async throws -> PreparedScript {
+        let node = expected.node
+        let manager = expected.managerChoice
         guard folder.isFileURL, folder.path.hasPrefix("/"), !folder.path.contains("\0") else { throw Attention.workloadBlocked }
         var info = stat()
         guard let path = Self.canonicalPath(folder.path), lstat(path, &info) == 0,
@@ -799,16 +796,15 @@ actor ManagedToolchain {
         forget(node: node, manager: manager)
         let (mise, context) = try await provider(create: false, validating: node)
         let selection = try await resolve(node: node, manager: manager, mise: mise, context: context)
-        if let managerRequirement, !managerRequirement.matches(selection.manager) {
-            throw Attention.unverified(selection.manager.name)
-        }
+        // Check paths and the effective manager (including bundled npm) before
+        // even the Run version probe can enter the project directory.
+        guard selection == expected else { throw ManagedStoreError.stale }
         let launch = try ManagedExecutionEnvironment(selection: selection, workload: workload, folder: folder, context: context)
         do {
             let pin = selection.manager
             _ = try await version(launch.probe, expected: pin.version, name: pin.name)
             guard try await resolve(node: node, manager: manager, mise: mise, context: context) == selection else {
-                if case .install = workload { throw ManagedStoreError.stale }
-                throw Attention.unverified(pin.name)
+                throw ManagedStoreError.stale
             }
             try requireReadable(node: node, manager: manager)
             facts.selections.append(selection)

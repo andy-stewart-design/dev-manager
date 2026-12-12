@@ -9,6 +9,54 @@ struct ProjectOperationLifecycleTests {
     private typealias Gate = ProjectWorkflowTests.Gate
     private let node = ManagedToolchain.Pin(tool: .node, version: "24.2.0")!
 
+    @Test(arguments: [false, true])
+    func changedNodeRequiresFreshStartOrInstallReview(install: Bool) async throws {
+        let h = try await Harness()
+        defer { h.fixture.remove() }
+        _ = try await h.tools.discoverForSetup(.node) { _ in true }
+        let other = try #require(ManagedToolchain.Pin(tool: .node, version: "24.10.0"))
+        try await h.fixture.addInstalled(node)
+        try await h.fixture.addInstalled(other)
+        let project = try await h.add("branch-switch")
+        let original = try await ready(project, in: h)
+        #expect(original.readyProject?.pairing.node == node)
+        try Data(other.version.utf8).write(to: project.folderURL.appendingPathComponent(".node-version"))
+
+        if install {
+            h.workflow.requestDependencyReview(projectID: project.id)
+            try await until { if case .failed = h.workflow.dependencyStates[project.id]?.phase { true } else { false } }
+            #expect(h.workflow.dependencyStates[project.id]?.disclosure == nil)
+        } else {
+            #expect(h.workflow.start(projectID: project.id) == nil)
+            #expect(h.runner.state(for: project.id)?.phase == .failed)
+        }
+        let refreshed = try await h.until(project.id, .ready)
+        #expect(refreshed.readyProject?.pairing.node == other)
+        #expect(h.runner.output.buffer(for: project.id).isEmpty)
+        #expect(h.runner.activeProjectIDs.isEmpty)
+        #expect(await h.installs().isEmpty)
+        #expect(await h.fixture.calls.allSatisfy { $0.folder != project.folderURL })
+    }
+
+    @Test func changedBundledNpmIsRejectedBeforeProjectProbeAndRefreshesReady() async throws {
+        let h = try await Harness()
+        defer { h.fixture.remove() }
+        _ = try await h.tools.discoverForSetup(.node) { _ in true }
+        try await h.fixture.addInstalled(node)
+        let project = try await h.add("changed-bundle")
+        let original = try await ready(project, in: h)
+        let pair = try #require(original.readyProject?.pairing)
+        await h.fixture.overrideVersion(for: pair.managerEntry.path, to: "11.0.3")
+
+        _ = try #require(h.workflow.start(projectID: project.id))
+        try await h.waitForRunToFinish(project.id)
+        #expect(h.runner.state(for: project.id)?.phase == .failed)
+        #expect(h.runner.output.buffer(for: project.id).isEmpty)
+        #expect(await h.fixture.calls.allSatisfy { $0.folder != project.folderURL })
+        let refreshed = try await h.until(project.id, .ready)
+        #expect(refreshed.readyProject?.pairing.manager.version == "11.0.3")
+    }
+
     @Test func onlyDisplayedApprovalDispatchesAndRunDoesNotNeedHistory() async throws {
         var launches: [StructuredInvocation] = []
         let h = try await Harness(dependencyBackend: { projects, store in
@@ -32,7 +80,7 @@ struct ProjectOperationLifecycleTests {
                 *) printf '%s\\n' "$@"; /bin/pwd -P ;;
             esac
             """.utf8).write(to: pairing.nodeExecutable)
-        _ = try #require(h.runner.start(project: project, preferredPairing: pairing))
+        _ = try #require(h.workflow.start(projectID: project.id))
         try await h.waitForRunToFinish(project.id)
         let output = h.runner.output.buffer(for: project.id)
         #expect(output.entries.contains { $0.text == "verified-run\n" })
@@ -59,8 +107,8 @@ struct ProjectOperationLifecycleTests {
         #expect(installed.filter { $0.stream == nil }.map(\.text) == ["[RUN] npm run dev\n", "[INSTALL] npm install\n"])
         #expect(installed.filter { $0.text == "verified-run\n" }.count == 1)
         #expect(installed.last?.text == displayed.effectRoot + "\n")
-        let refreshed = try await h.until(project.id, .ready)
-        _ = try #require(h.runner.start(project: project, preferredPairing: refreshed.summary?.pairing))
+        _ = try await h.until(project.id, .ready)
+        _ = try #require(h.workflow.start(projectID: project.id))
         try await h.waitForRunToFinish(project.id)
         #expect(Array(output.entries.prefix(installed.count)) == installed)
         #expect(output.entries.dropFirst(installed.count).map(\.text) == ["[RUN] npm run dev\n", "verified-run\n"])
@@ -149,7 +197,7 @@ struct ProjectOperationLifecycleTests {
         let peerPairing = try #require(try await ready(peerProject, in: h).summary?.pairing)
         try Data("#!/bin/sh\nexec /bin/sleep 20\n".utf8).write(to: peerPairing.nodeExecutable)
         let displayed = try await review(guided, in: h)
-        _ = try #require(h.runner.start(project: peerProject, preferredPairing: peerPairing)) // owns scope before its launch task executes
+        _ = try #require(h.workflow.start(projectID: peerProject.id)) // owns scope before its launch task executes
         h.workflow.confirmDependencyInstall(projectID: guided.id, approvalID: displayed.id)
         guard case .failed(let conflict) = h.workflow.dependencyStates[guided.id]?.phase else {
             Issue.record("Expected a workspace conflict"); return
@@ -165,7 +213,7 @@ struct ProjectOperationLifecycleTests {
         let next = try await review(guided, in: h)
         h.workflow.confirmDependencyInstall(projectID: guided.id, approvalID: next.id)
         #expect(h.workflow.dependencyStates[guided.id]?.phase == .pending)
-        #expect(h.runner.start(project: peerProject, preferredPairing: peerPairing) == nil)
+        #expect(h.workflow.start(projectID: peerProject.id) == nil)
         #expect(!h.workflow.canChangeProject(projectID: guided.id))
         h.workflow.cancelDependencyInstall(projectID: guided.id)
         try await until { h.workflow.dependencyStates[guided.id]?.phase == .cancelled }
@@ -178,7 +226,7 @@ struct ProjectOperationLifecycleTests {
         let final = try await review(guided, in: h)
         h.workflow.confirmDependencyInstall(projectID: guided.id, approvalID: final.id)
         try await active.wait()
-        #expect(h.runner.start(project: peerProject, preferredPairing: peerPairing) == nil)
+        #expect(h.workflow.start(projectID: peerProject.id) == nil)
         let liveOutput = h.runner.output.buffer(for: guided.id)
         try await until { liveOutput.entries.contains { $0.stream == .stderr } }
         #expect(liveOutput.entries.contains { $0.text == "active install" })
@@ -189,10 +237,11 @@ struct ProjectOperationLifecycleTests {
         try FileManager.default.createDirectory(at: ambiguousFolder, withIntermediateDirectories: false)
         try Data(#"{"scripts":{"dev":"false"}}"#.utf8).write(to: ambiguousFolder.appendingPathComponent("package.json"))
         let ambiguous = try h.projects.addProject(folderURL: ambiguousFolder, guidedScript: "dev")
+        _ = try await ready(ambiguous, in: h)
         try Data(#"{"workspaces":{}}"#.utf8).write(to: ambiguousRoot.appendingPathComponent("package.json"))
         #expect(ProjectMetadataReader.inspect(ambiguousFolder).uncertainWorkspace != nil)
-        #expect(h.runner.start(project: ambiguous) == nil)
-        _ = try #require(h.runner.start(project: unrelated, preferredPairing: pairing))
+        #expect(h.workflow.start(projectID: ambiguous.id) == nil)
+        _ = try #require(h.workflow.start(projectID: unrelated.id))
         try await h.waitForRunToFinish(unrelated.id)
         #expect(h.runner.output.buffer(for: unrelated.id).entries.contains { $0.text == "unrelated-run\n" })
         #expect(liveOutput.isEmpty)
@@ -211,11 +260,8 @@ struct ProjectOperationLifecycleTests {
                 try await store.withProjectInspection { try await $0.preflight(node: node, manager: manager) }
             }, prepare: { review, target in
                 if !duringDispatch { await gate.pause() }
-                let selection = review.command.selection
                 return try await store.withProjectInspection {
-                    try await $0.prepareDependencyInstall(review.command,
-                        manager: selection.bundledNpm ? .bundledNpm : .exact(selection.manager),
-                        registeredFolder: review.folder, target: target)
+                    try await $0.prepareDependencyInstall(review.command, registeredFolder: review.folder, target: target)
                 }
             }, dispatch: { prepared, _, _ in
                 launches += 1

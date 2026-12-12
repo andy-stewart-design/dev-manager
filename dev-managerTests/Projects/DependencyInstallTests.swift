@@ -12,7 +12,7 @@ struct DependencyInstallTests {
         defer { fixture.remove() }
         if locked { try fixture.writeLock() }
         let install = fixture.backend()
-        let review = try await install.review(projectID: fixture.project.id)
+        let review = try await install.review(fixture.verified())
         #expect(fixture.launches.isEmpty)
         #expect(review.command.selection == fixture.selection)
         #expect(review.folder == fixture.project.folderURL)
@@ -66,7 +66,7 @@ struct DependencyInstallTests {
         #expect(try ProjectMetadataReader.dependencyInputs(metadata, tool: .pnpm).members.isEmpty)
         #expect(ProjectMetadataReader.inspect(unrelated).workspace == nil)
         let install = fixture.backend()
-        let review = try await install.review(projectID: fixture.project.id)
+        let review = try await install.review(fixture.verified())
         #expect(review.effectRoot == (try fixture.physicalPath(fixture.folder)))
         #expect(!review.affectsWorkspace)
         #expect(review.lockfile == (try fixture.physicalPath(fixture.lock)))
@@ -86,7 +86,7 @@ struct DependencyInstallTests {
         try Data(manifest.utf8).write(to: fixture.effectRoot.appendingPathComponent("package.json"))
         let rootProject = try fixture.projects.addProject(folderURL: fixture.effectRoot, guidedScript: "dev",
                                                           guidedVersions: .init(node: fixture.selection.node))
-        let review = try await fixture.backend().review(projectID: rootProject.id)
+        let review = try await fixture.backend().review(fixture.verified(rootProject))
         #expect(review.workingFolderIsEffectRoot)
         #expect(review.affectsWorkspace)
     }
@@ -99,7 +99,7 @@ struct DependencyInstallTests {
         let fixture = try Fixture(tool: .pnpm)
         defer { fixture.remove() }
         try Data(unsupported.utf8).write(to: fixture.folder.appendingPathComponent("pnpm-workspace.yaml"))
-        await #expect(throws: ProjectMetadata.Diagnostic.self) { try await fixture.backend().review(projectID: fixture.project.id) }
+        await #expect(throws: ProjectMetadata.Diagnostic.self) { try await fixture.backend().review(fixture.verified()) }
         #expect(fixture.launches.isEmpty)
     }
 
@@ -116,7 +116,7 @@ struct DependencyInstallTests {
         #expect(metadata.workspace?.folder == root)
         #expect(metadata.diagnostics.isEmpty)
         do {
-            _ = try await fixture.backend().review(projectID: fixture.project.id)
+            _ = try await fixture.backend().review(fixture.verified())
             Issue.record("An install override was accepted")
         } catch {
             #expect(error.localizedDescription.contains("Cannot review dependency installation"))
@@ -131,7 +131,7 @@ struct DependencyInstallTests {
         defer { fixture.remove() }
         let manifest = #"{"scripts":{"dev":"echo dev"},"packageManager":"pnpm@12.6.0",\#(setting)}"#
         try Data(manifest.utf8).write(to: fixture.folder.appendingPathComponent("package.json"))
-        await #expect(throws: ProjectMetadata.Diagnostic.self) { try await fixture.backend().review(projectID: fixture.project.id) }
+        await #expect(throws: ProjectMetadata.Diagnostic.self) { try await fixture.backend().review(fixture.verified()) }
         #expect(fixture.launches.isEmpty)
     }
 
@@ -142,7 +142,7 @@ struct DependencyInstallTests {
         let install = fixture.backend()
         await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: nil) { _, _ in } }
         #expect(fixture.launches.isEmpty)
-        let review = try await install.review(projectID: fixture.project.id)
+        let review = try await install.review(fixture.verified())
         let outcome = try await install.execute(approved: review) { _, _ in }
         #expect(outcome.process.terminationStatus == 7)
         #expect(outcome.message.contains("input required"))
@@ -155,11 +155,11 @@ struct DependencyInstallTests {
         defer { fixture.remove() }
         try fixture.writeLock()
         let install = fixture.backend(onPrepare: { try fixture.writeLock("different content, same policy") })
-        let review = try await install.review(projectID: fixture.project.id)
+        let review = try await install.review(fixture.verified())
         await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: review) { _, _ in } }
         #expect(fixture.launches.isEmpty)
         let next = fixture.backend()
-        let fresh = try await next.review(projectID: fixture.project.id)
+        let fresh = try await next.review(fixture.verified())
         var checks = 0
         await #expect(throws: WorkspaceLeaseError.conflict) {
             try await next.execute(approved: fresh) { _, _ in
@@ -176,16 +176,16 @@ struct DependencyInstallTests {
         let fixture = try Fixture(tool: .npm)
         defer { fixture.remove() }
         let install = fixture.backend()
-        let unlocked = try await install.review(projectID: fixture.project.id)
+        let unlocked = try await install.review(fixture.verified())
         try fixture.writeLock()
         await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: unlocked) { _, _ in } }
 
-        let locked = try await install.review(projectID: fixture.project.id)
+        let locked = try await install.review(fixture.verified())
         let manifest = fixture.folder.appendingPathComponent("package.json")
         try Data(#"{"scripts":{"dev":"echo dev","start":"echo start"},"dependencies":{"fixture":"1.0.0"}}"#.utf8).write(to: manifest, options: .atomic)
         await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: locked) { _, _ in } }
 
-        let current = try await install.review(projectID: fixture.project.id)
+        let current = try await install.review(fixture.verified())
         let other = fixture.backend()
         await #expect(throws: ManagedStoreError.stale) { try await other.execute(approved: current) { _, _ in } }
         try fixture.projects.selectGuidedScript("start", for: fixture.project.id)
@@ -206,7 +206,7 @@ struct DependencyInstallTests {
             if change == "remove" { try FileManager.default.removeItem(at: sibling) }
             else { try Data(#"{"name":"sibling","scripts":{"postinstall":"echo changed"}}"#.utf8).write(to: manifest, options: .atomic) }
         })
-        let review = try await install.review(projectID: fixture.project.id)
+        let review = try await install.review(fixture.verified())
         await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: review) { _, _ in } }
         #expect(fixture.launches.isEmpty)
         #expect(fixture.wrappers.count == 1)
@@ -227,7 +227,7 @@ struct DependencyInstallTests {
         try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
         try Data(#"{"name":"sibling"}"#.utf8).write(to: manifest)
         let install = fixture.backend()
-        let review = try await install.review(projectID: fixture.project.id)
+        let review = try await install.review(fixture.verified())
         #expect(review.lockfile == nil)
         let (output, preview) = AsyncStream<Data>.makeStream()
         let task = Task {
@@ -255,10 +255,10 @@ struct DependencyInstallTests {
             """#)
         defer { fixture.remove() }
         let install = fixture.backend()
-        let unlocked = try await install.review(projectID: fixture.project.id)
+        let unlocked = try await install.review(fixture.verified())
         let outcome = try await install.execute(approved: unlocked) { _, _ in }
         #expect(outcome.succeeded && !outcome.inputsChanged)
-        let locked = try await install.review(projectID: fixture.project.id)
+        let locked = try await install.review(fixture.verified())
         #expect(locked.lockfile != nil)
         let next = try await install.execute(approved: locked) { _, _ in }
         #expect(next.succeeded && !next.inputsChanged)
@@ -274,11 +274,11 @@ struct DependencyInstallTests {
         if workspace { try fixture.writeLock() }
         else { try Data().write(to: unrelated.appendingPathComponent(fixture.lock.lastPathComponent)) }
         let install = fixture.backend()
-        let review = try await install.review(projectID: fixture.project.id)
+        let review = try await install.review(fixture.verified())
         #expect((review.lockfile != nil) == workspace)
         try config.write(to: fixture.effectRoot.appendingPathComponent(".npmrc"))
         await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: review) { _, _ in } }
-        await #expect(throws: ProjectMetadata.Diagnostic.self) { try await install.review(projectID: fixture.project.id) }
+        await #expect(throws: ProjectMetadata.Diagnostic.self) { try await install.review(fixture.verified()) }
         #expect(fixture.launches.isEmpty)
     }
 
@@ -287,7 +287,7 @@ struct DependencyInstallTests {
         defer { fixture.remove() }
         for cancel in [false, true] {
             let install = fixture.backend(timeout: cancel ? 20 : 2)
-            let review = try await install.review(projectID: fixture.project.id)
+            let review = try await install.review(fixture.verified())
             let (output, preview) = AsyncStream<Data>.makeStream()
             let task = Task {
                 defer { preview.finish() }
@@ -328,7 +328,7 @@ struct DependencyInstallTests {
             var waiting = hold.makeAsyncIterator()
             _ = await waiting.next()
         })
-        let review = try await install.review(projectID: fixture.project.id)
+        let review = try await install.review(fixture.verified())
         let task = Task {
             defer { signal.finish() }
             return try await install.execute(approved: review) { _, _ in }
@@ -390,6 +390,10 @@ struct DependencyInstallTests {
                 try? FileManager.default.removeItem(at: base)
                 throw error
             }
+        }
+
+        func verified(_ target: Project? = nil) throws -> VerifiedProject {
+            try VerifiedProject(snapshot: ProjectSnapshot(target ?? project), pairing: selection)
         }
 
         func physicalPath(_ url: URL) throws -> String {

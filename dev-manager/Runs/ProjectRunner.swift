@@ -156,9 +156,10 @@ final class ProjectRunner: ObservableObject {
     func finishTermination(success: Bool) { if !success { isTerminating = false } }
 
     @discardableResult
-    func start(project: Project, preferredPairing: ManagedToolchain.Selection? = nil) -> UUID? {
-        guard !isTerminating, !isRecovering, !recoveryBlocked, !recoveredProjectIDs.contains(project.id), setupLeases[project.id] == nil else { return nil }
-        return supervisor.start(project: project, preferredPairing: preferredPairing)
+    func start(_ verified: VerifiedProject, onInvalidated: @escaping @MainActor () -> Void = {}) -> UUID? {
+        let id = verified.snapshot.project.id
+        guard !isTerminating, !isRecovering, !recoveryBlocked, !recoveredProjectIDs.contains(id), setupLeases[id] == nil else { return nil }
+        return supervisor.start(verified, onInvalidated: onInvalidated)
     }
 
     func stop(projectID: UUID) { supervisor.stop(projectID: projectID) }

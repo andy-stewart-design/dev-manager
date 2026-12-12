@@ -102,18 +102,18 @@ func guidedWorkspaceRunsBlockAliasesAndPeersUntilCleanup() async throws {
     let aliasedFirst = Project(id: UUID(), folderPath: alias.path, guidedScript: "dev")
     let runner = makeRunner(journal: RunJournal(url: root.appendingPathComponent("runs.json")))
     await runner.recoverStaleRuns()
-    _ = try #require(runner.start(project: aliasedFirst))
+    _ = try #require(runner.start(try verifiedRunFixture(aliasedFirst)))
     for _ in 0..<100 where runner.state(for: aliasedFirst.id)?.phase == .launching {
         try await Task.sleep(for: .milliseconds(25))
     }
     #expect(runner.state(for: aliasedFirst.id)?.phase == .running)
     for conflicting in [first, second] {
-        #expect(runner.start(project: conflicting) == nil)
+        #expect(runner.start(try verifiedRunFixture(conflicting)) == nil)
         #expect(runner.state(for: conflicting.id)?.message?.contains("overlap") == true)
         #expect(runner.state(for: conflicting.id)?.processID == nil)
     }
     #expect(await runner.stopAll())
-    _ = try #require(runner.start(project: second))
+    _ = try #require(runner.start(try verifiedRunFixture(second)))
     try await waitForInactiveState(runner, projectID: second.id)
     #expect(runner.state(for: second.id)?.phase == .exited)
     #expect(await runner.stopAll())
@@ -154,7 +154,7 @@ func concurrentStopRequestsShareOneCleanupBarrier() async throws {
     let runner = makeRunner(journal: RunJournal(url: root.appendingPathComponent("runs.json")))
 
     await runner.recoverStaleRuns()
-    _ = try #require(runner.start(project: project))
+    _ = try #require(runner.start(try verifiedRunFixture(project)))
     runner.stop(projectID: project.id)
     runner.stop(projectID: project.id)
     #expect(await runner.stopAll())
@@ -175,7 +175,7 @@ func guidedJournalWriteFailureStopsRun() async throws {
     // directory over a dangling link. No permissions assumptions are needed.
     try FileManager.default.createSymbolicLink(at: journalFolder, withDestinationURL: root.appendingPathComponent("absent"))
     try #require(journal.recover()?.isEmpty == true)
-    #expect(runner.start(project: project) != nil)
+    #expect(runner.start(try verifiedRunFixture(project)) != nil)
     try await waitForInactiveState(runner, projectID: project.id)
     let state = runner.state(for: project.id)
     #expect(state?.phase == .failed)
@@ -253,7 +253,7 @@ func highRateShortLinesStayBounded() async throws {
     let runner = makeRunner(journal: RunJournal(url: root.appendingPathComponent("runs.json")))
 
     await runner.recoverStaleRuns()
-    _ = try #require(runner.start(project: project))
+    _ = try #require(runner.start(try verifiedRunFixture(project)))
     try await waitForInactiveState(runner, projectID: project.id)
     let output = runner.output.buffer(for: project.id)
     let retainedBytes = output.entries.reduce(0) { $0 + $1.text.utf8.count }
@@ -272,7 +272,7 @@ func unterminatedOutputIsCappedAndMarked() async throws {
     let runner = makeRunner(journal: RunJournal(url: root.appendingPathComponent("runs.json")))
 
     await runner.recoverStaleRuns()
-    _ = try #require(runner.start(project: project))
+    _ = try #require(runner.start(try verifiedRunFixture(project)))
     try await waitForInactiveState(runner, projectID: project.id)
     let output = runner.output.buffer(for: project.id)
     let retainedBytes = output.entries.reduce(0) { $0 + $1.text.utf8.count }
@@ -286,12 +286,12 @@ func missingExecutableIsVisible() async throws {
     let root = try makeRunnerTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "exit 0")
-    let runner = ProjectRunner(journal: RunJournal(url: root.appendingPathComponent("runs.json")), prepareGuided: { metadata, _, _, _ in
+    let runner = ProjectRunner(journal: RunJournal(url: root.appendingPathComponent("runs.json")), prepareGuided: { verified in
         .init(invocation: .init(executable: root.appendingPathComponent("missing-executable"), arguments: [],
-                                folder: metadata.registeredFolder, environment: [:]), launchDirectory: nil)
+                                folder: verified.snapshot.project.folderURL, environment: [:]), launchDirectory: nil)
     })
     await runner.recoverStaleRuns()
-    _ = try #require(runner.start(project: project))
+    _ = try #require(runner.start(try verifiedRunFixture(project)))
     try await waitForInactiveState(runner, projectID: project.id)
     let state = try #require(runner.state(for: project.id))
     #expect(state.phase == .failed)
@@ -342,9 +342,9 @@ private func fixtureInvocation(folder: URL) -> StructuredInvocation {
 
 @MainActor
 private func makeRunner(journal: RunJournal) -> ProjectRunner {
-    ProjectRunner(journal: journal, prepareGuided: { metadata, script, _, _ in
-        #expect(script == "dev")
-        return .init(invocation: fixtureInvocation(folder: metadata.registeredFolder), launchDirectory: nil)
+    ProjectRunner(journal: journal, prepareGuided: { verified in
+        #expect(verified.script == "dev")
+        return .init(invocation: fixtureInvocation(folder: verified.snapshot.project.folderURL), launchDirectory: nil)
     })
 }
 

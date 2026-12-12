@@ -8,7 +8,7 @@ nonisolated enum WebsiteOpeningPreparation: Sendable {
 
 @MainActor
 final class ProcessSupervisor {
-    typealias GuidedPreparation = @MainActor @Sendable (ProjectMetadata, String, ManagedToolchain.Selection?, GuidedVersions?) async throws -> PreparedScript
+    typealias GuidedPreparation = @MainActor @Sendable (VerifiedProject) async throws -> PreparedScript
     let leases = WorkspaceLeaseRegistry()
     private let output: ProjectOutputHistory
     private let journal: RunJournal
@@ -73,8 +73,9 @@ final class ProcessSupervisor {
     }
 
     @discardableResult
-    func start(project: Project, preferredPairing: ManagedToolchain.Selection? = nil) -> UUID? {
-        guard let script = project.guidedScript else { return nil }
+    func start(_ verified: VerifiedProject, onInvalidated: @escaping @MainActor () -> Void = {}) -> UUID? {
+        let snapshot = verified.snapshot
+        let project = snapshot.project
         guard canStart(projectID: project.id) else {
             if let current = activeRuns[project.id] {
                 current.message = "Start ignored: run \(current.runID.uuidString.prefix(8)) is still owned by Dev Manager. Stop it and wait for cleanup before starting another run."
@@ -84,17 +85,13 @@ final class ProcessSupervisor {
         }
 
         let runID = UUID()
-        let metadata: ProjectMetadata
-        let scope: WorkspaceScope
+        let scope = snapshot.inspection.scope
         do {
-            if let error = project.validationError { throw error }
-            let target = try WorkspaceScope.Directory(project.folderURL)
-            metadata = ProjectMetadataReader.inspect(project.folderURL)
-            scope = try WorkspaceScope(folder: project.folderURL, metadata: metadata)
-            guard target == scope.target else { throw WorkspaceLeaseError.changed }
+            try revalidate(snapshot)
             try leases.acquire(scope, owner: runID)
         } catch {
             stateHandler(project.id, RunState(id: runID, processID: nil, processGroupID: nil, phase: .failed, message: actionableMessage(for: error), cleanupError: nil))
+            if (error as? ManagedStoreError) == .stale { onInvalidated() }
             return nil
         }
 
@@ -103,23 +100,22 @@ final class ProcessSupervisor {
         publish(run)
 
         let prepareGuided = self.prepareGuided
-        run.launchTask = Task.detached(priority: .userInitiated) { [weak self] in
+        run.launchTask = Task(priority: .userInitiated) { [weak self] in
             var prepared: PreparedScript?
             do {
                 try Task.checkCancellation()
                 guard let prepareGuided else {
                     throw ProjectMetadata.Diagnostic(level: .attention, message: "The app-managed tool store is unavailable. No installation was attempted.")
                 }
-                guard metadata.scripts.contains(script), !metadata.diagnostics.contains(where: { $0.level == .attention }) else {
-                    throw metadata.diagnostics.first(where: { $0.level == .attention }) ?? ProjectMetadata.Diagnostic(level: .attention,
-                        message: "The selected script is no longer declared in the project.")
-                }
-                let invocation = try await prepareGuided(metadata, script, preferredPairing, project.guidedVersions)
+                let invocation = try await prepareGuided(verified)
                 prepared = invocation // Retain ownership of the launch directory if commit fails.
-                try await self?.commitLaunch(project: project, scope: scope, metadata: metadata,
-                                             runID: runID, prepared: invocation)
+                try self?.commitLaunch(snapshot, runID: runID, prepared: invocation)
             } catch {
-                await self?.launchCompleted(process: nil, prepared: prepared, project: project, runID: runID, error: error)
+                self?.launchCompleted(process: nil, prepared: prepared, project: project, runID: runID, error: error)
+                if !Task.isCancelled, !(error is CancellationError),
+                   error is ManagedToolchain.Attention || error is ManagedStoreError || (error as? WorkspaceLeaseError) == .changed {
+                    onInvalidated()
+                }
             }
         }
         return runID
@@ -127,13 +123,15 @@ final class ProcessSupervisor {
 
     // App-owned settings edits and Stop also run on the main actor. Do not
     // suspend between the final checks, spawn, and transfer of ownership.
-    private func commitLaunch(project: Project, scope: WorkspaceScope, metadata: ProjectMetadata,
-                              runID: UUID, prepared: PreparedScript) throws {
+    private func commitLaunch(_ snapshot: ProjectSnapshot, runID: UUID, prepared: PreparedScript) throws {
+        let project = snapshot.project
+        let scope = snapshot.inspection.scope
         try Task.checkCancellation()
         guard let run = activeRuns[project.id], run.runID == runID, !run.stopRequested else {
             throw CancellationError()
         }
-        try revalidate(project: project, scope: scope, metadata: metadata, owner: runID)
+        try revalidate(snapshot)
+        try leases.check(scope, owner: runID)
         guard prepared.invocation.folder.path == project.folderURL.path,
               let target = scope.target.ancestry.last else { throw WorkspaceLeaseError.changed }
         let label = prepared.outputCommand.map { "[RUN] \($0)" } ?? "[RUN]"
@@ -142,13 +140,10 @@ final class ProcessSupervisor {
         launchCompleted(process: process, prepared: prepared, project: project, runID: runID, error: nil)
     }
 
-    private func revalidate(project: Project, scope: WorkspaceScope, metadata: ProjectMetadata, owner: UUID) throws {
-        let fresh = ProjectMetadataReader.inspect(project.folderURL)
-        guard try WorkspaceScope(folder: project.folderURL, metadata: fresh) == scope,
-              metadata == fresh, currentProject.map({ $0(project.id) == project }) ?? true else {
-            throw WorkspaceLeaseError.changed
-        }
-        try leases.check(scope, owner: owner)
+    private func revalidate(_ snapshot: ProjectSnapshot) throws {
+        let project = snapshot.project
+        let current: Project? = if let currentProject { currentProject(project.id) } else { project }
+        try snapshot.validate(current: current)
     }
 
     private func launchCompleted(process: SpawnedProcess?, prepared: PreparedScript?, project: Project, runID: UUID, error: Error?) {
@@ -455,6 +450,7 @@ final class ProcessSupervisor {
     }
 
     private func actionableMessage(for error: Error) -> String {
+        if (error as? ManagedStoreError) == .stale { return "Project or tools changed. Check the updated requirements before starting again." }
         if let diagnostic = error as? ProjectMetadata.Diagnostic { return diagnostic.message }
         if let projectError = error as? ProjectValidationError { return projectError.localizedDescription }
         if let launcherError = error as? ProcessLauncherError { return launcherError.localizedDescription }

@@ -10,15 +10,11 @@ struct ProjectDetailView: View {
     let openSetup: () -> Void
 
     private var canRun: Bool {
-        guard runner.canStart(projectID: project.id), project.validationError == nil else { return false }
-        return readyPairing != nil
+        workflow.canStart(projectID: project.id) && project.validationError == nil
     }
 
-    private var readyPairing: ManagedToolchain.Selection? {
-        guard project.guidedScript != nil, let requirements = workflow.states[project.id],
-              requirements.phase == .ready else { return nil }
-        return requirements.summary?.pairing
-    }
+    private var toolsVerified: Bool { workflow.states[project.id]?.readyProject != nil }
+
     private let executionRowMinimumHeight: CGFloat = 32
 
     var body: some View {
@@ -27,7 +23,7 @@ struct ProjectDetailView: View {
                 Section("Environment") {
                     ProjectRequirementsBanner(project: project, script: script, workflow: workflow,
                                               canStart: runner.canStart(projectID: project.id), openSetup: openSetup)
-                    DependencyInstallRow(projectID: project.id, toolsVerified: readyPairing != nil,
+                    DependencyInstallRow(projectID: project.id, toolsVerified: toolsVerified,
                                          history: workflow.lastDependencyInstall(projectID: project.id), workflow: workflow)
                 }
                 executionSection
@@ -84,7 +80,7 @@ struct ProjectDetailView: View {
                 } else {
                     Button("Start", systemImage: "play.fill") {
                         guard canRun else { return }
-                        _ = runner.start(project: project, preferredPairing: readyPairing)
+                        workflow.start(projectID: project.id)
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!canRun)

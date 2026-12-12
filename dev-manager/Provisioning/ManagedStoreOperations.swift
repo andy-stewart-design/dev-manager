@@ -171,37 +171,10 @@ final class ManagedStoreOperations: ObservableObject {
         try await tools.preflight(node: node, manager: manager)
     }
 
-    func prepareGuided(_ metadata: ProjectMetadata, script: String,
-                       preferredPairing: ManagedToolchain.Selection? = nil,
-                       preferredVersions: GuidedVersions? = nil) async throws -> PreparedScript {
+    func prepareGuided(_ verified: VerifiedProject) async throws -> PreparedScript {
         try await withProjectInspection { tools in
-            // Cached setup candidates must not mask missing local facts and skip
-            // offline refresh. Explicit metadata pins still get launch preflight.
-            func resolve() async -> ProjectResolution {
-                let facts = await tools.snapshot()
-                return ProjectResolution.resolve(metadata, using: .init(nodes: facts.nodes, selections: facts.selections),
-                                                 retainingDefaultNode: preferredPairing?.node,
-                                                 retainingDefaultManager: preferredPairing?.manager, preferences: preferredVersions)
-            }
-            var resolution = await resolve()
-            if preferredVersions == nil, resolution.status != .attention, resolution.node == nil {
-                try await tools.refreshOffline(.node)
-                resolution = await resolve()
-            }
-            if preferredVersions == nil, resolution.status != .attention, let node = resolution.node, resolution.manager == nil,
-               let tool = resolution.managerRequirement?.tool {
-                try await tools.refreshOffline(tool, on: node)
-                resolution = await resolve()
-            }
-            if preferredVersions != nil, resolution.status == .deferredDiscovery, resolution.command(for: script) != nil {
-                throw ProjectMetadata.Diagnostic(level: .attention, message: "Set up requirements to choose exact tool versions before running.")
-            }
-            guard resolution.command(for: script) != nil, let node = resolution.node, let manager = resolution.manager else {
-                throw resolution.diagnostics.last ?? ProjectMetadata.Diagnostic(level: .attention,
-                    message: "The selected script or compatible local tools are unavailable. No installation was attempted.")
-            }
-            return try await tools.prepareScript(node: node, manager: manager, registeredFolder: metadata.registeredFolder,
-                                                 script: script, managerRequirement: resolution.managerRequirement)
+            try await tools.prepareScript(verified.pairing, registeredFolder: verified.snapshot.project.folderURL,
+                                          script: verified.script)
         }
     }
 
