@@ -148,7 +148,7 @@ Keep the registered working folder separate from the physical reservation. Do no
 
 ## Acceptance before rollout
 
-These are user-visible checks, not claims that the current build passes them.
+These are manual checks for the project owner to run in a VM using the Release app. They are not part of the automated test suite.
 
 1. **Override a declaration.** On a project specifying Node 22, `engines.node: "<23"` and pnpm, choose Node 24 and npm. Save, relaunch and switch branches. The choices persist. A manager refusal is visible in Output; Dev Manager neither substitutes tools nor edits declarations.
 2. **Start from an empty store.** Preview a project offline, save it, cancel setup, then resume. See exact versions before installation. Approving tools does not install dependencies. Start on a fresh checkout never initiates an install.

@@ -305,7 +305,7 @@ struct ProjectWorkflowTests {
         #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions?.node == selected)
     }
 
-    @Test func settingsCanOverrideExactRequirementsAndRememberChoicesOffline() async throws {
+    @Test func settingsCanOverrideExactDeclarationsAndRememberChoicesOffline() async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
         let folder = try h.folder("override", selector: "22.1.0", extra: #", "packageManager":"pnpm@11.4.0","engines":{"node":"<23"}"#)

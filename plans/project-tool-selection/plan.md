@@ -1,6 +1,6 @@
 # Implement user-selected project tools
 
-[Product spec](spec.md) · **Step 5 implemented · Release acceptance pending** · Baseline: `mise-project-management` at `a0f2f62`
+[Product spec](spec.md) · **Step 6 cleanup and automated checks complete · manual Release acceptance pending** · Baseline: `mise-project-management` at `a0f2f62`
 
 The first milestone is a project that **still starts with the user's chosen tools after a branch switch**. The second is a nested package that **installs dependencies without Dev Manager understanding the workspace**. Ship them together, but review them separately.
 
@@ -82,8 +82,14 @@ Do this before committing to the UI or deleting install safeguards. Use disposab
 
 ## 6. Remove obsolete behavior and verify the release
 
-- [ ] Review remaining uses of `requirements`, `compatible`, `workspace`, `frozen` and `lockfile` in product code, tests and UI copy. Remove dead paths and tests that enforce the old policy. Keep protections for untrusted inputs, unavailable tools, stale approvals, settings and process ownership. Update `README.md` with the new choices, the meaning of Ready and a clear warning that installs can update lockfiles.
-- [ ] Run focused suites with each change. Before rollout run the full `dev-manager` test scheme and Debug and Release builds using isolated derived data. Record any intermittent failures separately; a passing retry isn't an explanation.
+- [x] Review remaining uses of `requirements`, `compatible`, `workspace`, `frozen` and `lockfile` in product code, tests and UI copy. Remove dead paths and tests that enforce the old policy. Keep protections for untrusted inputs, unavailable tools, stale approvals, settings and process ownership. Update `README.md` with the new choices, the meaning of Ready and a clear warning that installs can update lockfiles.
+- [x] Run focused suites with each change. Before rollout run the full `dev-manager` test scheme and Debug and Release builds using isolated derived data. Record any intermittent failures separately; a passing retry isn't an explanation.
+**Automated results:** 47 focused tests passed across the project workflow, dependency install and guided run suites. All 249 tests in 25 suites passed on the full run. Debug and Release builds succeeded with isolated derived data. The earlier intermittent integrity test failure did not recur on this run; its cause remains unresolved.
+
+### Manual Release acceptance — pending
+
+The project owner will perform these checks in a VM. They are separate from the automated test scheme and builds.
+
 - [ ] Walk all [eight acceptance scenarios](spec.md#acceptance-before-rollout) in the normal Release app on a supported Mac. Use real private tools, a fresh profile and copies of older settings. Compare displayed selections with child paths and versions, approved commands with actual working directories, and checkout changes before and after each operation. Include offline relaunch, cancellation, Quit and restart recovery.
 - [ ] Record results by scenario, including manager versions and any intentionally blocked cases. Keep personal paths, credentials and raw project output out of committed evidence. Don't mark a case passed based only on a mocked launch or a successful build.
 

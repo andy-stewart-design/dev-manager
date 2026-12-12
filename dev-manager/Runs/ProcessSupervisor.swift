@@ -446,7 +446,7 @@ final class ProcessSupervisor {
     }
 
     private func actionableMessage(for error: Error) -> String {
-        if (error as? ManagedStoreError) == .stale { return "Project or tools changed. Check the updated requirements before starting again." }
+        if (error as? ManagedStoreError) == .stale { return "The project or tools changed. Review the selected script and tools before starting again." }
         if let diagnostic = error as? ProjectMetadata.Diagnostic { return diagnostic.message }
         if let projectError = error as? ProjectValidationError { return projectError.localizedDescription }
         if let launcherError = error as? ProcessLauncherError { return launcherError.localizedDescription }

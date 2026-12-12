@@ -9,19 +9,27 @@ The settings gear exposes the project folder, its script and versions, and entry
 - macOS 15 or later
 - Apple Silicon and a logged-in administrator for optional machine-changing setup
 - A readable `package.json` with a usable script and npm or pnpm support
-- Project dependencies installed separately from tool setup
 
 Open **Setup** to check Apple developer tools, Homebrew, and the optional GitHub CLI. Setup can hand off Command Line Tools to Apple’s graphical installer and Homebrew.pkg to macOS Installer; Dev Manager does not collect passwords. Check installation again after completing or cancelling either installer. GitHub CLI can be reused or explicitly installed through Homebrew; signing in is separate.
 
 Under **Project tools**, **Install** downloads only the pinned mise binary and verifies it for use in the app’s private store. This action does not require Apple developer tools or Homebrew. **Ready** means private mise is verified, not that Node, package managers, or project dependencies are installed. Setup does not read or edit shell profiles or migrate existing tools or projects.
 
-**Add & Set Up** reads repository metadata, suggests a declared script and compatible Node and npm or pnpm versions, then saves the project and checks requirements. A compatible project can be added even when its tools are missing. Before installing missing tools through private mise, Dev Manager shows the exact versions and asks for separate approval. When project tools are verified, **Install dependencies** reviews the exact command, versions, working folder, and possible shared workspace changes. Approve that review only if you trust the project and its dependency scripts. Cancelling does not undo changes already made.
+## Running a project
 
-Adding a project, setting up tools, and starting a project never install dependencies automatically. Start does not require a prior install through Dev Manager, and a successful install does not mean dependencies are still current. Conflicting work in the same workspace is blocked while an install owns it.
+1. **Add a folder** containing `package.json`. Choose a declared script, Node and a package manager: npm bundled with Node, a separate npm release, or pnpm. Repository files suggest choices; you can override them. Dev Manager does not decide which versions are compatible.
+2. **Add & Set Up** saves the choices. If you picked a request such as **Latest LTS** or **Node 22**, review the exact versions before confirming. Installing missing tools requires approval. Cancelling the review leaves a pending request for later. Once confirmed, versions stay selected across refreshes, branch changes and relaunches. Change them in **Project Settings**. Saving settings does not install anything.
+3. **Ready** on a project means Dev Manager verified the selected tools. It does not mean the project supports them or that dependencies are installed. If the saved script disappears, choose another in **Project Settings** before starting.
+4. **Start** runs the selected script from the registered folder. Check **Output** for errors from the package manager or project. Start doesn't install missing tools or dependencies, require a previous install, or fall back to global tools. Scripts themselves can download or change files. Only run projects you trust.
 
-There is no arbitrary command editor or shell fallback. Previously saved projects with a declared script keep their selection, subject to the current project requirements. If a project says **Needs re-adding**, remove the saved entry and add its folder again if supported. Removing an entry does not change the repository, dependencies, or installed tools.
+There is no arbitrary command editor, shell fallback or interactive terminal.
 
-Dev Manager is not a full interactive PTY terminal.
+## Installing dependencies
+
+**Install dependencies** is a separate approval. Review the command, tools, working folder and reservation. Dev Manager runs `npm install` or `pnpm install` from the registered folder, even in a monorepo. **An install can create or update lockfiles and shared dependencies.** Project and dependency scripts can run with your permissions. Cancelling does not undo changes. A successful install is a record of that run, not a check that dependencies are current.
+
+Ordinarily, an install reserves the physical Git checkout or a standalone folder. If the selected manager may use a workspace, Dev Manager reserves **all projects** instead. Conflicting starts, tool setups and installs must finish before approval and stay blocked through cleanup. This prevents overlapping work in the app; it does not restrict where tools can write. An enclosing workspace outside the reservation, unsafe redirects or project `.npmrc` settings can block Install without blocking Start.
+
+## GitHub CLI
 
 GitHub CLI is optional. When available, browser-based sign-in can be started from the provisioning UI for GitHub.com or an Enterprise host; login requires canonical stable CLI 2.x version 2.81 or newer, the required login flags, and verified post-login status. There is no arbitrary upper minor-version limit; unrecognized output fails closed, and future versions are not blanket-verified. Discovery prefers a version eligible for authentication and retains an older working installation for diagnostics if necessary. Refresh rediscovers `gh`. Each authentication status check reads the current `gh --version` and runs one JSON status command: plain `--json hosts` on stable 2.81–2.102, with `--no-refresh` on stable 2.103+ within major version 2. The CLI may store credentials in plaintext. The user reports successful GitHub.com and Enterprise login happy paths; this is not full acceptance. Cancellation, expiry, privacy, and local regression manual cases are not all confirmed; see the [verification status](plans/_completed/github-cli/plan.md#current-status).
 
@@ -46,6 +54,6 @@ Do not commit private keys, `.p12` files, credentials, or build artifacts.
 
 - The initial baseline covers Vite, Next, and Astro HTTP projects, including delayed startup wrappers; multi-site projects, silent-server fallback, and HTTPS verification remain deferred.
 
-- Existing project settings are read without rewriting them. Explicit saves write schema 3, which older builds reject without replacing the file.
+- Projects saved with settings schemas 1–3 remain visible but inactive. Use **Remove Project** and add the folder again to choose a script and tools. Removal does not delete project files, dependencies or tools. Opening the app does not rewrite settings. Explicit saves use schema 4, which older builds reject.
 
 Plan evidence records are local-only and ignored; historical evidence links in archived plans are not available in a fresh clone. Never commit evidence, authentication transcripts, device codes, tokens, or private authentication JSON.

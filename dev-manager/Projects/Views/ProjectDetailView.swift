@@ -21,7 +21,7 @@ struct ProjectDetailView: View {
         Form {
             if let script = project.guidedScript {
                 Section("Environment") {
-                    ProjectRequirementsBanner(project: project, script: script, workflow: workflow,
+                    ProjectToolsBanner(project: project, script: script, workflow: workflow,
                                               canStart: runner.canStart(projectID: project.id), openSetup: openSetup)
                     DependencyInstallRow(projectID: project.id, toolsVerified: toolsVerified,
                                          history: workflow.lastDependencyInstall(projectID: project.id), workflow: workflow)

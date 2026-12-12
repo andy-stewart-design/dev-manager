@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct ProjectRequirementsBanner: View {
+struct ProjectToolsBanner: View {
     let project: Project
     let script: String
     @ObservedObject var workflow: ProjectWorkflow

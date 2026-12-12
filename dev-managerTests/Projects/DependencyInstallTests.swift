@@ -91,7 +91,7 @@ struct DependencyInstallTests {
         #expect(fixture.launches.isEmpty)
     }
 
-    @Test func lockedFailureNeverRetriesAndMissingApprovalDoesNotLaunch() async throws {
+    @Test func installFailureNeverRetriesAndMissingApprovalDoesNotLaunch() async throws {
         let fixture = try Fixture(tool: .npm, body: #"if read -r line; then exit 22; fi; echo 'input required' >&2; exit 7"#)
         defer { fixture.remove() }
         try fixture.writeLock()
