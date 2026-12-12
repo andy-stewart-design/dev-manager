@@ -9,7 +9,7 @@ struct ContentView: View {
     var managedStore: ManagedStoreOperations? = nil
     var managedStoreIssue: String? = nil
     @State private var selectedProjectID: UUID?
-    @State private var outputSources: [UUID: ProjectOutputSource] = [:]
+    @State private var outputPositions = ProjectOutputPositions()
     @State private var isShowingFolderPicker = false
     @State private var sheet: Sheet?
     @State private var reselectFolder = false
@@ -61,7 +61,7 @@ struct ContentView: View {
             if let selectedProjectID,
                let project = store.projects.first(where: { $0.id == selectedProjectID }) {
                 ProjectDetailView(project: project, store: store, runner: runner, workflow: workflow,
-                                  outputSource: outputSource(for: project.id),
+                                  outputPosition: outputPositions.position(for: project.id),
                                   openSettings: { present(.settings(project)) }, openSetup: { present(.setup) })
                     .id(project.id)
             } else {
@@ -142,21 +142,12 @@ struct ContentView: View {
                     }, onConfirm: {
                         guard canConfirmDependencies(review) else { return }
                         workflow.confirmDependencyInstall(projectID: review.projectID, approvalID: review.disclosure.id)
-                        if workflow.dependencyStates[review.projectID]?.phase == .pending {
-                            outputSources[review.projectID] = .dependencies
-                        }
                         sheet = nil
                     })
             }
         }
-        .onChange(of: runner.states.mapValues(\.id)) { previous, current in
-            for (id, run) in current where run != previous[id] {
-                outputSources[id] = .run
-            }
-        }
         .onChange(of: store.projects) { _, projects in
-            let ids = Set(projects.map(\.id))
-            outputSources = outputSources.filter { ids.contains($0.key) }
+            outputPositions.retain(Set(projects.map(\.id)))
             if let selectedProjectID, projects.contains(where: { $0.id == selectedProjectID }) {
                 return
             }
@@ -165,10 +156,6 @@ struct ContentView: View {
         .onAppear {
             selectedProjectID = selectedProjectID ?? store.projects.first?.id
         }
-    }
-
-    private func outputSource(for id: UUID) -> Binding<ProjectOutputSource> {
-        Binding(get: { outputSources[id] ?? .run }, set: { outputSources[id] = $0 })
     }
 
     private func dependencyProjectName(_ review: DependencyReview) -> String {

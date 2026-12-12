@@ -144,7 +144,7 @@ struct ProjectWorkflowTests {
             """.utf8).write(to: node)
         _ = try #require(h.runner.start(project: project))
         try await h.waitForRunToFinish(project.id)
-        let output = h.runner.state(for: project.id)?.logs.map(\.text).joined() ?? ""
+        let output = h.runner.output.buffer(for: project.id).entries.map(\.text).joined()
         #expect(output.contains("guided-fixture-ok"))
         #expect(output.contains(folder.resolvingSymlinksInPath().path))
         #expect(await h.installs() == ["core:node@24.2.0"])
@@ -648,7 +648,7 @@ struct ProjectWorkflowTests {
             let before = await h.fixture.calls.count
             _ = try #require(h.runner.start(project: project))
             try await h.waitForRunToFinish(project.id)
-            let logs = h.runner.state(for: project.id)?.logs.map(\.text).joined() ?? ""
+            let logs = h.runner.output.buffer(for: project.id).entries.map(\.text).joined()
             #expect(logs.contains("retained-pnpm"))
             let calls = await h.fixture.calls.dropFirst(before)
             #expect(calls.contains { $0.executable == pairing.nodeExecutable && $0.arguments == ["--version"] })

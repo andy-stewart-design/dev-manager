@@ -57,6 +57,50 @@ struct LogBufferTests {
         #expect(buffer.entries.contains { $0.text.contains("unterminated") || $0.text.contains("truncated") })
     }
 
+    @Test("finite output finishes in delivery order and rejects late chunks")
+    @MainActor
+    func finiteOutputInbox() async {
+        var delivered: [String] = []
+        let inbox = OutputInbox { stream, data, eof, _ in
+            delivered.append(eof ? "end \(stream.rawValue)" : String(decoding: data, as: UTF8.self))
+        }
+        inbox.enqueue(stream: .stdout, data: Data("first".utf8), eof: false)
+        inbox.enqueue(stream: .stderr, data: Data("second".utf8), eof: false)
+        inbox.finish()
+        inbox.enqueue(stream: .stdout, data: Data("late".utf8), eof: false)
+        await Task.yield()
+        #expect(delivered == ["first", "second", "end stdout", "end stderr"])
+    }
+
+    @Test("EOF finishes retained partials without restoring evicted text", arguments: [false, true], [false, true])
+    @MainActor
+    func partialEOF(evicted: Bool, incompleteUTF8: Bool) {
+        let buffer = LogBuffer()
+        let accumulator = RunOutputAccumulator()
+        let runID = UUID()
+        var data = Data("partial".utf8)
+        if incompleteUTF8 { data.append(contentsOf: "🙂".utf8.prefix(2)) }
+        accumulator.consume(data: data, stream: .stdout, runID: runID, logBuffer: buffer)
+        let preview = buffer.entries.first
+        #expect(preview?.text == "partial")
+
+        if evicted {
+            buffer.append(runID: runID, stream: .stderr,
+                          text: String(repeating: "x", count: LogBuffer.maximumBytes) + "\n")
+            #expect(!buffer.entries.contains { $0.id == preview?.id })
+        }
+        accumulator.finish(stream: .stdout, runID: runID, logBuffer: buffer)
+
+        let entries = buffer.entries.filter { $0.stream == .stdout }
+        let suffix = incompleteUTF8 ? "�\n" : "\n"
+        if evicted {
+            #expect(entries.map(\.text) == (incompleteUTF8 ? [suffix] : []))
+        } else {
+            #expect(entries.map(\.text) == ["partial" + suffix])
+            #expect(entries.first?.id == preview?.id)
+        }
+    }
+
     @Test("partial lines preserve split UTF8 CR progress blanks and stream order")
     @MainActor
     func partialLineSemantics() {

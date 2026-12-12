@@ -44,7 +44,7 @@ struct ManagedInvocationTests {
         #expect(result.stdout == literal + "\n" + local.appendingPathComponent("other").path + "\n")
     }
 
-    @Test func streamsBoundedPreviewsWithoutChangingCapture() async {
+    @Test func streamsLiveOutputWithoutChangingBoundedCapture() async {
         let counts = OSAllocatedUnfairLock(initialState: [0, 0])
         let invocation = StructuredInvocation(executable: URL(fileURLWithPath: "/bin/sh"),
             arguments: ["-c", "exec 3>&2; /bin/dd if=/dev/zero bs=4096 count=20 2>/dev/null; /bin/dd if=/dev/zero bs=4096 count=20 2>/dev/null >&3"],
@@ -56,7 +56,7 @@ struct ManagedInvocationTests {
         #expect(result.succeeded)
         #expect(result.stdoutTruncated && result.stderrTruncated)
         #expect(result.stdout.utf8.count == 12_000 && result.stderr.utf8.count == 12_000)
-        #expect(counts.withLock { $0 } == [65_536, 65_536])
+        #expect(counts.withLock { $0 } == [20 * 4096, 20 * 4096])
     }
 
     @Test func checkedWorkingDirectoryRejectsReplacement() async throws {

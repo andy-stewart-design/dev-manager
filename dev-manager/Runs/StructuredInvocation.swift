@@ -16,7 +16,7 @@ nonisolated struct StructuredInvocation: Sendable {
               environment.allSatisfy({ !$0.key.isEmpty && !$0.key.contains("=") && !$0.key.contains("\0") && !$0.value.contains("\0") })
     }
 
-    /// Optionally deliver up to 64 KiB per stream without changing final capture.
+    /// Optionally deliver live chunks without changing final capture.
     func run(timeout: TimeInterval, target: WorkspaceScope.Directory.Identity? = nil,
              onOutput: ProvisioningOutputCallback? = nil) async -> ProvisioningProcessResult {
         guard isValid, timeout.isFinite, timeout > 0 else {
@@ -32,6 +32,13 @@ nonisolated struct StructuredInvocation: Sendable {
 nonisolated struct PreparedScript: Sendable {
     let invocation: StructuredInvocation
     let launchDirectory: URL?
+    let outputCommand: String?
+
+    init(invocation: StructuredInvocation, launchDirectory: URL?, outputCommand: String? = nil) {
+        self.invocation = invocation
+        self.launchDirectory = launchDirectory
+        self.outputCommand = outputCommand
+    }
 
     func removeLaunchDirectory() throws {
         guard let launchDirectory else { return }

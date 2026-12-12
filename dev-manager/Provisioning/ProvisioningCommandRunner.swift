@@ -59,26 +59,15 @@ nonisolated enum ProvisioningStdoutCapture: Sendable {
 /// The callback must return promptly; don't enqueue a separate actor task per chunk.
 typealias ProvisioningOutputCallback = @Sendable (ProvisioningOwnedProcess.Stream, Data) -> Void
 
-nonisolated private final class ProvisioningOutputPreview: @unchecked Sendable {
+nonisolated private final class ProvisioningOutputRelay: @unchecked Sendable {
     private let lock = NSLock()
     private let callback: ProvisioningOutputCallback
-    private var stdoutRemaining = 64 * 1024
-    private var stderrRemaining = 64 * 1024
 
     init(_ callback: @escaping ProvisioningOutputCallback) { self.callback = callback }
 
     func append(_ data: Data, stream: ProvisioningOwnedProcess.Stream) {
         lock.lock(); defer { lock.unlock() }
-        let count: Int
-        switch stream {
-        case .stdout:
-            count = min(stdoutRemaining, data.count)
-            stdoutRemaining -= count
-        case .stderr:
-            count = min(stderrRemaining, data.count)
-            stderrRemaining -= count
-        }
-        if count > 0 { callback(stream, data.prefix(count)) }
+        callback(stream, data)
     }
 }
 
@@ -205,7 +194,7 @@ nonisolated enum ProvisioningCommandRunner {
                         executableURL: executableURL, arguments: arguments, environment: childEnvironment,
                         label: nil, timeout: timeout, commandCancellation: state,
                         workingDirectory: isolatedWorkingDirectory, stdoutCapture: stdoutCapture,
-                        target: target, preview: onOutput.map(ProvisioningOutputPreview.init)))
+                        target: target, outputRelay: onOutput.map(ProvisioningOutputRelay.init)))
                 }
             }
         } onCancel: { state.cancel() }
@@ -242,7 +231,7 @@ nonisolated enum ProvisioningCommandRunner {
         workingDirectory: URL? = nil,
         stdoutCapture: ProvisioningStdoutCapture = .diagnosticTail,
         target: WorkspaceScope.Directory.Identity? = nil,
-        preview: ProvisioningOutputPreview? = nil
+        outputRelay: ProvisioningOutputRelay? = nil
     ) -> ProvisioningProcessResult {
         if commandCancellation?.isCancelled == true {
             return .init(succeeded: false, stdout: "", stderr: "", terminationStatus: -1, timedOut: false, cancelled: true)
@@ -270,12 +259,12 @@ nonisolated enum ProvisioningCommandRunner {
         let drains = DispatchGroup()
         drains.enter()
         DispatchQueue.global(qos: .utility).async {
-            drain(spawned.stdout, into: collector, stream: .stdout, cancellation: cancellation, preview: preview)
+            drain(spawned.stdout, into: collector, stream: .stdout, cancellation: cancellation, outputRelay: outputRelay)
             drains.leave()
         }
         drains.enter()
         DispatchQueue.global(qos: .utility).async {
-            drain(spawned.stderr, into: collector, stream: .stderr, cancellation: cancellation, preview: preview)
+            drain(spawned.stderr, into: collector, stream: .stderr, cancellation: cancellation, outputRelay: outputRelay)
             drains.leave()
         }
 
@@ -623,7 +612,7 @@ nonisolated enum ProvisioningCommandRunner {
         into collector: ProvisioningOutputCollector,
         stream: ProvisioningOutputCollector.OutputStream,
         cancellation: ProvisioningDrainCancellation,
-        preview: ProvisioningOutputPreview?
+        outputRelay: ProvisioningOutputRelay?
     ) {
         defer { close(descriptor) }
         var buffer = [UInt8](repeating: 0, count: 4096)
@@ -645,7 +634,7 @@ nonisolated enum ProvisioningCommandRunner {
                 if count > 0 {
                     let data = Data(buffer.prefix(count))
                     collector.append(data, stream: stream)
-                    preview?.append(data, stream: stream == .stdout ? .stdout : .stderr)
+                    outputRelay?.append(data, stream: stream == .stdout ? .stdout : .stderr)
                     continue
                 }
                 if count == 0 { return }

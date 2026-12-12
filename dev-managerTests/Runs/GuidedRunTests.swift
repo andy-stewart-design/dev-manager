@@ -24,12 +24,12 @@ struct GuidedRunTests {
         let run = try #require(runner.start(project: project))
         #expect(runner.start(project: project) == nil)
         try await until {
-            guard let logs = runner.state(for: project.id)?.logs else { return false }
+            let logs = runner.output.buffer(for: project.id).entries
             return logs.filter { $0.stream == .stdout }.count == 3 &&
                 logs.contains { $0.stream == .stderr && $0.text == "stderr-ok\n" }
         }
         let live = try #require(runner.state(for: project.id))
-        let stdout = live.logs.filter { $0.stream == .stdout }.map(\.text)
+        let stdout = runner.output.buffer(for: project.id).entries.filter { $0.stream == .stdout }.map(\.text)
         #expect(stdout.first?.contains(folder.resolvingSymlinksInPath().path) == true)
         #expect(Array(stdout.dropFirst()) == [argument + "\n", environmentValue + "\n"])
         #expect(live.phase == .running)
@@ -95,7 +95,7 @@ struct GuidedRunTests {
         let journal = RunJournal(url: folder.appendingPathComponent("runs.json"))
         weak var owner: ProcessSupervisor?
         var stopRequested = false
-        let supervisor = ProcessSupervisor(journal: journal, prepareGuided: { metadata, _, _, _ in
+        let supervisor = ProcessSupervisor(journal: journal, output: .init(), prepareGuided: { metadata, _, _, _ in
             .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["30"],
                                     folder: metadata.registeredFolder, environment: [:]), launchDirectory: nil)
         }, stateHandler: { id, state in
@@ -129,7 +129,7 @@ struct GuidedRunTests {
         let state = try #require(runner.state(for: project.id))
         #expect(state.phase == .failed)
         #expect(state.message?.contains("status 7") == true)
-        #expect(state.logs.contains { $0.stream == .stderr && $0.text.contains("early stderr") })
+        #expect(runner.output.buffer(for: project.id).entries.contains { $0.stream == .stderr && $0.text.contains("early stderr") })
         #expect(preparations == 1)
     }
 

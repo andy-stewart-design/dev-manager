@@ -1,8 +1,45 @@
+import Combine
 import Foundation
 
 /// Main-actor-owned retained output. It never writes to disk and is capped per project.
 @MainActor
-final class LogBuffer {
+final class ProjectOutputHistory {
+    private var buffers: [UUID: LogBuffer] = [:]
+
+    func buffer(for projectID: UUID) -> LogBuffer {
+        if let buffer = buffers[projectID] { return buffer }
+        let buffer = LogBuffer()
+        buffers[projectID] = buffer
+        return buffer
+    }
+
+    func remove(projectID: UUID) { buffers[projectID] = nil }
+}
+
+@MainActor
+final class LogBuffer: ObservableObject {
+    @Published private(set) var revision = 0
+    private(set) var clearGeneration = 0
+
+    func publish() { revision += 1 }
+
+    func begin(_ label: String, operationID: UUID) {
+        appendRaw(RunLogEntry(runID: operationID, stream: nil, text: label + "\n"))
+        trimIfNeeded(runID: operationID, stream: nil)
+        publish()
+    }
+
+    func clear() {
+        storage.removeAll()
+        headIndex = 0
+        entryIndices.removeAll()
+        truncationMarkerID = nil
+        byteCount = 0
+        didTruncate = false
+        clearGeneration += 1
+        publish()
+    }
+
     static let maximumBytes = 2 * 1024 * 1024
     /// A byte cap alone is not enough for output made of thousands of tiny lines.
     /// Keep the retained representation bounded by both bytes and entry metadata.
@@ -16,6 +53,8 @@ final class LogBuffer {
     private var truncationMarkerID: UUID?
     private var byteCount = 0
     private(set) var didTruncate = false
+
+    var isEmpty: Bool { activeEntryCount == 0 }
 
     var entries: [RunLogEntry] {
         Array(storage[headIndex..<storage.endIndex])
@@ -50,14 +89,14 @@ final class LogBuffer {
     }
 
     @discardableResult
-    func finishPartial(entryID: UUID) -> Bool {
-        guard let index = entryIndices[entryID], index >= headIndex else { return false }
-        let oldText = storage[index].text
-        let text = oldText.hasSuffix("\n") ? oldText : oldText + "\n"
-        storage[index] = RunLogEntry(id: entryID, runID: storage[index].runID, stream: storage[index].stream, text: text)
-        byteCount += text.utf8.count - oldText.utf8.count
-        trimIfNeeded(runID: storage[index].runID, stream: storage[index].stream)
-        return entryIndices[entryID] != nil
+    func finishPartial(entryID: UUID, replacingTextWith replacement: String? = nil) -> Bool {
+        guard let index = entryIndices[entryID] else { return false }
+        let entry = storage[index]
+        let text = (replacement ?? entry.text) + "\n"
+        storage[index] = RunLogEntry(id: entryID, runID: entry.runID, stream: entry.stream, text: text)
+        byteCount += text.utf8.count - entry.text.utf8.count
+        trimIfNeeded(runID: entry.runID, stream: entry.stream)
+        return true
     }
 
     func snapshot() -> ([RunLogEntry], Bool) {
@@ -70,7 +109,7 @@ final class LogBuffer {
         byteCount += entry.text.utf8.count
     }
 
-    private func trimIfNeeded(runID: UUID, stream: RunOutputStream) {
+    private func trimIfNeeded(runID: UUID, stream: RunOutputStream?) {
         guard byteCount > Self.maximumBytes || activeEntryCount > Self.maximumEntries else { return }
         didTruncate = true
 
@@ -146,11 +185,22 @@ final class LogBuffer {
 @MainActor
 final class RunOutputAccumulator {
     private static let maximumIncompleteLineBytes = 64 * 1024
+    private var clearGeneration = 0
+
+    private func discardClearedPartials(in buffer: LogBuffer) {
+        guard clearGeneration != buffer.clearGeneration else { return }
+        clearGeneration = buffer.clearGeneration
+        partialLines.removeAll()
+        partialEntryIDs.removeAll()
+        partialLineDroppedBytes.removeAll()
+    }
+
     private var partialLines: [RunOutputStream: Data] = [:]
     private var partialEntryIDs: [RunOutputStream: UUID] = [:]
     private var partialLineDroppedBytes: [RunOutputStream: Int] = [:]
 
     func consume(data: Data, stream: RunOutputStream, runID: UUID, logBuffer: LogBuffer) {
+        discardClearedPartials(in: logBuffer)
         var remainder = partialLines[stream] ?? Data()
         var cursor = data.startIndex
 
@@ -168,7 +218,7 @@ final class RunOutputAccumulator {
             if data[delimiter] == 10 {
                 if remainder.isEmpty {
                     if let entryID = partialEntryIDs.removeValue(forKey: stream) {
-                        _ = logBuffer.finishPartial(entryID: entryID)
+                        logBuffer.finishPartial(entryID: entryID)
                     } else {
                         // LF still represents a real blank output line.
                         appendLine(remainder, stream: stream, runID: runID, logBuffer: logBuffer)
@@ -177,7 +227,9 @@ final class RunOutputAccumulator {
                     // A CR or an earlier chunk exposed this as progress. Update that
                     // one entry once, then finish it; do not create a second row.
                     publishPartial(remainder, stream: stream, runID: runID, logBuffer: logBuffer)
-                    _ = finishCurrentPartial(stream: stream, runID: runID, logBuffer: logBuffer)
+                    if let entryID = partialEntryIDs.removeValue(forKey: stream) {
+                        logBuffer.finishPartial(entryID: entryID)
+                    }
                 } else {
                     // Complete LF-terminated lines do not need a temporary upsert.
                     appendLine(remainder, stream: stream, runID: runID, logBuffer: logBuffer)
@@ -206,15 +258,18 @@ final class RunOutputAccumulator {
     }
 
     func finish(stream: RunOutputStream, runID: UUID, logBuffer: LogBuffer) {
-        if let remainder = partialLines.removeValue(forKey: stream), !remainder.isEmpty {
-            if partialEntryIDs[stream] != nil {
-                publishPartial(remainder, stream: stream, runID: runID, logBuffer: logBuffer)
-                _ = finishCurrentPartial(stream: stream, runID: runID, logBuffer: logBuffer)
-            } else {
-                appendLine(remainder, stream: stream, runID: runID, logBuffer: logBuffer)
-            }
-        } else if let entryID = partialEntryIDs.removeValue(forKey: stream) {
-            _ = logBuffer.finishPartial(entryID: entryID)
+        discardClearedPartials(in: logBuffer)
+        let remainder = partialLines.removeValue(forKey: stream) ?? Data()
+        let visibleCount = partialDisplayByteCount(remainder)
+        let pending = remainder.dropFirst(visibleCount)
+        // Already displayed bytes may have aged out. Only bytes withheld from
+        // the partial preview (e.g. an incomplete UTF-8 sequence) are new at EOF.
+        let finished = partialEntryIDs.removeValue(forKey: stream).map { entryID in
+            logBuffer.finishPartial(entryID: entryID, replacingTextWith:
+                pending.isEmpty ? nil : String(decoding: remainder, as: UTF8.self))
+        } ?? false
+        if !finished, !pending.isEmpty {
+            appendLine(pending, stream: stream, runID: runID, logBuffer: logBuffer)
         }
         if let dropped = partialLineDroppedBytes.removeValue(forKey: stream), dropped > 0 {
             logBuffer.append(runID: runID, stream: stream, text: "[Dev Manager truncated \(dropped) bytes from an unterminated line.]\n")
@@ -222,17 +277,10 @@ final class RunOutputAccumulator {
     }
 
     private func publishPartial(_ data: Data, stream: RunOutputStream, runID: UUID, logBuffer: LogBuffer) {
-        guard !data.isEmpty else { return }
-        let text = partialDisplayText(data)
+        let text = String(decoding: data.prefix(partialDisplayByteCount(data)), as: UTF8.self)
         guard !text.isEmpty else { return }
         let entryID = logBuffer.upsertPartial(runID: runID, stream: stream, text: text, entryID: partialEntryIDs[stream])
         partialEntryIDs[stream] = entryID
-    }
-
-    private func finishCurrentPartial(stream: RunOutputStream, runID: UUID, logBuffer: LogBuffer) -> Bool {
-        guard let entryID = partialEntryIDs.removeValue(forKey: stream) else { return false }
-        if logBuffer.finishPartial(entryID: entryID) { return true }
-        return false
     }
 
     private func appendLine(_ data: Data, stream: RunOutputStream, runID: UUID, logBuffer: LogBuffer) {
@@ -241,7 +289,7 @@ final class RunOutputAccumulator {
         logBuffer.append(runID: runID, stream: stream, text: line + "\n")
     }
 
-    private func partialDisplayText(_ data: Data) -> String {
+    private func partialDisplayByteCount(_ data: Data) -> Int {
         let bytes = Array(data)
         var trailingStart = bytes.count
         var continuationCount = 0
@@ -260,6 +308,6 @@ final class RunOutputAccumulator {
             if expectedCount > continuationCount { validEnd = trailingStart - 1 }
             else if expectedCount < continuationCount { validEnd = trailingStart }
         }
-        return String(decoding: bytes.prefix(validEnd), as: UTF8.self)
+        return validEnd
     }
 }

@@ -7,6 +7,7 @@ final class ProjectRunner: ObservableObject {
     @Published private(set) var states: [UUID: RunState] = [:]
     @Published private(set) var isTerminating = false
     @Published private(set) var isRecovering = true
+    let output = ProjectOutputHistory()
     private let journal: RunJournal
     private var supervisor: ProcessSupervisor!
     private var recoveryTask: Task<Void, Never>?
@@ -22,7 +23,7 @@ final class ProjectRunner: ObservableObject {
     init(journal: RunJournal = .init(), prepareGuided: ProcessSupervisor.GuidedPreparation? = nil,
          currentProject: (@MainActor (UUID) -> Project?)? = nil) {
         self.journal = journal
-        self.supervisor = ProcessSupervisor(journal: journal, prepareGuided: prepareGuided, currentProject: currentProject) { [weak self] projectID, state in
+        self.supervisor = ProcessSupervisor(journal: journal, output: output, prepareGuided: prepareGuided, currentProject: currentProject) { [weak self] projectID, state in
             self?.states[projectID] = state
         }
     }

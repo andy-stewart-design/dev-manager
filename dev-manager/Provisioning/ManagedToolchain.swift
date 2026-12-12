@@ -52,6 +52,16 @@ actor ManagedToolchain {
         let executable: URL
         let arguments: [String]
 
+        var outputCommand: String {
+            let npm = selection.manager.tool == .npm
+            // Show the package operation and lockfile policy, not private tool paths
+            // or the app's internal package-manager startup controls.
+            let summary = npm ? Array(arguments.dropFirst()) : arguments.filter {
+                $0 == "install" || $0 == "--frozen-lockfile" || $0 == "--no-frozen-lockfile"
+            }
+            return ([selection.manager.tool.rawValue] + summary).joined(separator: " ")
+        }
+
         fileprivate init(selection: Selection, executable: URL, arguments: [String]) {
             self.selection = selection
             self.executable = executable
@@ -837,6 +847,7 @@ actor ManagedToolchain {
             facts.selections.append(selection)
             try Task.checkCancellation()
             let arguments: [String]
+            let outputCommand: String?
             switch workload {
             case .install(let install):
                 // Only this literal launch gets network access. Probes and Run
@@ -844,12 +855,16 @@ actor ManagedToolchain {
                 env["npm_config_offline"] = "false"
                 if !npm { env["pnpm_config_offline"] = "false" }
                 arguments = install.arguments
+                outputCommand = nil
             case .script(let script):
                 arguments = controls + [npm ? "run-script" : "run", "--", script]
+                let displayScript = script.allSatisfy { $0.isLetter || $0.isNumber || "-_.:".contains($0) }
+                    ? script : script.debugDescription
+                outputCommand = "\(pin.tool.rawValue) run \(displayScript)"
             }
             cleanup = false
             return .init(invocation: .init(executable: executable, arguments: arguments, folder: folder,
-                                           environment: env), launchDirectory: launch)
+                                           environment: env), launchDirectory: launch, outputCommand: outputCommand)
         } catch Attention.cleanupUnconfirmed(let phase) {
             cleanup = false
             throw Attention.cleanupUnconfirmed(phase)

@@ -3,7 +3,7 @@ import Foundation
 
 /// A bounded handoff between pipe queues and the main actor. At most one main-actor
 /// drain task exists per run, and old data is dropped with accounting under pressure.
-final class OutputInbox: @unchecked Sendable {
+nonisolated final class OutputInbox: @unchecked Sendable {
     static let maximumPendingBytes = 256 * 1024
 
     private struct Chunk {
@@ -18,6 +18,7 @@ final class OutputInbox: @unchecked Sendable {
     private var pendingBytes = 0
     private var droppedBytes: [RunOutputStream: Int] = [:]
     private var drainScheduled = false
+    private var isFinished = false
     private let deliver: @MainActor (RunOutputStream, Data, Bool, Int) -> Void
     private static let maximumChunksPerTurn = 8
     private static let maximumBytesPerTurn = 128 * 1024
@@ -28,6 +29,7 @@ final class OutputInbox: @unchecked Sendable {
 
     func enqueue(stream: RunOutputStream, data: Data, eof: Bool) {
         lock.lock()
+        guard !isFinished else { lock.unlock(); return }
         if !data.isEmpty {
             queue.append(Chunk(stream: stream, data: data, eof: false, droppedBytes: 0))
             pendingBytes += data.count
@@ -50,8 +52,20 @@ final class OutputInbox: @unchecked Sendable {
         }
     }
 
+    /// Seal the finite producer before releasing its operation's lease.
+    /// A drain worker that survives a cleanup timeout must not publish late text.
     @MainActor
-    private func drain() {
+    func finish() {
+        lock.lock()
+        isFinished = true
+        queue.append(Chunk(stream: .stdout, data: Data(), eof: true, droppedBytes: 0))
+        queue.append(Chunk(stream: .stderr, data: Data(), eof: true, droppedBytes: 0))
+        lock.unlock()
+        drain(toEnd: true)
+    }
+
+    @MainActor
+    private func drain(toEnd: Bool = false) {
         var chunksDelivered = 0
         var bytesDelivered = 0
         while true {
@@ -76,10 +90,10 @@ final class OutputInbox: @unchecked Sendable {
                 bytesDelivered += chunk.data.count
             }
 
-            // A delivery publishes a full run snapshot on the main actor. Yield
+            // A delivery can update the visible history on the main actor. Yield
             // periodically so controls and lifecycle callbacks get a turn even
             // when readers keep filling the bounded inbox.
-            if chunksDelivered >= Self.maximumChunksPerTurn || bytesDelivered >= Self.maximumBytesPerTurn {
+            if !toEnd && (chunksDelivered >= Self.maximumChunksPerTurn || bytesDelivered >= Self.maximumBytesPerTurn) {
                 Task { @MainActor [weak self] in self?.drain() }
                 return
             }

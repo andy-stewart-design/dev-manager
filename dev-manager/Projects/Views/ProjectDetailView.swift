@@ -5,7 +5,7 @@ struct ProjectDetailView: View {
     let store: ProjectStore
     @ObservedObject var runner: ProjectRunner
     @ObservedObject var workflow: ProjectWorkflow
-    @Binding var outputSource: ProjectOutputSource
+    let outputPosition: ProjectOutputPositions.Position
     let openSettings: () -> Void
     let openSetup: () -> Void
 
@@ -109,33 +109,8 @@ struct ProjectDetailView: View {
         }
     }
 
-    @ViewBuilder
     private var outputSection: some View {
-        let state = runner.state(for: project.id)
-        let install = workflow.dependencyStates[project.id]
-        Section("Output") {
-            if let install, install.hasOutputHistory {
-                VStack(alignment: .leading, spacing: 8) {
-                    if state != nil {
-                        Picker("Output source", selection: $outputSource) {
-                            Text("Run").tag(ProjectOutputSource.run)
-                            Text("Dependency install").tag(ProjectOutputSource.dependencies)
-                        }
-                        .pickerStyle(.menu)
-                        .controlSize(.small)
-                    } else {
-                        Text("Dependency install").font(.caption).foregroundStyle(.secondary)
-                    }
-                    if state == nil || outputSource == .dependencies {
-                        DependencyInstallOutputView(projectID: project.id, workflow: workflow,
-                                                    isInstalling: install.isProducingOutput)
-                    } else {
-                        ProjectOutputView(state: state)
-                    }
-                }
-            } else {
-                ProjectOutputView(state: state)
-            }
-        }
+        ProjectOutputSection(buffer: runner.output.buffer(for: project.id), position: outputPosition,
+                             state: runner.state(for: project.id))
     }
 }

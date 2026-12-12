@@ -27,18 +27,14 @@ enum RunOutputStream: String, Sendable {
 struct RunLogEntry: Identifiable, Equatable, Sendable {
     let id: UUID
     let runID: UUID
-    let stream: RunOutputStream
+    let stream: RunOutputStream?
     let text: String
 
-    init(id: UUID = UUID(), runID: UUID, stream: RunOutputStream, text: String) {
+    init(id: UUID = UUID(), runID: UUID, stream: RunOutputStream?, text: String) {
         self.id = id
         self.runID = runID
         self.stream = stream
         self.text = text
-    }
-
-    var label: String {
-        "\(runID.uuidString.prefix(8)) \(stream.rawValue)"
     }
 }
 
@@ -47,8 +43,6 @@ struct RunState: Identifiable, Equatable, Sendable {
     let processID: Int32?
     let processGroupID: Int32?
     let phase: RunPhase
-    let logs: [RunLogEntry]
-    let didTruncateLogs: Bool
     let message: String?
     let cleanupError: String?
     let siteState: SiteDiscoveryState
@@ -56,15 +50,13 @@ struct RunState: Identifiable, Equatable, Sendable {
     let siteActionError: String?
 
     init(id: UUID, processID: Int32?, processGroupID: Int32?, phase: RunPhase,
-         logs: [RunLogEntry], didTruncateLogs: Bool, message: String?, cleanupError: String?,
+         message: String?, cleanupError: String?,
          siteState: SiteDiscoveryState = .inactive, isOpeningWebsite: Bool = false,
          siteActionError: String? = nil) {
         self.id = id
         self.processID = processID
         self.processGroupID = processGroupID
         self.phase = phase
-        self.logs = logs
-        self.didTruncateLogs = didTruncateLogs
         self.message = message
         self.cleanupError = cleanupError
         self.siteState = siteState

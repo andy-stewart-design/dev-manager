@@ -1,104 +1,209 @@
+import AppKit
 import SwiftUI
 
-enum ProjectOutputSource: Hashable {
-    case run, dependencies
-}
-
-extension ProjectWorkflow.DependencyState {
-    var isProducingOutput: Bool {
-        phase == .pending || phase == .working || (phase == .cancelling && scope != nil)
+/// Window-local reading positions. A nil anchor means follow the tail.
+@MainActor
+final class ProjectOutputPositions {
+    struct Anchor {
+        let entryID: UUID
+        let offset: Int
+        let verticalOffset: CGFloat
     }
 
-    var hasOutputHistory: Bool {
-        switch phase {
-        case .pending, .working, .cancelling, .succeeded, .failed, .cancelled, .unresolved:
-            disclosure != nil
-        case .reviewing, .approval:
-            false
-        }
+    final class Position {
+        var anchor: Anchor?
+        var clearGeneration = 0
+    }
+
+    private var positions: [UUID: Position] = [:]
+
+    func position(for projectID: UUID) -> Position {
+        if let position = positions[projectID] { return position }
+        let position = Position()
+        positions[projectID] = position
+        return position
+    }
+
+    func retain(_ projectIDs: Set<UUID>) {
+        positions = positions.filter { projectIDs.contains($0.key) }
     }
 }
 
-/// Bounded terminal output for the selected project. The parent owns the Output
-/// section so lifecycle and discovery content remain grouped separately.
-struct ProjectOutputView: View {
+struct ProjectOutputSection: View {
+    @ObservedObject var buffer: LogBuffer
+    let position: ProjectOutputPositions.Position
     let state: RunState?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    if let state, !state.logs.isEmpty {
-                        LazyVStack(alignment: .leading, spacing: 3) {
-                            ForEach(state.logs) { entry in
-                                Text("[\(entry.label)] \(entry.text)")
-                                    .font(.system(.caption, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                    } else {
-                        Text(state?.isActive == true ? "Waiting for output…" : "No output yet.")
+        Section {
+            VStack(alignment: .leading, spacing: 4) {
+                Group {
+                    if buffer.isEmpty {
+                        Text("No output yet.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        OutputTextView(buffer: buffer, revision: buffer.revision, position: position)
                     }
                 }
-                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: 280, alignment: .top)
+                if let cleanupError = state?.cleanupError {
+                    Label(cleanupError, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
             }
-            .frame(height: 280)
-            .background(.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-
-            if state?.didTruncateLogs == true {
-                Label("Older output was trimmed after the 2 MiB per-project log limit.", systemImage: "scissors")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-            if let cleanupError = state?.cleanupError {
-                Label(cleanupError, systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
+        } header: {
+            HStack {
+                Text("Output")
+                Spacer()
+                Button("Clear") {
+                    position.anchor = nil
+                    buffer.clear()
+                }
+                .buttonStyle(.borderless)
+                .disabled(buffer.isEmpty)
+                .accessibilityLabel("Clear output")
             }
         }
     }
 }
 
-struct DependencyInstallOutputView: View {
-    let projectID: UUID
-    @ObservedObject var workflow: ProjectWorkflow
-    let isInstalling: Bool
+/// Keep one selectable text document, rather than laying out a view for each line.
+private struct OutputTextView: NSViewRepresentable {
+    let buffer: LogBuffer
+    let revision: Int
+    let position: ProjectOutputPositions.Position
 
-    var body: some View {
-        ScrollView {
-            if isInstalling {
-                TimelineView(.periodic(from: .now, by: 0.5)) { _ in output }
+    func makeNSView(context: Context) -> OutputScrollView {
+        OutputScrollView(position: position)
+    }
+
+    func updateNSView(_ view: OutputScrollView, context: Context) {
+        view.update(buffer: buffer, revision: revision)
+    }
+}
+
+private final class OutputScrollView: NSScrollView {
+    private let position: ProjectOutputPositions.Position
+    private let output = NSTextView(frame: .zero)
+    private let font = NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+    private var revision: Int?
+    private var entries: [RunLogEntry] = []
+    private var starts: [Int] = []
+    private var restoring = false
+
+    init(position: ProjectOutputPositions.Position) {
+        self.position = position
+        super.init(frame: .zero)
+        drawsBackground = false
+        hasVerticalScroller = true
+        autohidesScrollers = true
+        output.drawsBackground = false
+        output.isEditable = false
+        output.isSelectable = true
+        output.isRichText = false
+        output.font = font
+        output.textColor = .labelColor
+        output.textContainerInset = .zero
+        output.textContainer?.lineFragmentPadding = 0
+        output.textContainer?.widthTracksTextView = true
+        output.isVerticallyResizable = true
+        output.autoresizingMask = [.width]
+        output.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        output.setAccessibilityLabel("Project output")
+        documentView = output
+        contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(rememberPosition),
+                                               name: NSView.boundsDidChangeNotification, object: contentView)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func update(buffer: LogBuffer, revision: Int) {
+        guard self.revision != revision else { return }
+        self.revision = revision
+        if position.clearGeneration != buffer.clearGeneration {
+            position.clearGeneration = buffer.clearGeneration
+            position.anchor = nil
+        }
+        let next = buffer.entries
+        // Leave the unchanged prefix intact on ordinary appends, including selection.
+        let prefix = zip(entries, next).prefix { $0.0 == $0.1 }.count
+        guard prefix != entries.count || prefix != next.count else { return }
+        let start = prefix < starts.count ? starts[prefix] : (output.string as NSString).length
+        starts.removeSubrange(prefix...)
+        var suffix = ""
+        var offset = start
+        var needsNewline = prefix > 0 && !next[prefix - 1].text.hasSuffix("\n")
+        for entry in next.dropFirst(prefix) {
+            starts.append(offset)
+            if needsNewline {
+                suffix += "\n"
+                offset += 1
+            }
+            suffix += entry.text
+            offset += entry.text.utf16.count
+            needsNewline = !entry.text.hasSuffix("\n")
+        }
+        entries = next
+        restoring = true
+        let storage = output.textStorage!
+        let selection = output.selectedRange()
+        storage.replaceCharacters(in: NSRange(location: start, length: storage.length - start),
+                                  with: NSAttributedString(string: suffix, attributes: [.font: font, .foregroundColor: NSColor.labelColor]))
+        if NSMaxRange(selection) <= start { output.setSelectedRange(selection) }
+        restoring = false
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+
+    override func layout() {
+        let wasRestoring = restoring
+        restoring = true
+        defer { restoring = wasRestoring }
+        super.layout()
+        guard contentSize.width > 0, contentSize.height > 0,
+              let manager = output.layoutManager, let container = output.textContainer else { return }
+        output.setFrameSize(NSSize(width: contentSize.width, height: output.frame.height))
+        manager.ensureLayout(for: container)
+        let height = max(manager.usedRect(for: container).maxY, manager.extraLineFragmentRect.maxY)
+        output.setFrameSize(NSSize(width: contentSize.width, height: max(height, contentSize.height)))
+        let bottom = max(0, output.frame.height - contentView.bounds.height)
+        let y: CGFloat
+        if let anchor = position.anchor {
+            let index = entries.firstIndex { $0.id == anchor.entryID }
+            if let index, manager.numberOfGlyphs > 0 {
+                let end = index + 1 < starts.count ? starts[index + 1] : (output.string as NSString).length
+                let character = min(starts[index] + anchor.offset, end - 1)
+                let glyph = manager.glyphIndexForCharacter(at: character)
+                y = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY + anchor.verticalOffset
             } else {
-                output
+                // The line being read has aged out. Stay at the oldest retained text.
+                y = 0
             }
+        } else {
+            y = bottom
         }
-        .frame(height: 280)
-        .background(.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-        .accessibilityLabel("Dependency install output")
+        contentView.scroll(to: NSPoint(x: 0, y: min(bottom, max(0, y))))
+        reflectScrolledClipView(contentView)
     }
 
-    private var output: some View {
-        let snapshot = workflow.dependencyOutputSnapshot(projectID: projectID)
-        return VStack(alignment: .leading, spacing: 8) {
-            if snapshot.stdout.isEmpty && snapshot.stderr.isEmpty {
-                Text(isInstalling ? "Waiting for output…" : "No output yet.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if !snapshot.stderr.isEmpty { stream("Errors (stderr)", snapshot.stderr) }
-            if !snapshot.stdout.isEmpty { stream("Output (stdout)", snapshot.stdout) }
+    @objc private func rememberPosition() {
+        guard !restoring, contentView.bounds.height > 0 else { return }
+        let bounds = contentView.bounds
+        if bounds.maxY >= output.frame.height - 2 {
+            position.anchor = nil
+            return
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(8)
-    }
-
-    private func stream(_ title: String, _ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption.weight(.semibold))
-            Text(text).font(.caption.monospaced()).textSelection(.enabled)
-        }
+        guard let manager = output.layoutManager, let container = output.textContainer,
+              manager.numberOfGlyphs > 0 else { return }
+        let glyph = manager.glyphIndex(for: NSPoint(x: 0, y: bounds.minY), in: container)
+        let character = manager.characterIndexForGlyph(at: glyph)
+        guard let index = starts.lastIndex(where: { $0 <= character }) else { return }
+        let lineY = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY
+        position.anchor = .init(entryID: entries[index].id, offset: character - starts[index],
+                                verticalOffset: bounds.minY - lineY)
     }
 }

@@ -68,7 +68,6 @@ final class ProjectWorkflow: ObservableObject {
     private let dependencyInstall: DependencyInstall?
     private var dependencyHistory: DependencyInstallHistory
     private var dependencyReviews: [UUID: DependencyInstall.Review] = [:]
-    private var dependencyOutput: [UUID: DependencyOutput] = [:]
     private var verifiedBindings: [UUID: Binding] = [:]
 
     fileprivate struct Inspection: Equatable {
@@ -219,6 +218,7 @@ final class ProjectWorkflow: ObservableObject {
         guard projects.currentProjectForLaunch(project.id) == project else { throw ManagedStoreError.stale }
         try projects.removeProject(id: project.id)
         dependencyHistory.remove(project.id)
+        runner.output.remove(projectID: project.id)
         unopenedGuidedProjects.remove(project.id)
         reviews[project.id] = nil
         resetDependencyState(project.id)
@@ -337,7 +337,6 @@ final class ProjectWorkflow: ObservableObject {
                 refreshAfter = !cancelled
             }
         }
-        dependencyOutput[id] = nil
         dependencyStates[id] = .init(phase: .reviewing, disclosure: nil, scope: nil)
     }
 
@@ -360,8 +359,17 @@ final class ProjectWorkflow: ObservableObject {
             if (error as? ManagedStoreError) == .stale { refresh(projectID: id) }
             return
         }
-        let output = DependencyOutput()
-        dependencyOutput[id] = output
+        let output = runner.output.buffer(for: id)
+        let accumulator = RunOutputAccumulator()
+        let inbox = OutputInbox { stream, data, eof, droppedBytes in
+            if droppedBytes > 0 {
+                output.append(runID: owner, stream: stream,
+                              text: "[Dev Manager dropped \(droppedBytes) bytes of pending output to keep controls responsive.]\n")
+            }
+            if !data.isEmpty { accumulator.consume(data: data, stream: stream, runID: owner, logBuffer: output) }
+            if eof { accumulator.finish(stream: stream, runID: owner, logBuffer: output) }
+            output.publish()
+        }
         tasks[id] = Task {
             var phase: DependencyPhase
             var cleanupConfirmed = true
@@ -375,8 +383,11 @@ final class ProjectWorkflow: ObservableObject {
                     try self.runner.checkSetup(projectID: projectID, scope: scope, owner: owner)
                 }, onDispatch: {
                     dispatched = true
+                    output.begin("[INSTALL] \(disclosure.command.outputCommand)", operationID: owner)
                     dependencyStates[id] = .init(phase: .working, disclosure: disclosure, scope: review.scope)
-                }, onOutput: { stream, data in output.append(data, stream: stream) })
+                }, onOutput: { stream, data in
+                    inbox.enqueue(stream: stream == .stdout ? .stdout : .stderr, data: data, eof: false)
+                })
                 cleanupConfirmed = !result.requiresRetainedClaim
                 if !cleanupConfirmed { unresolvedDetail = result.message }
                 if result.process.didStart {
@@ -389,6 +400,8 @@ final class ProjectWorkflow: ObservableObject {
                 if !cleanupConfirmed { unresolvedDetail = error.localizedDescription }
                 phase = Task.isCancelled || error is CancellationError ? .cancelled : .failed(error.localizedDescription)
             }
+            // Complete the display before releasing the lease to another operation.
+            if dispatched { inbox.finish() }
             let cleared = runner.finishDependencyInstall(projectID: id, owner: owner, cleanupConfirmed: cleanupConfirmed)
             if cleared, let completedResult { dependencyHistory.record(completedResult, for: id) }
             if !cleared {
@@ -423,15 +436,9 @@ final class ProjectWorkflow: ObservableObject {
         return dependencyHistory[id]
     }
 
-    /// Poll while pending/working for live output; final output remains readable until the next review.
-    func dependencyOutputSnapshot(projectID id: UUID) -> (stdout: String, stderr: String) {
-        dependencyOutput[id]?.snapshot() ?? ("", "")
-    }
-
     private func resetDependencyState(_ id: UUID) {
         dependencyReviews[id] = nil
         dependencyStates[id] = nil
-        dependencyOutput[id] = nil
     }
 
     private func publishCleared(_ id: UUID) {
@@ -807,30 +814,4 @@ final class ProjectWorkflow: ObservableObject {
 private enum ProjectWorkflowError: LocalizedError {
     case attention(String)
     var errorDescription: String? { if case .attention(let detail) = self { return detail }; return nil }
-}
-
-/// A single bounded preview per project; pipe drain workers never enqueue actor work.
-nonisolated private final class DependencyOutput: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stdout = Data()
-    private var stderr = Data()
-
-    func append(_ data: Data, stream: ProvisioningOwnedProcess.Stream) {
-        lock.lock(); defer { lock.unlock() }
-        switch stream {
-        case .stdout: Self.append(data, to: &stdout)
-        case .stderr: Self.append(data, to: &stderr)
-        }
-    }
-
-    private static func append(_ data: Data, to buffer: inout Data) {
-        buffer.append(contentsOf: data.prefix(64 * 1024 - buffer.count))
-    }
-
-    func snapshot() -> (stdout: String, stderr: String) {
-        lock.lock()
-        let bytes = (stdout, stderr)
-        lock.unlock()
-        return (String(decoding: bytes.0, as: UTF8.self), String(decoding: bytes.1, as: UTF8.self))
-    }
 }

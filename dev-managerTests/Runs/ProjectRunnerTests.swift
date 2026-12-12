@@ -255,12 +255,12 @@ func highRateShortLinesStayBounded() async throws {
     await runner.recoverStaleRuns()
     _ = try #require(runner.start(project: project))
     try await waitForInactiveState(runner, projectID: project.id)
-    let state = runner.state(for: project.id)
-    let retainedBytes = state?.logs.reduce(0) { $0 + $1.text.utf8.count } ?? 0
+    let output = runner.output.buffer(for: project.id)
+    let retainedBytes = output.entries.reduce(0) { $0 + $1.text.utf8.count }
     #expect(retainedBytes <= LogBuffer.maximumBytes)
-    #expect(state?.logs.count ?? 0 <= LogBuffer.maximumEntries)
-    #expect(state?.didTruncateLogs == true)
-    #expect(state?.logs.contains { $0.text.contains("truncated") || $0.text.contains("dropped") } == true)
+    #expect(output.entries.count <= LogBuffer.maximumEntries)
+    #expect(output.didTruncate)
+    #expect(output.entries.contains { $0.text.contains("truncated") || $0.text.contains("dropped") })
 }
 
 @Test("unterminated output is capped and marked")
@@ -274,10 +274,10 @@ func unterminatedOutputIsCappedAndMarked() async throws {
     await runner.recoverStaleRuns()
     _ = try #require(runner.start(project: project))
     try await waitForInactiveState(runner, projectID: project.id)
-    let state = runner.state(for: project.id)
-    let retainedBytes = state?.logs.reduce(0) { $0 + $1.text.utf8.count } ?? 0
+    let output = runner.output.buffer(for: project.id)
+    let retainedBytes = output.entries.reduce(0) { $0 + $1.text.utf8.count }
     #expect(retainedBytes <= LogBuffer.maximumBytes)
-    #expect(state?.logs.contains { $0.text.contains("unterminated") || $0.text.contains("truncated") } == true)
+    #expect(output.entries.contains { $0.text.contains("unterminated") || $0.text.contains("truncated") })
 }
 
 @Test("missing prepared executable fails to spawn without fallback")

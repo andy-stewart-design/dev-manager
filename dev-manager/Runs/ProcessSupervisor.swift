@@ -10,13 +10,15 @@ nonisolated enum WebsiteOpeningPreparation: Sendable {
 final class ProcessSupervisor {
     typealias GuidedPreparation = @MainActor @Sendable (ProjectMetadata, String, ManagedToolchain.Selection?, GuidedVersions?) async throws -> PreparedScript
     let leases = WorkspaceLeaseRegistry()
+    private let output: ProjectOutputHistory
     private let journal: RunJournal
     private let prepareGuided: GuidedPreparation?
     private let currentProject: (@MainActor (UUID) -> Project?)?
     private let stateHandler: (UUID, RunState) -> Void
 
-    init(journal: RunJournal, prepareGuided: GuidedPreparation? = nil,
+    init(journal: RunJournal, output: ProjectOutputHistory, prepareGuided: GuidedPreparation? = nil,
          currentProject: (@MainActor (UUID) -> Project?)? = nil, stateHandler: @escaping (UUID, RunState) -> Void) {
+        self.output = output
         self.journal = journal
         self.prepareGuided = prepareGuided
         self.currentProject = currentProject
@@ -30,7 +32,7 @@ final class ProcessSupervisor {
         var prepared: PreparedScript?
         var journaled = false
         let scope: WorkspaceScope
-        let logBuffer = LogBuffer()
+        let logBuffer: LogBuffer
         var phase: RunPhase = .launching
         var message: String? = "Checking the selected script and local managed tools…"
         var cleanupError: String?
@@ -48,7 +50,8 @@ final class ProcessSupervisor {
         var cleanupTask: Task<StopResult, Never>?
         var stopRequested = false
 
-        init(projectID: UUID, runID: UUID, scope: WorkspaceScope) {
+        init(projectID: UUID, runID: UUID, scope: WorkspaceScope, logBuffer: LogBuffer) {
+            self.logBuffer = logBuffer
             self.scope = scope
             self.projectID = projectID
             self.runID = runID
@@ -91,11 +94,11 @@ final class ProcessSupervisor {
             guard target == scope.target else { throw WorkspaceLeaseError.changed }
             try leases.acquire(scope, owner: runID)
         } catch {
-            stateHandler(project.id, RunState(id: runID, processID: nil, processGroupID: nil, phase: .failed, logs: [], didTruncateLogs: false, message: actionableMessage(for: error), cleanupError: nil))
+            stateHandler(project.id, RunState(id: runID, processID: nil, processGroupID: nil, phase: .failed, message: actionableMessage(for: error), cleanupError: nil))
             return nil
         }
 
-        let run = ActiveRun(projectID: project.id, runID: runID, scope: scope)
+        let run = ActiveRun(projectID: project.id, runID: runID, scope: scope, logBuffer: output.buffer(for: project.id))
         activeRuns[project.id] = run
         publish(run)
 
@@ -133,6 +136,8 @@ final class ProcessSupervisor {
         try revalidate(project: project, scope: scope, metadata: metadata, owner: runID)
         guard prepared.invocation.folder.path == project.folderURL.path,
               let target = scope.target.ancestry.last else { throw WorkspaceLeaseError.changed }
+        let label = prepared.outputCommand.map { "[RUN] \($0)" } ?? "[RUN]"
+        run.logBuffer.begin(label, operationID: runID)
         let process = try ProcessLauncher.spawn(prepared.invocation, target: target)
         launchCompleted(process: process, prepared: prepared, project: project, runID: runID, error: nil)
     }
@@ -314,7 +319,7 @@ final class ProcessSupervisor {
             if stream == .stdout { run.stdoutClosed = true } else { run.stderrClosed = true }
             finalizeIfReady(run)
         }
-        publish(run)
+        run.logBuffer.publish()
     }
 
     private func launcherExited(projectID: UUID, runID: UUID, error: Error?) {
@@ -438,8 +443,7 @@ final class ProcessSupervisor {
     }
 
     private func publish(_ run: ActiveRun) {
-        let snapshot = run.logBuffer.snapshot()
-        stateHandler(run.projectID, RunState(id: run.runID, processID: run.identity?.processID, processGroupID: run.identity?.processGroupID, phase: run.phase, logs: snapshot.0, didTruncateLogs: snapshot.1, message: run.message, cleanupError: run.cleanupError, siteState: run.siteDiscoveryState, isOpeningWebsite: run.isOpeningWebsite, siteActionError: run.siteActionError))
+        stateHandler(run.projectID, RunState(id: run.runID, processID: run.identity?.processID, processGroupID: run.identity?.processGroupID, phase: run.phase, message: run.message, cleanupError: run.cleanupError, siteState: run.siteDiscoveryState, isOpeningWebsite: run.isOpeningWebsite, siteActionError: run.siteActionError))
     }
 
     private func isUnresolvedLaunch(_ error: Error) -> Bool {
