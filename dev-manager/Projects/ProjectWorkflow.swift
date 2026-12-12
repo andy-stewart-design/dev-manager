@@ -244,7 +244,7 @@ final class ProjectWorkflow: ObservableObject {
               let project = projects.currentProjectForLaunch(id), project.guidedScript != nil else { return }
         do {
             let snapshot = await store?.projectSnapshot() ?? .init()
-            let inspection = try ProjectInspection(project.folderURL)
+            let inspection = try binding(id).inspection
             let resolution = ProjectResolution.resolve(inspection.metadata, using: snapshot, preferences: project.guidedVersions)
             guard !Task.isCancelled, !stopping, states[id] == nil,
                   projects.currentProjectForLaunch(id) == project else { return }
@@ -497,6 +497,10 @@ final class ProjectWorkflow: ObservableObject {
     private func binding(_ id: UUID) throws -> ProjectSnapshot {
         guard let project = projects.currentProjectForLaunch(id) else { throw ManagedStoreError.stale }
         guard project.guidedScript != nil else { throw ProjectWorkflowError.attention(Project.legacySetupMessage) }
+        // Never let the old repository resolver reinterpret a schema 4 selection.
+        guard !projects.usesToolSelections else {
+            throw ProjectWorkflowError.attention("This version of Dev Manager cannot run saved tool selections yet.")
+        }
         return try ProjectSnapshot(project)
     }
 

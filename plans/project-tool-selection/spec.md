@@ -4,7 +4,7 @@
 
 Dev Manager helps you choose a Node version and package manager, makes those tools available, and runs your project with them. **The repository suggests. You choose. Dev Manager uses what you chose.**
 
-This replaces the project selection, readiness, workspace and dependency-install rules in [Mise and Guided Project Setup](../mise-project-setup/spec.md). The earlier plan and evidence describe the previous design. Private mise provisioning, isolation, process supervision and recovery remain in force.
+This replaces the project selection, saved settings, readiness, workspace and dependency-install rules in [Mise and Guided Project Setup](../mise-project-setup/spec.md). The earlier plan and evidence describe the previous design. Private mise provisioning, isolation, process supervision and recovery remain in force.
 
 ## What this should feel like
 
@@ -79,7 +79,17 @@ Save the script, Node version, manager family and manager version or bundled-npm
 - Once confirmed, reuse the exact choices until the user changes them. Never float to a newer version on refresh, relaunch or branch change. If a tool disappears, offer to restore that version or change the selection. Never substitute a global tool, a different version or bundled npm for standalone npm.
 - Bundled npm is a deliberate choice to use the npm shipped with the selected Node. Show its actual version once verified. Changing Node can change that version; it does not change an explicitly selected standalone npm version.
 
-On opening an existing project, check locally without downloading or rewriting settings. Preserve existing IDs, paths, scripts and exact preferences. If an older registration lacks a choice previously inferred from the repository, offer it for confirmation rather than silently inventing a saved preference. Command-only registrations stay inert with remove-and-re-add guidance. Preserve unreadable or unsupported settings; write changes atomically on explicit save or confirmation. Removing a registration never removes project files or tools.
+Every new registration needs a script and both tool choices. An explicit pending request is a choice, not a missing field. Opening a project checks locally without downloading or rewriting settings. Save changes atomically. Removing a registration never removes project files or tools.
+
+### Projects from the old setup
+
+**Recognise old projects, but don't migrate their configuration.** Keep each project's identity and folder so it stays visible in the sidebar. This applies even if the old registration specified an exact script and both tool versions. Show the existing banner with **Remove Project**:
+
+> This project uses the old setup. Remove it and add its folder again to set it up.
+
+Don't check tools, offer Settings, run setup, start scripts or install dependencies for these entries. Saving another project must leave them visible and inactive. Adding the folder again uses the normal Add flow, with fresh suggestions and no selections carried over.
+
+Only recognised older formats get this treatment. If settings are unreadable, malformed or from an unknown version, leave the file untouched and explain the problem.
 
 ## 3. Ready and Start
 
@@ -146,4 +156,4 @@ These are user-visible checks, not claims that the current build passes them.
 5. **Let the manager own lockfiles.** Install with npm and pnpm, with absent, present and out-of-date lockfiles. Compare review to execution. Show ordinary lockfile changes as normal outcomes and report failures without retrying.
 6. **Exercise uncertain boundaries.** Cover a standalone non-Git folder, a nested checkout, an enclosing workspace outside the checkout and configuration that redirects installation. Demonstrate that the approved scope is defensible or that Install stops with an actionable explanation. This is a release condition, not permission to assume Git confines the manager.
 7. **Change inputs and interrupt work.** Change a suggestion alone, then separately replace the target, change the selected script or switch tools during preparation. Only material changes stop the operation. Cancel and quit during installs; confirm conflict protection, recovery and no false success.
-8. **Open existing registrations.** Keep exact choices and scripts, ask about missing choices, and leave command-only or unreadable settings untouched. Confirm that explicit saves survive relaunch without modifying the checkout.
+8. **Remove and re-add an old project.** Open a mix of old registrations, including one with exact versions. Confirm the banner appears without rewriting settings or checking tools. Save a new project and relaunch: old entries remain inactive. Remove one, verify its files and tools are untouched, then add its folder again and choose different tools. Confirm those choices survive relaunch. Separately verify that corrupt or unknown settings cannot be overwritten.

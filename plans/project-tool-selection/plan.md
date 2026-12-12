@@ -1,6 +1,6 @@
 # Implement user-selected project tools
 
-[Product spec](spec.md) · **Step 1 investigated · install scope decision pending** · Baseline: `mise-project-management` at `a0f2f62`
+[Product spec](spec.md) · **Step 2 complete · install scope decision pending before step 5** · Baseline: `mise-project-management` at `a0f2f62`
 
 The first milestone is a project that **still starts with the user's chosen tools after a branch switch**. The second is a nested package that **installs dependencies without Dev Manager understanding the workspace**. Ship them together, but review them separately.
 
@@ -22,16 +22,23 @@ Do this before committing to the UI or deleting install safeguards. Use disposab
 
 **Change:** `Projects/Project.swift`, `ProjectStore.swift`, `ProjectWorkflow.swift` and their storage tests.
 
-- [ ] Replace the optional Node/pnpm preferences with one per-registration selection. Represent Node as exact or a pending supported request; represent the manager as bundled npm, exact standalone npm, or pnpm with an exact or pending version. Reuse the existing typed pins. Bundled npm follows Node; never persist its observed version as an independent npm choice.
-- [ ] Distinguish an **unconfirmed legacy field** from an **explicit pending request**. An old empty preferences object does not mean the user chose LTS or npm. Preserve the parts actually saved, including a saved pnpm pin's manager family. Do not infer the rest on load.
-- [ ] Add a schema 4 reader and atomic writer. Read schemas 1–3 without rewriting. Keep IDs, paths, scripts, partial choices and inert command-only rows intact, including when another project is saved. Preserve the existing protections for invalid, unsupported and externally changed settings. Never persist readiness, review tokens or executable paths.
-- [ ] Keep new writes behind the completed selection flow in step 3. Prove round trips and rejection by the previous reader using copies of settings, not a live profile. Keep a pre-upgrade copy for local rollout testing; never downgrade by discarding choices.
+- [x] Replace the optional Node/pnpm preferences with one per-registration selection. Represent Node as exact or a pending supported request; represent the manager as bundled npm, exact standalone npm, or pnpm with an exact or pending version. Reuse the existing typed pins. Bundled npm follows Node; never persist its observed version as an independent npm choice.
+- [x] Support explicit pending requests without treating them as verified releases.
+- [x] Add a schema 4 reader and atomic writer. Keep protections for invalid, unsupported and externally changed settings. Never persist readiness, review tokens or executable paths.
+- [x] Keep new writes behind the completed selection flow in step 3. Verify round trips and rejection by the previous reader using disposable settings.
 
-**Exit:** a saved exact choice has the same meaning with no repository present, no network and an empty tool store. A pending choice survives cancellation. Nothing silently fills a legacy gap.
+**Verified:** migrated disposable schema 1, 2 and 3 files through the new store, then ran the reader from `9f4bd81` against those schema 4 files. It refused writes and left all three unchanged. The final full run passed 264 tests. The known intermittent `failedIntegrityNeverBecomesReady` failure appeared on an earlier run and passed on recheck.
+
+**Decision after step 2:** keep the selection model and storage protections, not the migration of old choices. The results above describe the transitional build. Step 3 replaces that behavior with the [existing remove-and-re-add flow](spec.md#projects-from-the-old-setup).
 
 ## 3. Replace compatibility resolution with suggestions and choice
 
-**Change:** `ProjectMetadata.swift`, `ProjectResolution.swift`, `ProjectWorkflow.swift`, the Add/Settings sheets, `ProjectVersionRows.swift` and `ProjectRequirementsBanner.swift`.
+**Change:** `Project.swift`, `ProjectStore.swift`, `ProjectMetadata.swift`, `ProjectResolution.swift`, `ProjectWorkflow.swift`, the Add/Settings sheets, `ProjectVersionRows.swift` and `ProjectRequirementsBanner.swift`.
+
+- [ ] Read only the registration ID and folder from known schemas 1–3. Treat every such entry as inactive, including guided projects with exact pins. Reuse the existing old-setup message and **Remove Project** action. Don't inspect the checkout, run setup or offer in-place conversion.
+- [ ] Write only schema 4 on explicit changes. Keep remaining old entries as ID and folder only, alongside fully configured registrations. Never rewrite on open. Don't mistake a partial or malformed current configuration for an old entry. Keep unknown formats and invalid files protected.
+- [ ] Switch Add and Settings to `addProject(folderURL:guidedScript:selection:)` and `saveSelection(_:script:for:)`. Require a declared script and both choices. Keep explicit pending requests; remove unconfirmed fields, the schema 3 writer, legacy preference accessors and the temporary file-wide workflow guard. An inactive entry must not block a configured one.
+- [ ] Replace migration tests with checks for the banner, mixed old and new registrations across saves and relaunch, removal without deleting files or tools, and fresh choices on re-add. Retain checks for failed writes, external edits and invalid settings.
 
 - [ ] Separate the required selected manifest and usable scripts from optional hints. Read hints from the selected folder first, then the enclosing checkout root only for a missing hint. Share the physical checkout lookup with step 5. Keep bounded reads, safe paths, literal script arguments and diagnostics for invalid required inputs. An unusable optional hint must not reject a valid package.
 - [ ] Replace `ProjectResolution` with a small suggestion function. Return a proposed value, source and any ambiguity for each field. Use the [spec's precedence rules](spec.md#suggestions-not-requirements). Treat lockfiles and `pnpm-workspace.yaml` as presence markers only. Display `engines` as text. Don't intersect constraints, filter installed choices against them, or manufacture a fallback from unsupported manager evidence.
@@ -46,7 +53,7 @@ Do this before committing to the UI or deleting install safeguards. Use disposab
 **Change:** `VerifiedProject.swift`, `ProjectWorkflow.swift`, `ManagedStoreOperations.swift`, `ManagedToolchain.swift`, `ProcessSupervisor.swift` and `ProjectDetailView.swift`.
 
 - [ ] Run all tool probes in the private context. Reproduce the [warm-cache pnpm case](step-1-findings.md#start-can-install-from-cache-even-when-offline). Verify protections in both the direct and nested manager commands across supported releases, including workspace scripts. A probe or Start that installs configuration dependencies or creates a lockfile fails this check, even offline.
-- [ ] Remove the second call to repository resolution in `VerifiedProject`. Verify the exact saved pair offline using the existing inventory, containment, executable and effective-version checks. Use the same result for display, Start and dependency review. Opening a project never resolves a pending choice remotely or modifies settings.
+- [ ] Accept only configured registrations in the execution path. A pending request needs setup, not a repository fallback. Remove the second call to repository resolution in `VerifiedProject`. Verify the exact saved pair offline using the existing inventory, containment, executable and effective-version checks. Use the same result for display, Start and dependency review. Opening a project never resolves a pending choice remotely or modifies settings.
 - [ ] Separate tool readiness from script availability. If the selected script disappears, keep the tool selection, disable Start and link to Settings. Do not pick another script. A project-tool refusal belongs in Output; an inability to enforce the selected toolchain belongs in the app's status.
 - [ ] Replace whole-metadata equality in `ProjectSnapshot.validate` and workflow checks with comparisons of the facts each action depends on. Keep the registration, physical target, saved choice and relevant ownership checks. For Start include the selected script name and body and verified pair. For Install use the separate review facts in step 5. A hint-only edit must not cancel work or make a verified choice disappear.
 - [ ] Preserve the final check immediately before launch, after queue waits and before publishing results. A material change stops the pending operation, refreshes the display and requires a new action. Do not restart a live process. Keep nested tool selection, streaming output, site discovery, Stop and Quit unchanged.
@@ -78,4 +85,4 @@ Do this before committing to the UI or deleting install safeguards. Use disposab
 | Actual tool identity and stale-operation handling      | 3, 7           |
 | Monorepos, standard installs and uncertain boundaries  | 4, 5, 6        |
 
-**Stop rollout** if a tool can silently switch or download on Start, a reviewed operation can run against a changed target, an install can exceed its disclosed manager scope without detection, or a settings upgrade loses existing intent. Fix the affected path or keep it unavailable. Never recover by weakening verification, overwriting settings or discarding an unresolved ownership record.
+**Stop rollout** if a tool can silently switch or download on Start, a reviewed operation can run against a changed target, an install can exceed its disclosed manager scope without detection, or saving one project removes another registration or changes its saved choices. Fix the affected path or keep it unavailable. Never recover by weakening verification, overwriting settings or discarding an unresolved ownership record.

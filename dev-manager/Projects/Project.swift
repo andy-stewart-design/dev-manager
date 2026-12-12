@@ -51,40 +51,114 @@ struct Project: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
-/// Only flexible choices are stored. An empty value means no exact flexible
-/// version has been selected yet; nil means no preferences were saved.
+/// Saved intent, not an inventory observation. Unconfirmed fields come from
+/// older registrations; only explicit requests may trigger a release lookup.
 nonisolated struct GuidedVersions: Codable, Equatable, Sendable {
     typealias Pin = ManagedToolchain.Pin
-    let node: Pin?
-    let pnpm: Pin?
 
-    init(node: Pin? = nil, pnpm: Pin? = nil) throws {
-        guard node.map({ $0.tool == .node && $0.supported }) ?? true,
-              pnpm.map({ $0.tool == .pnpm && $0.supported }) ?? true else {
-            throw ProjectStoreError.invalidFormat
-        }
-        self.node = node
-        self.pnpm = pnpm
+    enum Node: Equatable, Sendable {
+        case unconfirmed
+        case exact(Pin)
+        case lts
+        case release(major: UInt64, minor: UInt64? = nil)
     }
 
-    private enum CodingKeys: String, CodingKey { case node, pnpm }
+    enum Manager: Equatable, Sendable {
+        case unconfirmed
+        case bundledNpm
+        case exact(Pin)
+        case latestPnpm
+    }
 
-    init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        func pin(_ key: CodingKeys, tool: ManagedToolchain.Tool) throws -> Pin? {
-            guard values.contains(key) else { return nil }
-            guard let pin = Pin(tool: tool, version: try values.decode(String.self, forKey: key)) else {
-                throw ProjectStoreError.invalidFormat
-            }
-            return pin
+    let nodeChoice: Node
+    let managerChoice: Manager
+
+    init(nodeChoice: Node, managerChoice: Manager) throws {
+        if case .exact(let pin) = nodeChoice, pin.tool != .node {
+            throw ProjectStoreError.invalidFormat
         }
-        try self.init(node: pin(.node, tool: .node), pnpm: pin(.pnpm, tool: .pnpm))
+        if case .exact(let pin) = managerChoice, pin.tool == .node || !pin.supported {
+            throw ProjectStoreError.invalidFormat
+        }
+        self.nodeChoice = nodeChoice
+        self.managerChoice = managerChoice
+    }
+
+    /// Both choices can be saved even if one still needs a release lookup.
+    var hasBothChoices: Bool { nodeChoice != .unconfirmed && managerChoice != .unconfirmed }
+
+    // The pre-selection workflow knows only these two optional pins.
+    init(node: Pin? = nil, pnpm: Pin? = nil) throws {
+        guard pnpm == nil || pnpm?.tool == .pnpm else { throw ProjectStoreError.invalidFormat }
+        try self.init(nodeChoice: node.map(Node.exact) ?? .unconfirmed,
+                      managerChoice: pnpm.map(Manager.exact) ?? .unconfirmed)
+    }
+
+    var node: Pin? {
+        if case .exact(let pin) = nodeChoice { return pin }
+        return nil
+    }
+
+    var pnpm: Pin? {
+        if case .exact(let pin) = managerChoice, pin.tool == .pnpm { return pin }
+        return nil
+    }
+
+    var fitsLegacySchema: Bool {
+        (nodeChoice == .unconfirmed || node != nil) && (managerChoice == .unconfirmed || pnpm != nil)
+    }
+
+    // Keep the old flat pin format. A missing key is not an instruction
+    // to use LTS, bundled npm or the latest pnpm.
+    init(from decoder: Decoder) throws {
+        var fields = try decoder.singleValueContainer().decode([String: String].self)
+        let node = try Self.decodeNode(fields.removeValue(forKey: "node"))
+        let manager: Manager
+        if let npm = fields.removeValue(forKey: "npm") {
+            manager = npm == "bundled" ? .bundledNpm : .exact(try Self.pin(.npm, npm))
+        } else if let pnpm = fields.removeValue(forKey: "pnpm") {
+            manager = pnpm == "latest" ? .latestPnpm : .exact(try Self.pin(.pnpm, pnpm))
+        } else {
+            manager = .unconfirmed
+        }
+        guard fields.isEmpty else { throw ProjectStoreError.invalidFormat }
+        try self.init(nodeChoice: node, managerChoice: manager)
+    }
+
+    private static func pin(_ tool: ManagedToolchain.Tool, _ version: String) throws -> Pin {
+        guard let pin = Pin(tool: tool, version: version) else { throw ProjectStoreError.invalidFormat }
+        return pin
+    }
+
+    private static func decodeNode(_ value: String?) throws -> Node {
+        guard let value else { return .unconfirmed }
+        if value == "lts" { return .lts }
+        if let pin = Pin(tool: .node, version: value) { return .exact(pin) }
+        guard value.utf8.count <= 41 else { throw ProjectStoreError.invalidFormat }
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2,
+              parts.allSatisfy({ UInt64($0).map(String.init) == String($0) }),
+              let major = UInt64(parts[0]) else { throw ProjectStoreError.invalidFormat }
+        return .release(major: major, minor: parts.count == 2 ? UInt64(parts[1]) : nil)
     }
 
     func encode(to encoder: Encoder) throws {
-        var values = encoder.container(keyedBy: CodingKeys.self)
-        try values.encodeIfPresent(node?.version, forKey: .node)
-        try values.encodeIfPresent(pnpm?.version, forKey: .pnpm)
+        var fields: [String: String] = [:]
+        switch nodeChoice {
+        case .unconfirmed: break
+        case .exact(let pin): fields["node"] = pin.version
+        case .lts: fields["node"] = "lts"
+        case let .release(major, minor):
+            fields["node"] = minor.map { "\(major).\($0)" } ?? String(major)
+        }
+        switch managerChoice {
+        case .unconfirmed: break
+        case .bundledNpm: fields["npm"] = "bundled"
+        case .exact(let pin): fields[pin.tool.rawValue] = pin.version
+        case .latestPnpm: fields["pnpm"] = "latest"
+        }
+        var container = encoder.singleValueContainer()
+        try container.encode(fields)
     }
 }
 
