@@ -28,72 +28,51 @@ struct ProjectSettingsSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Settings for \(project.name)")
-                .font(.title2)
-                .padding(.horizontal)
-                .padding(.top)
-
-            Form {
-                Section("Project") {
-                    ProjectInfoRow(title: "Name") {
-                        Text(project.name)
-                            .textSelection(.enabled)
+        ProjectFormSheet(title: "Settings for \(project.name)", isLoading: draft == nil && draftError == nil) {
+            Section("Project") {
+                LabeledContent("Name", value: project.name)
+                    .textSelection(.enabled)
+                LabeledContent("Folder") {
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([project.folderURL])
+                    } label: {
+                        Text(project.folderPath)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
-
-                    ProjectInfoRow(title: "Folder") {
-                        Button {
-                            NSWorkspace.shared.activateFileViewerSelecting([project.folderURL])
-                        } label: {
-                            Text(project.folderPath)
-                                .font(.body.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(folderExists ? Color.accentColor : Color.secondary)
-                        .disabled(!folderExists)
-                        .help(folderExists ? "Reveal folder in Finder" : "The project folder is unavailable.")
-                        .accessibilityLabel("Folder")
-                        .accessibilityValue(project.folderPath)
-                        .accessibilityHint(folderExists ? "Reveals this folder in Finder." : "The project folder is unavailable.")
-                    }
-
-                    if !folderExists {
-                        Label("The saved project folder is unavailable.", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(folderExists ? Color.accentColor : Color.secondary)
+                    .disabled(!folderExists)
+                    .help(folderExists ? "Reveal folder in Finder" : "The project folder is unavailable.")
+                    .accessibilityLabel("Folder")
+                    .accessibilityValue(project.folderPath)
+                    .accessibilityHint(folderExists ? "Reveals this folder in Finder." : "The project folder is unavailable.")
                 }
 
-                scriptSection
-                if let errorMessage {
-                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red).textSelection(.enabled)
+                if !folderExists {
+                    Label("The saved project folder is unavailable.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
-            .formStyle(.grouped)
 
-            Divider()
-
-            HStack(alignment: .center, spacing: 12) {
-                ProjectRemoveButton(project: project, store: store, runner: runner, workflow: workflow,
-                                    onRemoved: { dismiss() }, onError: { errorMessage = $0 })
-
-                Spacer(minLength: 16)
-
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("Save", action: saveSettings)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!canSave)
+            scriptSection
+            if let errorMessage {
+                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red).textSelection(.enabled)
             }
-            .padding()
+        } actions: {
+            ProjectRemoveButton(project: project, store: store, runner: runner, workflow: workflow,
+                                onRemoved: { dismiss() }, onError: { errorMessage = $0 })
+            Spacer()
+            Button("Cancel") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+            Button("Save", action: saveSettings)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canSave)
         }
         .frame(minWidth: 580, minHeight: 560)
         .task { await loadSettings() }
-
     }
 
     private var scriptSection: some View {
@@ -108,8 +87,6 @@ struct ProjectSettingsSheet: View {
                 if runner.state(for: project.id)?.isActive == true {
                     Text("Changes apply the next time the project is started.").font(.caption).foregroundStyle(.secondary)
                 }
-            } else if draftError == nil {
-                ProgressView("Reading project metadata…")
             }
             if let draftError {
                 Label(draftError, systemImage: "exclamationmark.triangle.fill")
@@ -184,25 +161,6 @@ struct ProjectRemoveButton: View {
         } catch {
             onError(error.localizedDescription)
             store.report(error: error)
-        }
-    }
-}
-
-private struct ProjectInfoRow<Content: View>: View {
-    let title: String
-    @ViewBuilder let content: () -> Content
-
-    init(title: String, @ViewBuilder content: @escaping () -> Content) {
-        self.title = title
-        self.content = content
-    }
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(title)
-                .frame(width: 72, alignment: .leading)
-            content()
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
