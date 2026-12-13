@@ -22,12 +22,23 @@ nonisolated struct LocalURLParser: Sendable {
     private var emitted = Set<LocalURLCandidate>()
     private let maximumPendingCharacters: Int
     private static let maximumCandidates = 256
+    private(set) var localAnnouncements = Set<LocalURLCandidate>()
+
+    /// Probe the advertised spelling first when multiple URLs name the same endpoint.
+    var candidates: [LocalURLCandidate] {
+        emitted.sorted { lhs, rhs in
+            let left = localAnnouncements.contains(lhs)
+            let right = localAnnouncements.contains(rhs)
+            return left == right ? lhs.absoluteString < rhs.absoluteString : left
+        }
+    }
 
     nonisolated init(maximumPendingCharacters: Int = 16_384) {
         self.maximumPendingCharacters = max(256, maximumPendingCharacters)
     }
 
     /// Feeds one output chunk and returns newly discovered candidates only.
+    @discardableResult
     nonisolated mutating func feed(_ data: Data, from stream: RunOutputStream) -> [LocalURLCandidate] {
         guard !data.isEmpty else { return [] }
         var state = states[stream, default: StreamState()]
@@ -42,6 +53,7 @@ nonisolated struct LocalURLParser: Sendable {
     }
 
     /// Flushes both incomplete UTF-8 and a final unterminated URL token.
+    @discardableResult
     nonisolated mutating func finish(_ stream: RunOutputStream) -> [LocalURLCandidate] {
         var state = states[stream, default: StreamState()]
         if !state.utf8Remainder.isEmpty {
@@ -59,42 +71,38 @@ nonisolated struct LocalURLParser: Sendable {
         while !text.isEmpty {
             let http = text.range(of: "http://", options: [.caseInsensitive])
             let https = text.range(of: "https://", options: [.caseInsensitive])
-            let start: Range<String.Index>?
-            switch (http, https) {
-            case let (a?, b?): start = a.lowerBound < b.lowerBound ? a : b
-            case let (a?, nil): start = a
-            case let (nil, b?): start = b
-            case (nil, nil):
-                if text.count > maximumPendingCharacters {
-                    text = String(text.suffix(maximumPendingCharacters))
-                }
-                return found
+            guard let urlStart = [http?.lowerBound, https?.lowerBound].compactMap({ $0 }).min() else {
+                break
             }
+            let delimiter = text[urlStart...].firstIndex(where: Self.isTokenDelimiter)
+            // Retain the label as well as the URL across output chunks.
+            if delimiter == nil && !flush { break }
 
-            text.removeSubrange(text.startIndex..<start!.lowerBound)
-            guard let end = text.firstIndex(where: Self.isTokenDelimiter) else {
-                if flush {
-                    let token = Self.trimPunctuation(text)
-                    text.removeAll(keepingCapacity: true)
-                    appendIfEligible(token, to: &found)
-                } else if text.count > maximumPendingCharacters {
-                    text = String(text.suffix(maximumPendingCharacters))
-                }
-                return found
+            let token = Self.trimPunctuation(String(text[urlStart..<(delimiter ?? text.endIndex)]))
+            if let candidate = LocalURLCandidate(string: token),
+               emitted.count < Self.maximumCandidates || emitted.contains(candidate) {
+                if emitted.insert(candidate).inserted { found.append(candidate) }
+                // A later Local: line can promote an earlier, unlabeled mention.
+                if Self.hasLocalLabel(text[..<urlStart]) { localAnnouncements.insert(candidate) }
             }
-
-            let token = Self.trimPunctuation(String(text[..<end]))
-            text.removeSubrange(text.startIndex...end)
-            appendIfEligible(token, to: &found)
+            if let delimiter {
+                text.removeSubrange(text.startIndex...delimiter)
+            } else {
+                text.removeAll(keepingCapacity: true)
+            }
+        }
+        if text.count > maximumPendingCharacters {
+            text = String(text.suffix(maximumPendingCharacters))
         }
         return found
     }
 
-    private nonisolated mutating func appendIfEligible(_ token: String, to found: inout [LocalURLCandidate]) {
-        guard emitted.count < Self.maximumCandidates,
-              let candidate = LocalURLCandidate(string: token),
-              emitted.insert(candidate).inserted else { return }
-        found.append(candidate)
+    private static func hasLocalLabel(_ prefix: Substring) -> Bool {
+        let line = prefix.lastIndex(where: \.isNewline).map { prefix[prefix.index(after: $0)...] } ?? prefix
+        // Vite, Next and Astro decorate the local address differently.
+        let label = line.drop { $0.isWhitespace || "➜-┃".contains($0) }
+            .trimmingCharacters(in: .whitespaces)
+        return label == "Local:" || label == "Local"
     }
 
     private nonisolated static func isTokenDelimiter(_ scalar: Character) -> Bool {

@@ -545,12 +545,11 @@ struct ProjectToolsSection: View {
                         .help("Check private mise installation")
                         .accessibilityLabel("Check private mise installation")
                         .disabled(isRefreshing)
-                    if store.canReviewProvider {
-                        Button("Install") {
-                            installMise()
-                        }
+                    if store.canReviewProvider, let action = store.provider.action {
+                        let title = action == .repair ? "Repair" : "Install"
+                        Button(title) { prepareMise(action) }
                         .buttonStyle(.bordered)
-                        .accessibilityLabel("Install mise")
+                        .accessibilityLabel("\(title) mise")
                         .disabled(isRefreshing)
                     }
                 }
@@ -558,10 +557,13 @@ struct ProjectToolsSection: View {
             .frame(minWidth: ProvisioningStatusView.Layout.actionColumnMinimumWidth, alignment: .trailing)
         }
         .task { await refresh() }
+        .onChange(of: job) { _, result in
+            if result == .ready { onRechecked() }
+        }
     }
 
-    func installMise() {
-        guard !isRefreshing, let approval = store.reviewProvider() else { return }
+    func prepareMise(_ action: PrivateMiseProvisioning.Action) {
+        guard !isRefreshing, store.provider.action == action, let approval = store.reviewProvider() else { return }
         store.approve(approval)
     }
 
@@ -576,10 +578,11 @@ struct ProjectToolsSection: View {
     var detail: String {
         let status = presentation.detail
         guard !isRefreshing, store.canReviewProvider else { return status }
+        let action = store.provider.action == .repair ? "Repair" : "Install"
         return """
         \(status)
 
-        Mise manages project tool versions. Install downloads the pinned mise \(PrivateMiseProvisioning.Release.arm64.version) from the official GitHub release and verifies its checksum before use in the app’s private store. It does not change shell files or install project tools or dependencies.
+        \(action) downloads mise \(PrivateMiseProvisioning.Release.arm64.version) from the official GitHub release and verifies it before installing it in the app’s private store. It does not change shell files or install project tools or dependencies.
         """
     }
 
@@ -605,6 +608,9 @@ struct ProjectToolsSection: View {
         case .ready:
             let detail = "Ready — private mise verified. This does not install project tools or dependencies."
             return (.ready(detail), "mise \(PrivateMiseProvisioning.Release.arm64.version)", detail)
+        case .needsRepair:
+            let detail = "The installed copy of mise failed verification. Repair replaces only the private mise executable after verifying the new copy."
+            return (.attention(detail), "Repair needed", detail)
         case .missing:
             let detail = "Private mise is not installed. No administrator access, Apple developer tools, or Homebrew is needed."
             return (.missing(detail), "Not installed", detail)

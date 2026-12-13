@@ -14,7 +14,7 @@ struct ProjectVersionRows: View {
                 ForEach(draft.scripts, id: \.self) { Text($0).tag(Optional($0)) }
             }
 
-            version("Node", tool: .node, value: $draft.nodeVersion, option: "lts", title: "Latest LTS")
+            version("Node version", tool: .node, value: $draft.nodeVersion, option: "lts", title: "Latest LTS")
             note(draft.suggestions.nodeNote)
             Picker("Package manager", selection: Binding(get: { draft.managerTool }, set: { tool in
                 guard let tool, tool != draft.managerTool else { return }
@@ -30,7 +30,7 @@ struct ProjectVersionRows: View {
                 Text("pnpm").tag(Optional(ManagedToolchain.Tool.pnpm))
             }
             if let tool = draft.managerTool {
-                version("Version", tool: tool, value: $draft.managerVersion,
+                version("\(tool.rawValue) version", tool: tool, value: $draft.managerVersion,
                         option: tool == .npm ? "bundled" : "latest",
                         title: tool == .npm ? bundledTitle : "Latest supported pnpm")
             }
@@ -56,7 +56,7 @@ struct ProjectVersionRows: View {
             if value.wrappedValue == option {
                 Text(title)
             } else {
-                TextField("Enter version", text: value)
+                TextField("Enter \(name)", text: value)
                     .labelsHidden().accessibilityLabel(name).frame(width: 135)
             }
             Menu {
@@ -69,7 +69,7 @@ struct ProjectVersionRows: View {
                         }
                     }
                 }
-                Button("Enter version…") { value.wrappedValue = "" }
+                Button("Enter \(name)…") { value.wrappedValue = "" }
             } label: {
                 Image(systemName: "chevron.down")
             }

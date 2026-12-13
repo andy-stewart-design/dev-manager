@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Acquisition only. No callers in normal setup until the separate composition step.
+/// Verifies the pinned app-private mise and owns its installation and repair.
 actor PrivateMiseProvisioning {
     nonisolated struct Release: Sendable {
         let version: String
@@ -16,11 +16,21 @@ actor PrivateMiseProvisioning {
         )
     }
 
+    nonisolated enum Action: Sendable { case install, repair }
+
     nonisolated enum State: Equatable, Sendable {
-        case missing, downloading, verifying, cancelled
+        case missing, needsRepair, downloading, verifying, cancelled
         case ready(URL)
         case failed(String)
         case unresolved(String)
+
+        var action: Action? {
+            switch self {
+            case .missing, .failed, .cancelled: .install
+            case .needsRepair: .repair
+            default: nil
+            }
+        }
     }
 
     nonisolated enum AcquisitionOutcome: Sendable {
@@ -82,18 +92,20 @@ actor PrivateMiseProvisioning {
         do {
             guard try metadata(root) != nil else { return .missing }
             let lock = try lockStore(create: false)
-            defer { close(lock) }
-            return try reconcile()
-        } catch { return .unresolved(error.localizedDescription) }
+            defer { unlockStore(lock) }
+            try recoverTransaction()
+            return try installedState()
+        } catch is CancellationError { return .cancelled }
+        catch { return .unresolved(error.localizedDescription) }
     }
 
     /// Call once for a fresh explicit approval of the pinned mise release. No approval is retained
     /// or queued, and other entry points cannot start acquisition.
-    func installAfterApproval() async -> AcquisitionOutcome {
+    func installAfterApproval(_ action: Action = .install) async -> AcquisitionOutcome {
         guard !stopping, operation == nil else { return .state(.unresolved("Mise preparation is already owned or stopping.")) }
         guard !Task.isCancelled else { return .state(.cancelled) }
         progress = .downloading
-        let work = Task { await self.acquire() }
+        let work = Task { await self.acquire(action) }
         operation = work
         let outcome = await withTaskCancellationHandler {
             await work.value
@@ -118,15 +130,18 @@ actor PrivateMiseProvisioning {
     private var installed: URL { root.appendingPathComponent("mise") }
     private var journal: URL { root.appendingPathComponent("transaction") }
 
-    private func acquire() async -> AcquisitionOutcome {
+    private func acquire(_ action: Action) async -> AcquisitionOutcome {
         do {
             try Task.checkCancellation()
             let lock = try lockStore(create: true)
-            defer { close(lock) }
-            let before = try reconcile()
-            guard before == .missing else { return .state(before) }
+            defer { unlockStore(lock) }
+            try recoverTransaction()
+            let before = try installedState()
+            guard before.action == action else { return .state(before) }
+            // A repair keeps the existing file in place until the replacement is verified.
+            let original = action == .repair ? try openPrivateFile(installed) : nil
+            defer { try? original?.close() }
             try Task.checkCancellation()
-            try record("reserved")
             do {
                 let fd = open(staged.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
                 guard fd >= 0 else { throw Problem.unsafeState }
@@ -155,20 +170,25 @@ actor PrivateMiseProvisioning {
                 guard result.succeeded, !result.stdoutTruncated,
                       result.stdout.split(whereSeparator: \.isWhitespace).first == Substring(release.version)
                 else { throw Problem.version }
-                try requireSameFile(file, at: staged)
+                // Recheck both sides after the asynchronous probe. Never promote changed
+                // bytes or overwrite a copy that has since been fixed.
                 try file.synchronize()
-                try record("committing \(identity)")
+                guard try verifiedExecutable(file) else { throw Problem.integrity }
+                if let original {
+                    guard try !verifiedExecutable(original) else { throw Problem.changed }
+                    try requireSameFile(original, at: installed)
+                }
+                try requireSameFile(file, at: staged)
                 try Task.checkCancellation()
-                // Sibling paths on the same volume; no copy fallback or replacement of an existing file.
-                guard renamex_np(staged.path, installed.path, UInt32(RENAME_EXCL)) == 0 else { throw Problem.unsafeState }
-                // Commit won the race with cancellation. The journal and final pathname together
-                // certify that this artifact passed the probe; inspection still checks the pin.
+                // Both paths are siblings. Only explicit Repair may replace a file.
+                let flags = action == .repair ? 0 : UInt32(RENAME_EXCL)
+                guard renamex_np(staged.path, installed.path, flags) == 0 else { throw Problem.unsafeState }
+                try requireSameFile(file, at: installed)
+                try recoverTransaction()
                 return .state(.ready(installed))
             } catch {
-                do {
-                    let actual = try reconcile()
-                    guard actual == .missing else { return .state(actual) }
-                } catch { return .state(.unresolved(error.localizedDescription)) }
+                do { try recoverTransaction() }
+                catch { return .state(.unresolved(error.localizedDescription)) }
                 if Task.isCancelled || error is CancellationError { return .state(.cancelled) }
                 return .state(.failed(error.localizedDescription))
             }
@@ -176,54 +196,55 @@ actor PrivateMiseProvisioning {
         catch { return .state(.unresolved(error.localizedDescription)) }
     }
 
-    private func reconcile() throws -> State {
+    /// Device numbers can change across boots. Compare the open file and pathname
+    /// during this check, never against an identity saved at installation time.
+    private func installedState() throws -> State {
+        guard try metadata(installed) != nil else { return .missing }
+        let file = try openPrivateFile(installed)
+        defer { try? file.close() }
+        let verified = try verifiedExecutable(file)
+        try requireSameFile(file, at: installed)
+        return verified ? .ready(installed) : .needsRepair
+    }
+
+    private func verifiedExecutable(_ file: FileHandle) throws -> Bool {
+        guard try privateFileStatus(file.fileDescriptor).st_mode & 0o777 == 0o500 else { return false }
+        try file.seek(toOffset: 0)
+        return try integrity(file, release.sha256)
+    }
+
+    /// The journal identifies unfinished staging and probe ownership only.
+    /// An old "committing" marker with no stage is a completed legacy install.
+    private func recoverTransaction() throws {
         let hasStage = try metadata(staged) != nil
-        let hasFinal = try metadata(installed) != nil
         guard try metadata(journal) != nil else {
-            guard !hasStage, !hasFinal else { throw Problem.unsafeState }
-            return .missing
+            guard !hasStage else { throw Problem.unsafeState }
+            return
         }
         let marker = try openPrivateFile(journal)
         defer { try? marker.close() }
-        // Accept only the recorded inode, not just any file with the expected pathname.
         guard let bytes = try marker.read(upToCount: 128), bytes.count < 128 else { throw Problem.unsafeState }
         let phase = String(decoding: bytes, as: UTF8.self).split(separator: " ", omittingEmptySubsequences: false)
-        let identity: Substring?
         switch phase.first {
-        case "reserved" where phase.count == 1 && !hasStage && !hasFinal:
-            identity = nil
-        case "staging" where phase.count == 2 && !hasFinal, "committing" where phase.count == 2:
-            identity = phase[1]
-        case "probing" where phase.count == 3 && !hasFinal:
+        case "reserved" where phase.count == 1 && !hasStage,
+             "staging" where phase.count == 2, "committing" where phase.count == 2:
+            break
+        case "probing" where phase.count == 3:
             guard let boot = UUID(uuidString: String(phase[1])) else { throw Problem.unsafeState }
-            guard try boot != Self.bootSession() else {
-                return .unresolved("A previous mise probe may still be running. Restart macOS before retrying.")
-            }
-            identity = phase[2]
+            guard try boot != Self.bootSession() else { throw Problem.probing }
         default:
             throw Problem.unsafeState
         }
-        if hasFinal {
-            guard !hasStage else { throw Problem.unsafeState }
-            let file = try openPrivateFile(installed)
-            defer { try? file.close() }
-            guard try fileIdentity(file) == identity.map(String.init),
-                  let info = try metadata(installed), info.st_mode & 0o777 == 0o500,
-                  try integrity(file, release.sha256) else { throw Problem.integrity }
-            try requireSameFile(file, at: installed)
-            return .ready(installed)
-        }
         if hasStage {
-            // Remove only the recorded, private regular file; never traverse or unlink foreign staging.
+            // Only discard a staged file that belongs to this transaction.
             let file = try openPrivateFile(staged)
             defer { try? file.close() }
-            guard try fileIdentity(file) == identity.map(String.init) else { throw Problem.unsafeState }
+            guard try fileIdentity(file) == phase.last.map(String.init) else { throw Problem.unsafeState }
             try requireSameFile(file, at: staged)
             guard unlink(staged.path) == 0 else { throw Problem.unsafeState }
         }
         try requireSameFile(marker, at: journal)
         guard unlink(journal.path) == 0 else { throw Problem.unsafeState }
-        return .missing
     }
 
     private func record(_ phase: String) throws {
@@ -261,6 +282,13 @@ actor PrivateMiseProvisioning {
             guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw Problem.busy }
             return fd
         } catch { close(fd); throw error }
+    }
+
+    private func unlockStore(_ fd: Int32) {
+        // An unrelated child can briefly inherit this descriptor before exec.
+        // Closing our copy alone may leave the lock held during the next check.
+        _ = flock(fd, LOCK_UN)
+        close(fd)
     }
 
     private func privateContext() throws -> (URL, [String: String]) {
@@ -347,13 +375,15 @@ actor PrivateMiseProvisioning {
     }
 
     nonisolated private enum Problem: LocalizedError {
-        case unsupported, unsafeState, busy, integrity, version
+        case unsupported, unsafeState, busy, probing, changed, integrity, version
 
         var errorDescription: String? {
             switch self {
             case .unsupported: "Private mise requires Apple Silicon and macOS 15 or later."
             case .unsafeState: "The private mise store could not be safely reconciled. No repair or download was attempted automatically."
             case .busy: "Another operation owns the private mise store."
+            case .probing: "A previous mise probe may still be running. Restart macOS before retrying."
+            case .changed: "The private mise executable changed during repair. Check it again."
             case .integrity: "The private mise executable did not match the pinned artifact."
             case .version: "The private mise version probe did not report the pinned version."
             }

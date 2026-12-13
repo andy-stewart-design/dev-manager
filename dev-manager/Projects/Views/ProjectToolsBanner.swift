@@ -6,6 +6,7 @@ struct ProjectToolsBanner: View {
     @ObservedObject var workflow: ProjectWorkflow
     let canStart: Bool
     let openSetup: () -> Void
+    let openSettings: () -> Void
 
     var body: some View {
         let state = workflow.states[project.id]
@@ -58,18 +59,26 @@ struct ProjectToolsBanner: View {
         case .unresolved:
             if !workflow.ownedProjectIDs.contains(project.id) { checkAgainIcon }
         case .attention:
-            Button("Retry", action: checkAgain)
+            Button("Check again", action: checkAgain)
                 .buttonStyle(.bordered)
                 .help("Check local tools only")
         case .ready:
             checkAgainIcon
-        case .unchecked, .deferred, .missing, .failed, .cancelled:
-            checkAgainIcon
-            Button(phase.isSetupFailure ? "Retry" : "Set up") { workflow.requestSetup(projectID: project.id) }
+        case .failed:
+            Button("Change versions", action: openSettings)
                 .buttonStyle(.bordered)
-                .help("May look up the selected releases. Nothing installs without approval.")
-                .disabled(!canStart)
+            setupButton("Review again")
+        case .unchecked, .deferred, .missing, .cancelled:
+            checkAgainIcon
+            setupButton("Set up")
         }
+    }
+
+    private func setupButton(_ title: String) -> some View {
+        Button(title) { workflow.requestSetup(projectID: project.id) }
+            .buttonStyle(.bordered)
+            .help("Review the saved versions. Nothing installs without approval.")
+            .disabled(!canStart)
     }
 
     private func checkAgain() { workflow.refresh(projectID: project.id) }
@@ -104,7 +113,7 @@ struct ProjectToolsBanner: View {
         case .attention: "Needs attention"
         case .failed: "Setup failed"
         case .cancelled: "Cancelled"
-        case .unresolved: "Cleanup unconfirmed"
+        case .unresolved: "Setup blocked"
         }
     }
 
@@ -119,7 +128,7 @@ struct ProjectToolsBanner: View {
         var lines: [String] = []
         switch phase {
         case .unchecked: lines.append("Check locally before starting.")
-        case .developmentSetup: lines.append("The private tool provider is missing. Open Development Setup, then check again.")
+        case .developmentSetup: lines.append("Open Development Setup to install or repair private mise, then check again.")
         case .deferred: lines.append("Set up to look up the selected releases.")
         case .attention(let reason):
             lines += [reason, "If the project files or script changed, review them or change the script in Project Settings."]
@@ -139,13 +148,5 @@ struct ProjectToolsBanner: View {
         lines += ["Script: \(script)", "Working folder: \(project.folderPath)",
                   "Project dependencies are not checked or installed here."]
         return lines.joined(separator: "\n")
-    }
-
-}
-
-private extension ProjectWorkflow.Phase {
-    var isSetupFailure: Bool {
-        if case .failed = self { return true }
-        return false
     }
 }

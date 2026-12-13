@@ -12,7 +12,7 @@ The settings gear exposes the project folder, its script and versions, and entry
 
 Open **Setup** to check Apple developer tools, Homebrew, and the optional GitHub CLI. Setup can hand off Command Line Tools to Apple’s graphical installer and Homebrew.pkg to macOS Installer; Dev Manager does not collect passwords. Check installation again after completing or cancelling either installer. GitHub CLI can be reused or explicitly installed through Homebrew; signing in is separate.
 
-Under **Project tools**, **Install** downloads only the pinned mise binary and verifies it for use in the app’s private store. This action does not require Apple developer tools or Homebrew. **Ready** means private mise is verified, not that Node, package managers, or project dependencies are installed. Setup does not read or edit shell profiles or migrate existing tools or projects.
+Under **Project tools**, **Install** downloads and verifies the app’s private copy of mise. If that copy fails verification, **Repair** verifies a replacement before swapping it in. Neither action requires Apple developer tools or Homebrew, changes your shell, or installs Node, package managers or project dependencies. **Ready** here means only that private mise is verified.
 
 ## Running a project
 

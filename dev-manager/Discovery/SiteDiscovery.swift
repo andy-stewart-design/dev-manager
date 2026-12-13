@@ -33,7 +33,6 @@ final class SiteDiscoveryCoordinator {
     private let identity: ProcessIdentity
     private let publish: (SiteDiscoveryState) -> Void
     private var parser = LocalURLParser()
-    private var candidates = Set<LocalURLCandidate>()
     private var scanTask: Task<Void, Never>?
     private var startedAt: Date?
     private var latestDiagnostic: String?
@@ -54,12 +53,12 @@ final class SiteDiscoveryCoordinator {
     func receive(_ data: Data, from stream: RunOutputStream) {
         guard !isInactive else { return }
         observeInspectorAnnouncements(data, from: stream)
-        candidates.formUnion(parser.feed(data, from: stream))
+        parser.feed(data, from: stream)
     }
 
     func finish(_ stream: RunOutputStream) {
         guard !isInactive else { return }
-        candidates.formUnion(parser.finish(stream))
+        parser.finish(stream)
     }
 
     /// Revalidate the exact ready URL and complete owner identity immediately
@@ -140,13 +139,12 @@ final class SiteDiscoveryCoordinator {
                        verifiedHTTPSFallbacks.contains(item.target.listener) { return nil }
                     return LocalSite(candidate: item.result.candidate, listener: item.target.listener)
                 }
-                let uniqueSites = deduplicate(sites)
                 latestDiagnostic = responses.compactMap { item -> String? in
                     guard item.target.announced,
                           case let .failed(.requestFailed(message)) = item.result.status else { return nil }
                     return message
                 }.first
-                if uniqueSites.isEmpty {
+                if sites.isEmpty {
                     if let startedAt, Date().timeIntervalSince(startedAt) >= 15 {
                         if let latestDiagnostic {
                             publish(SiteDiscoveryState(phase: .diagnostic(latestDiagnostic)))
@@ -157,7 +155,11 @@ final class SiteDiscoveryCoordinator {
                         publish(.discovering)
                     }
                 } else {
-                    publish(SiteDiscoveryState(phase: .responding, sites: uniqueSites))
+                    publish(SiteDiscoveryState(
+                        phase: .responding,
+                        sites: sites.sorted { $0.candidate.absoluteString < $1.candidate.absoluteString },
+                        localAnnouncements: parser.localAnnouncements
+                    ))
                 }
             } catch is CancellationError {
                 return
@@ -192,11 +194,10 @@ final class SiteDiscoveryCoordinator {
     }
 
     private func makeTargets(listeners: [LocalSiteListener]) -> [Target] {
-        let announced = candidates.filter { !isLikelyInspectorCandidate($0) }
         var targets: [Target] = []
         var covered = Set<LocalSiteListener>()
 
-        for candidate in announced.sorted(by: { $0.absoluteString < $1.absoluteString }) {
+        for candidate in parser.candidates where !isLikelyInspectorCandidate(candidate) {
             guard let listener = listeners.first(where: { $0.matches(candidate) }) else { continue }
             // A new announced URL is stronger evidence than an old silent
             // fallback choice; let its advertised scheme/path be checked.
@@ -270,6 +271,8 @@ final class SiteDiscoveryCoordinator {
         settledFallbackProtocol = settledFallbackProtocol.filter { live.contains($0.key) }
     }
 
+    /// Targets are already ordered with explicit Local announcements first.
+    /// Each endpoint is probed once, using its preferred URL.
     private func deduplicateTargets(_ targets: [Target]) -> [Target] {
         var seen = Set<String>()
         return targets.filter { target in
@@ -277,18 +280,6 @@ final class SiteDiscoveryCoordinator {
             guard seen.insert(key).inserted else { return false }
             return true
         }
-    }
-
-    private func deduplicate(_ sites: [LocalSite]) -> [LocalSite] {
-        var byKey: [String: LocalSite] = [:]
-        for site in sites {
-            let key = "\(site.listener?.owner.processID ?? 0)|\(endpointKey(site.candidate))"
-            // Keep the announced/meaningful path and prefer localhost spelling
-            // over a synthesized bind address when aliases meet.
-            if let old = byKey[key], old.candidate.host == "localhost" { continue }
-            byKey[key] = site
-        }
-        return byKey.values.sorted { $0.candidate.absoluteString < $1.candidate.absoluteString }
     }
 
     private func endpointKey(_ candidate: LocalURLCandidate) -> String {

@@ -145,7 +145,7 @@ actor ManagedToolchain {
     }
 
     nonisolated enum Attention: LocalizedError {
-        case unsupported(String), missing(String), unverified(String), supplyBlocked, cliFailed(String),
+        case unsupported(String), missing(String), unverified(String), supplyBlocked, cliFailed(String), installFailed(String),
              cleanupUnconfirmed(String), noCandidate(String), probeFailed(String), workloadBlocked
 
         var errorDescription: String? {
@@ -155,6 +155,7 @@ actor ManagedToolchain {
             case .unverified(let name): "\(name) has unverified or unsafe private store state."
             case .supplyBlocked: "Managed tools require verified private mise from Development Setup."
             case .cliFailed(let phase): "Private mise could not complete \(phase). Check project tools and try again."
+            case .installFailed(let message): message
             case .cleanupUnconfirmed(let phase): "Private tool operation did not confirm cleanup: \(phase)."
 
             case .noCandidate(let name): "No exact release was found for \(name). Retry setup or choose a version in Settings."
@@ -339,8 +340,11 @@ actor ManagedToolchain {
         let rows = try await inventory(pin.tool, mise: mise, context: context)
         if !rows.contains(where: { $0.version == pin.version && $0.installed }) {
             try await beforeInstall(pin)
-            _ = try await cli(mise, ["install", pin.request], context: context, offline: false, timeout: 300,
-                              onDispatch: onDispatch)
+            let result = try await runMise(mise, ["install", pin.request], context: context, offline: false,
+                                           timeout: 300, onDispatch: onDispatch)
+            guard result.succeeded, result.terminationStatus == 0, !result.timedOut else {
+                throw installFailure(pin, result)
+            }
         }
         if pin.tool == .node {
             _ = try await verifyNode(node, mise: mise, context: context)
@@ -638,20 +642,37 @@ actor ManagedToolchain {
         return (cwd, env)
     }
 
+    private func installFailure(_ pin: Pin, _ result: ProvisioningProcessResult) -> Attention {
+        let name = pin.tool == .node ? "Node" : pin.tool.rawValue
+        let release = "\(name) \(pin.version)"
+        if result.timedOut { return .installFailed("Installing \(release) timed out. Check your connection and review setup again.") }
+        // Preserve actionable failure information without exposing raw provider URLs or credentials.
+        if result.stderr.contains("404 Not Found") {
+            let suggestion = pin.tool == .npm
+                ? "Choose Bundled with Node or another npm version in Project Settings. To change Node, edit Node version."
+                : "Choose another \(name) version in Project Settings."
+            return .installFailed("\(release) download not found (HTTP 404). \(suggestion)")
+        }
+        return .installFailed("Could not install \(release). Check the selected version and your connection, then review setup again.")
+    }
+
     private func cli(_ mise: URL, _ arguments: [String], context: Context, offline: Bool = true,
-                     timeout: TimeInterval = ProvisioningConfiguration.commandTimeout,
-                     onDispatch: () -> Void = {}) async throws -> String {
+                     timeout: TimeInterval = ProvisioningConfiguration.commandTimeout) async throws -> String {
+        let result = try await runMise(mise, arguments, context: context, offline: offline, timeout: timeout)
+        guard result.succeeded, result.terminationStatus == 0, !result.timedOut, !result.stdoutTruncated else {
+            throw Attention.cliFailed(arguments.joined(separator: " "))
+        }
+        return result.stdout
+    }
+
+    private func runMise(_ mise: URL, _ arguments: [String], context: Context, offline: Bool,
+                         timeout: TimeInterval, onDispatch: () -> Void = {}) async throws -> ProvisioningProcessResult {
         var env = context.environment
         env["MISE_OFFLINE"] = offline ? "1" : "0"
         let stdoutCapture: ProvisioningStdoutCapture = arguments.contains("--json") ? .managedJSON : .diagnosticTail
         let invocation = StructuredInvocation(executable: mise, arguments: ["--no-config", "--no-hooks"] + arguments,
                                               folder: context.cwd, environment: env, stdoutCapture: stdoutCapture)
-        let result = try await invoke(invocation, timeout: timeout, onDispatch: onDispatch)
-        guard result.succeeded, result.terminationStatus == 0, !result.timedOut,
-              arguments.first == "install" || !result.stdoutTruncated else {
-            throw Attention.cliFailed(arguments.joined(separator: " "))
-        }
-        return result.stdout
+        return try await invoke(invocation, timeout: timeout, onDispatch: onDispatch)
     }
 
     private func version(_ probe: StructuredInvocation, expected: String?, name: String) async throws -> String {

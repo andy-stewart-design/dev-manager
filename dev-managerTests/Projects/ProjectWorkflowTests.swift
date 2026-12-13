@@ -488,6 +488,36 @@ struct ProjectWorkflowTests {
         #expect(h.workflow.ownedProjectIDs.isEmpty)
     }
 
+    @Test func unavailableNpmCanBeCorrectedToOlderNodeAndBundledNpm() async throws {
+        let h = try await Harness(beforeInstall: { request in
+            guard request == "aqua:npm/cli@22.24.0" else { return nil }
+            return .init(succeeded: false, stdout: "", stderr: "HTTP status client error (404 Not Found) for url (private-url)",
+                         terminationStatus: 1, timedOut: false, cancelled: false)
+        })
+        defer { h.fixture.remove() }
+        let project = try await h.add("starter", selector: "26.15.0", extra: #","packageManager":"npm@22.24.0""#)
+        let approval = try await h.review(project)
+        h.workflow.confirmSetup(projectID: project.id, approvalID: approval)
+        let failed = try await h.until(project.id) { if case .failed = $0 { true } else { false } }
+        guard case .failed(let detail) = failed.phase else { return }
+        #expect(detail.contains("npm 22.24.0"))
+        #expect(detail.contains("404") && detail.contains("Bundled with Node"))
+        #expect(!detail.contains("private-url"))
+
+        var settings = try await h.workflow.previewSettings(projectID: project.id)
+        settings.nodeVersion = "22.24.0"
+        settings.managerVersion = "bundled"
+        try h.workflow.saveSettings(settings, script: "dev")
+        let corrected = try await h.review(project)
+        #expect(corrected != approval)
+        #expect(h.workflow.states[project.id]?.summary?.missing.map(\.name) == ["node@22.24.0"])
+        #expect(await h.installs() == ["core:node@26.15.0", "aqua:npm/cli@22.24.0"])
+        h.workflow.confirmSetup(projectID: project.id, approvalID: corrected)
+        let ready = try await h.until(project.id, .ready)
+        #expect(ready.readyProject?.pairing.node.version == "22.24.0")
+        #expect(ready.readyProject?.pairing.bundledNpm == true)
+    }
+
     @Test func partialFailureNeedsFreshReviewAndStandaloneNpmNeverFallsBack() async throws {
         let failure = FailOnce()
         let h = try await Harness(beforeInstall: { request in

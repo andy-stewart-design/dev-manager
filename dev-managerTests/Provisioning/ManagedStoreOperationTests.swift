@@ -360,7 +360,7 @@ struct ManagedStoreOperationTests {
         #expect(owner.provider == .missing)
         #expect(await fixture.cliCalls.isEmpty)
 
-        section.installMise()
+        section.prepareMise(.install)
         let id = try #require(owner.providerJob)
         #expect(try await settled(owner, id) == .ready)
         await owner.refreshProvider()
@@ -371,6 +371,40 @@ struct ManagedStoreOperationTests {
         let unavailable = ProvisioningModel(dependencies: dependencies, managedStoreIssue: "Store could not be opened.")
         #expect(unavailable.managedStore == nil)
         #expect(ProvisioningStatusView(model: unavailable).unavailableProjectToolsDetail == "Private mise is unavailable. Store could not be opened.")
+    }
+
+    @Test func aStaleInstallCannotAuthorizeRepair() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let root = fixture.base.appendingPathComponent("provider")
+        let installed = root.appendingPathComponent("mise")
+        let mise = PrivateMiseProvisioning(root: root, download: { _, stage in
+            try Data("replacement".utf8).write(to: stage)
+        }, integrity: { file, _ in
+            try file.readToEnd() == Data("replacement".utf8)
+        }, probe: { _, _, _ in
+            .init(succeeded: true, stdout: "2026.11.10", stderr: "", terminationStatus: 0, timedOut: false)
+        })
+        let owner = Owner(mise: mise, tools: fixture.store())
+        await owner.refreshProvider()
+        let stale = try #require(owner.reviewProvider())
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        try #require(FileManager.default.createFile(atPath: installed.path, contents: Data("old".utf8),
+                                                    attributes: [.posixPermissions: 0o500]))
+        let id = try #require(owner.approve(stale))
+        #expect(try await settled(owner, id) == .failed(ManagedStoreError.stale.localizedDescription, [:]))
+        #expect(owner.provider == .needsRepair)
+        #expect(try Data(contentsOf: installed) == Data("old".utf8))
+        await owner.refreshProvider()
+        let section = ProjectToolsSection(store: owner)
+        #expect(section.detail.contains("Repair"))
+        section.prepareMise(.install)
+        #expect(owner.providerJob == nil)
+        section.prepareMise(.repair)
+        let repair = try #require(owner.providerJob)
+        #expect(try await settled(owner, repair) == .ready)
+        #expect(await fixture.cliCalls.isEmpty)
     }
 
     @Test func quitOwnsProviderCancellationWithoutSetupView() async throws {

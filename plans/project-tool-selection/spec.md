@@ -75,7 +75,7 @@ Save the script, Node version, manager family and manager version or bundled-npm
 
 - An exact choice can be saved even when missing locally. A label such as **Latest LTS**, **Node 22** or **Latest supported pnpm** is a pending choice, not an exact version or a permanent update policy.
 - Only an explicit version lookup or setup action may query mise for releases. Resolve pending choices through supported provider operations. Show the exact result before committing the choice. Approval of the displayed missing tools can confirm that result in the same step. If lookup fails, keep the choice pending and offer retry or manual selection. Don't guess.
-- Reuse verified private installations. If tools are missing, show the exact missing versions and require **Install tools**. If private mise itself is missing, direct the user to Setup. Approval for mise, project tools and dependencies remains separate.
+- Reuse verified private installations. If tools are missing, show the exact missing versions and require **Install tools**. If private mise is missing or needs repair, direct the user to Setup. **Install** prepares a missing copy; **Repair** replaces only a safely owned copy that fails verification, and only after verifying its replacement. Neither runs automatically. Approval for mise, project tools and dependencies remains separate.
 - Once confirmed, reuse the exact choices until the user changes them. Never float to a newer version on refresh, relaunch or branch change. If a tool disappears, offer to restore that version or change the selection. Never substitute a global tool, a different version or bundled npm for standalone npm.
 - Bundled npm is a deliberate choice to use the npm shipped with the selected Node. Show its actual version once verified. Changing Node can change that version; it does not change an explicitly selected standalone npm version.
 
@@ -141,7 +141,7 @@ Keep the registered working folder separate from the physical reservation. Do no
 
 ## 5. Guarantees that remain unchanged
 
-- Use the pinned, verified app-private mise installation and official tool sources. Keep provider operations out of repository and user mise configuration. No shell-profile changes, global installs or changes to Terminal defaults.
+- Use the pinned, verified app-private mise installation and official tool sources. Verify installed mise by its checksum, ownership and permissions, not by a device number or file ID recorded on a previous boot. Use the setup transaction only to recover unfinished staging and probe work. Unsafe paths and uncertain cleanup block replacement. Keep provider operations out of repository and user mise configuration. No shell-profile changes, global installs or changes to Terminal defaults.
 - Keep one shared private tool store. Serialize mutations, make waiting work cancellable and never replace tools in use. An interrupted operation requires reinspection, not an automatic retry.
 - Keep workspace ownership through cleanup, including cancellation and Quit. Recover using verified process identity or a verified boot change for an unresolved reservation. Never signal by PID alone. Don't claim rollback or control over deliberately detached processes.
 - Support Node projects with npm or pnpm and one primary declared script. No arbitrary command editor, interactive terminal, workspace browser, automatic upgrades or dependency freshness checks.

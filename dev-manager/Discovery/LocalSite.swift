@@ -74,12 +74,16 @@ nonisolated enum SiteDiscoveryPhase: Equatable, Sendable {
 nonisolated struct SiteDiscoveryState: Equatable, Sendable {
     let phase: SiteDiscoveryPhase
     let sites: [LocalSite]
+    let primarySite: LocalSite?
 
     static let inactive = SiteDiscoveryState(phase: .inactive, sites: [])
     static let discovering = SiteDiscoveryState(phase: .discovering, sites: [])
 
-    init(phase: SiteDiscoveryPhase, sites: [LocalSite] = []) {
+    init(phase: SiteDiscoveryPhase, sites: [LocalSite] = [], localAnnouncements: Set<LocalURLCandidate> = []) {
         self.phase = phase
         self.sites = sites
+        // Only verified sites are eligible. Don't guess between multiple advertised apps.
+        let choices = sites.count == 1 ? sites : sites.filter { localAnnouncements.contains($0.candidate) }
+        primarySite = phase == .responding && choices.count == 1 ? choices.first : nil
     }
 }

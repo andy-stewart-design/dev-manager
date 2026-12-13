@@ -22,7 +22,8 @@ struct ProjectDetailView: View {
             if let script = project.guidedScript {
                 Section("Environment") {
                     ProjectToolsBanner(project: project, script: script, workflow: workflow,
-                                              canStart: runner.canStart(projectID: project.id), openSetup: openSetup)
+                                       canStart: runner.canStart(projectID: project.id),
+                                       openSetup: openSetup, openSettings: openSettings)
                     DependencyInstallRow(projectID: project.id, toolsVerified: toolsVerified,
                                          history: workflow.lastDependencyInstall(projectID: project.id), workflow: workflow)
                 }

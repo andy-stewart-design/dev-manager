@@ -13,6 +13,52 @@ struct LocalURLCandidateTests {
         #expect(next.map(\.absoluteString) == ["http://localhost:3000/"])
     }
 
+    @Test("Vite's Local URL is the browser action, not the auxiliary listeners")
+    func primarySite() throws {
+        var parser = LocalURLParser()
+        let vite = try #require(LocalURLCandidate(string: "http://localhost:3000/"))
+        let helper = try #require(LocalURLCandidate(string: "http://127.0.0.1:49174/"))
+        let devtools = try #require(LocalURLCandidate(string: "http://[::1]:4206/"))
+        parser.feed(Data("Devtools: http://[::1]:4206/\n".utf8), from: .stderr)
+        let output = "  ➜  \u{1B}[1mLocal:\u{1B}[0m   http://localhost:3000/\r\n"
+        for byte in output.utf8 { parser.feed(Data([byte]), from: .stdout) }
+
+        let sites = [helper, devtools, vite].map { LocalSite(candidate: $0) }
+        let state = SiteDiscoveryState(phase: .responding, sites: sites, localAnnouncements: parser.localAnnouncements)
+        #expect(state.primarySite?.candidate == vite)
+        #expect(state.sites == sites)
+
+        let remaining = SiteDiscoveryState(phase: .responding, sites: Array(sites.dropLast()),
+                                           localAnnouncements: parser.localAnnouncements)
+        #expect(remaining.primarySite == nil)
+        #expect(SiteDiscoveryState(phase: .responding, sites: [sites[0]]).primarySite == sites[0])
+    }
+
+    @Test("A later announcement promotes a known URL before alias deduplication")
+    func promotion() throws {
+        var parser = LocalURLParser()
+        let initial = parser.feed(Data("http://127.0.0.1:3000/ http://localhost:3000/\n".utf8), from: .stdout)
+        let site = try #require(initial.last)
+        #expect(parser.localAnnouncements.isEmpty)
+        parser.feed(Data("- Local: http://localhost:3000/".utf8), from: .stderr)
+        #expect(parser.finish(.stderr).isEmpty)
+        #expect(parser.localAnnouncements == [site])
+        #expect(parser.candidates.first == site)
+    }
+
+    @Test("Keep the chooser for multiple advertised apps and ignore unrelated lines")
+    func multipleApps() {
+        var parser = LocalURLParser()
+        parser.feed(Data("Local:\n".utf8), from: .stdout)
+        parser.feed(Data("http://localhost:4000/\n".utf8), from: .stdout)
+        parser.feed(Data("Not Local: http://localhost:4001/\n".utf8), from: .stdout)
+        #expect(parser.localAnnouncements.isEmpty)
+        parser.feed(Data("┃ Local    http://localhost:4321/\n- Local: http://localhost:3000/\n".utf8), from: .stdout)
+        let sites = parser.candidates.map { LocalSite(candidate: $0) }
+        #expect(parser.localAnnouncements.count == 2)
+        #expect(SiteDiscoveryState(phase: .responding, sites: sites, localAnnouncements: parser.localAnnouncements).primarySite == nil)
+    }
+
     @Test("ANSI, UTF-8 and arbitrary chunks are streamed safely")
     func splitOutput() {
         let input = "\u{1B}[32mLocal:\u{1B}[0m http://LOCALHOST:4321/docs/é?q=1\u{1B}[0m\n"

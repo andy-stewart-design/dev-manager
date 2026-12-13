@@ -32,7 +32,7 @@ struct SiteStatusView: View {
 
     @ViewBuilder
     private var readyContent: some View {
-        if state.sites.count == 1, let site = state.sites.first {
+        if let site = state.primarySite {
             readyRow(description: site.candidate.absoluteString) {
                 Button("Open in Browser", systemImage: "safari") {
                     onOpen(site)
@@ -40,13 +40,21 @@ struct SiteStatusView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.blue)
                 .disabled(!canOpenWebsite || isOpeningWebsite)
+                if state.sites.count > 1 {
+                    Menu("Other local addresses", systemImage: "ellipsis.circle") {
+                        addressButtons(state.sites.filter { $0 != site })
+                    }
+                    .labelStyle(.iconOnly)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Other local addresses")
+                    .disabled(!canOpenWebsite || isOpeningWebsite)
+                }
             }
         } else if state.sites.count > 1 {
             readyRow(description: "Multiple local sites detected") {
                 Menu("Open in Browser", systemImage: "safari") {
-                    ForEach(state.sites, id: \.candidate.absoluteString) { site in
-                        Button(site.candidate.absoluteString) { onOpen(site) }
-                    }
+                    addressButtons(state.sites)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.blue)
@@ -61,6 +69,12 @@ struct SiteStatusView: View {
             Label(siteActionError, systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
                 .textSelection(.enabled)
+        }
+    }
+
+    private func addressButtons(_ sites: [LocalSite]) -> some View {
+        ForEach(sites, id: \.self) { site in
+            Button(site.candidate.absoluteString) { onOpen(site) }
         }
     }
 

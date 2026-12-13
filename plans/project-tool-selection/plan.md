@@ -86,6 +86,10 @@ Do this before committing to the UI or deleting install safeguards. Use disposab
 - [x] Run focused suites with each change. Before rollout run the full `dev-manager` test scheme and Debug and Release builds using isolated derived data. Record any intermittent failures separately; a passing retry isn't an explanation.
 **Automated results:** 47 focused tests passed across the project workflow, dependency install and guided run suites. All 249 tests in 25 suites passed on the full run. Debug and Release builds succeeded with isolated derived data. The earlier intermittent integrity test failure did not recur on this run; its cause remains unresolved.
 
+**Private mise follow-up:** A temporary store with the real pinned executable and a legacy commit marker from a different device number reopened without a download. After damaging that copy, explicitly repairing from a local copy of the pinned release passed verification and the real version probe. No VM or production store was used.
+
+The first full run failed the immediate post-repair recheck. A separate stress test reproduced false lock contention during unrelated child launches (522 of 16,000 checks before explicit unlock, zero afterward). This may also explain the older intermittent recheck failure, but its original error was not captured. After the fix, all 255 tests in 25 suites passed.
+
 ### Manual Release acceptance — pending
 
 The project owner will perform these checks in a VM. They are separate from the automated test scheme and builds.

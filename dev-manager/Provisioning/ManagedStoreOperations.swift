@@ -26,7 +26,7 @@ final class ManagedStoreOperations: ObservableObject {
 
     final class Approval {
         fileprivate enum Action {
-            case provider(UUID)
+            case provider(UUID, PrivateMiseProvisioning.Action)
             case tools(Inputs, UUID, Set<Pin>, @MainActor @Sendable () async throws -> Inputs, CompletionCheck?)
         }
         fileprivate weak var owner: ManagedStoreOperations?
@@ -89,7 +89,7 @@ final class ManagedStoreOperations: ObservableObject {
         let token = UUID()
         providerRefresh = token
         var state = await inspectProvider()
-        if state == .missing, await tools.hasOutstandingMutation() {
+        if state.action != nil, await tools.hasOutstandingMutation() {
             state = .unresolved(ManagedStoreError.unresolved.localizedDescription)
         }
         guard providerRefresh == token, active?.0.isProvider != true else { return }
@@ -102,17 +102,13 @@ final class ManagedStoreOperations: ObservableObject {
     }
 
     var canReviewProvider: Bool {
-        switch provider {
-        case .missing, .failed, .cancelled:
-            return hasInspectedProvider && !stopping && !hasUnconfirmedCleanup &&
-                active?.0.isProvider != true && !queue.contains(where: \.isProvider)
-        default: return false
-        }
+        provider.action != nil && hasInspectedProvider && !stopping && !hasUnconfirmedCleanup &&
+            active?.0.isProvider != true && !queue.contains(where: \.isProvider)
     }
 
     func reviewProvider() -> Approval? {
-        guard canReviewProvider else { return nil }
-        return Approval(owner: self, action: .provider(providerConsentEpoch))
+        guard canReviewProvider, let action = provider.action else { return nil }
+        return Approval(owner: self, action: .provider(providerConsentEpoch, action))
     }
 
     /// An optional pairing check runs after tool reinspection but before releasing the queue slot.
@@ -152,7 +148,7 @@ final class ManagedStoreOperations: ObservableObject {
         let state = await inspectProvider()
         guard !stopping, !hasUnconfirmedCleanup else { throw ManagedStoreError.unresolved }
         guard active?.0.isProvider != true else { return .verifying }
-        if state == .missing, await tools.hasOutstandingMutation() {
+        if state.action != nil, await tools.hasOutstandingMutation() {
             return .unresolved(ManagedStoreError.unresolved.localizedDescription)
         }
         return state
@@ -183,8 +179,8 @@ final class ManagedStoreOperations: ObservableObject {
         guard approval.owner === self else { return nil }
         approval.owner = nil
         guard !stopping else { return nil }
-        if case .provider(let epoch) = approval.action {
-            guard epoch == providerConsentEpoch, reviewProvider() != nil else { return nil }
+        if case .provider(let epoch, let action) = approval.action {
+            guard epoch == providerConsentEpoch, canReviewProvider, provider.action == action else { return nil }
             providerConsentEpoch = UUID()
         }
         let id = UUID()
@@ -239,7 +235,7 @@ final class ManagedStoreOperations: ObservableObject {
     private func execute(_ job: Job) async {
         let state: State
         switch job.action {
-        case .provider: state = await prepareProvider()
+        case .provider(_, let action): state = await prepareProvider(action)
         case let .tools(inputs, epoch, missing, current, completionCheck):
             let validate: @Sendable () async throws -> Void = { [self] in
                 try Task.checkCancellation()
@@ -294,7 +290,7 @@ final class ManagedStoreOperations: ObservableObject {
         for job in waiting { states[job.id] = .unresolved(detail) }
     }
 
-    private func prepareProvider() async -> State {
+    private func prepareProvider(_ action: PrivateMiseProvisioning.Action) async -> State {
         if Task.isCancelled { return .cancelled([:]) }
         let initial = await mise.inspect()
         if case .ready = initial { provider = initial; return Task.isCancelled ? .cancelled([:]) : .ready }
@@ -305,11 +301,13 @@ final class ManagedStoreOperations: ObservableObject {
             provider = .unresolved(detail)
             return .unresolved(detail)
         }
-        guard initial == .missing, !Task.isCancelled else {
-            return Task.isCancelled ? .cancelled([:]) : .failed(ManagedStoreError.stale.localizedDescription, [:])
+        guard !Task.isCancelled else { return .cancelled([:]) }
+        guard initial.action == action else {
+            provider = initial
+            return .failed(ManagedStoreError.stale.localizedDescription, [:])
         }
         provider = .downloading
-        let acquisition = await mise.installAfterApproval()
+        let acquisition = await mise.installAfterApproval(action)
         if case .ownedCleanupUnconfirmed = acquisition { hasUnconfirmedCleanup = true }
         let outcome = acquisition.state
         if case .unresolved(let detail) = outcome {
@@ -321,7 +319,8 @@ final class ManagedStoreOperations: ObservableObject {
             provider = actual
             return .unresolved(detail)
         }
-        provider = actual == .missing ? outcome : actual
+        // A failed or cancelled repair is still a repair, not consent to install.
+        provider = actual == .cancelled ? initial : actual
         if Task.isCancelled || outcome == .cancelled { return .cancelled([:]) }
         if case .ready = actual { return .ready }
         if case .failed(let detail) = outcome { return .failed(detail, [:]) }

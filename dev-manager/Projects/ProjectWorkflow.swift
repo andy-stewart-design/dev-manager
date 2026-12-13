@@ -527,7 +527,7 @@ final class ProjectWorkflow: ObservableObject {
                 publish(id, .inspecting, advisory)
                 switch try await store.inspectProjectProvider() {
                 case .ready: break
-                case .missing:
+                case .missing, .needsRepair:
                     try validate(initial)
                     try Task.checkCancellation()
                     publish(id, .developmentSetup, advisory)
