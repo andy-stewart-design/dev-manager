@@ -39,9 +39,7 @@ struct ProjectOutputSection: View {
             VStack(alignment: .leading, spacing: 4) {
                 Group {
                     if buffer.isEmpty {
-                        Text("No output yet.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text("")
                     } else {
                         OutputTextView(buffer: buffer, revision: buffer.revision, position: position)
                     }
@@ -87,6 +85,7 @@ private struct OutputTextView: NSViewRepresentable {
 
 private final class OutputScrollView: NSScrollView {
     private let position: ProjectOutputPositions.Position
+    private let textColor = NSColor.secondaryLabelColor
     private let output = NSTextView(frame: .zero)
     private let font = NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
     private var revision: Int?
@@ -105,7 +104,7 @@ private final class OutputScrollView: NSScrollView {
         output.isSelectable = true
         output.isRichText = false
         output.font = font
-        output.textColor = .labelColor
+        output.textColor = textColor
         output.textContainerInset = .zero
         output.textContainer?.lineFragmentPadding = 0
         output.textContainer?.widthTracksTextView = true
@@ -152,7 +151,7 @@ private final class OutputScrollView: NSScrollView {
         let storage = output.textStorage!
         let selection = output.selectedRange()
         storage.replaceCharacters(in: NSRange(location: start, length: storage.length - start),
-                                  with: NSAttributedString(string: suffix, attributes: [.font: font, .foregroundColor: NSColor.labelColor]))
+                                  with: NSAttributedString(string: suffix, attributes: [.font: font, .foregroundColor: textColor]))
         if NSMaxRange(selection) <= start { output.setSelectedRange(selection) }
         restoring = false
         needsLayout = true
