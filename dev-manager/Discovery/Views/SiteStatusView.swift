@@ -34,31 +34,25 @@ struct SiteStatusView: View {
     private var readyContent: some View {
         if let site = state.primarySite {
             readyRow(description: site.candidate.absoluteString) {
-                Button("Open in Browser", systemImage: "safari") {
-                    onOpen(site)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.blue)
-                .disabled(!canOpenWebsite || isOpeningWebsite)
                 if state.sites.count > 1 {
-                    Menu("Other local addresses", systemImage: "ellipsis.circle") {
+                    Menu {
                         addressButtons(state.sites.filter { $0 != site })
+                    } label: {
+                        browserLabel
+                    } primaryAction: {
+                        onOpen(site)
                     }
-                    .labelStyle(.iconOnly)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("Other local addresses")
-                    .disabled(!canOpenWebsite || isOpeningWebsite)
+                } else {
+                    Button { onOpen(site) } label: { browserLabel }
                 }
             }
         } else if state.sites.count > 1 {
             readyRow(description: "Multiple local sites detected") {
-                Menu("Open in Browser", systemImage: "safari") {
+                Menu {
                     addressButtons(state.sites)
+                } label: {
+                    browserLabel
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.blue)
-                .disabled(!canOpenWebsite || isOpeningWebsite)
             }
         } else {
             Label("Ready, but no site URL is available", systemImage: "questionmark.circle")
@@ -70,6 +64,14 @@ struct SiteStatusView: View {
                 .foregroundStyle(.orange)
                 .textSelection(.enabled)
         }
+    }
+
+    private var browserLabel: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "safari").accessibilityHidden(true)
+            Text("Open in Browser")
+        }
+        .padding(.horizontal, 4)
     }
 
     private func addressButtons(_ sites: [LocalSite]) -> some View {
@@ -100,6 +102,11 @@ struct SiteStatusView: View {
             }
             Spacer(minLength: 8)
             controls()
+                .menuStyle(.button)
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .fixedSize()
+                .disabled(!canOpenWebsite || isOpeningWebsite)
         }
     }
 }

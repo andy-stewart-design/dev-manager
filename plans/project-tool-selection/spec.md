@@ -38,16 +38,15 @@ Add and Settings use the same controls. For example:
 ```text
 Folder            ~/Development/shop/apps/web
 Primary script    dev                           ▾
-Node              24.10.0                       ▾
-                  Repository suggests 22 (.nvmrc)
+Node version      24.10.0                       ▾
 Package manager   pnpm                          ▾
-Version           11.5.0                        ▾
-                  Suggested by package.json · packageManager
+pnpm version      Custom version                ▾
+Custom pnpm version                       11.5.0
 ```
 
 - Prefer `dev`; if there is just one usable script, select it. Otherwise ask. Never invent a command or offer a free-form shell editor.
 - Always allow a supported choice to be changed, even when the repository specifies an exact version or only one version is installed. Include installed versions, a way to choose another official release, and **Bundled with Node** for npm.
-- Show where a suggestion came from. Distinguish a repository suggestion, an app default and the current selection. Keep the normal case compact; explain conflicts where the user makes the choice.
+- Choosing **Custom version** keeps that choice selected and reveals a separate input row directly below the picker. Keep suggestion sources and engine declarations in tooltips rather than extra rows. Explain unresolved conflicts where the user makes the choice.
 - Opening the preview reads bounded, declarative data and cached private inventory only. No provider process, network lookup, script, install or repository write. Never evaluate file contents, follow unsafe metadata links or pass arbitrary repository strings to a provider.
 
 ### Suggestions, not requirements
@@ -123,9 +122,11 @@ Recheck after waiting and immediately before launch. Compare the facts relevant 
 
 Do not choose `npm ci`, force frozen or unfrozen mode, infer the applicable lockfile, or retry with a different policy. Let the manager apply its normal defaults and project configuration. Keep only the invocation controls needed to honor the selected tools and approved operation. Disclose any additional arguments in the command details.
 
-Before approval show the command, exact tool versions, working folder and whether Dev Manager will reserve a repository, a folder or all projects. For example:
+Before approval show the project, command, possible lockfile changes and script permissions. Always show any app-wide pause. Keep exact tool versions, working folder, reservation, full command, shared dependency changes and cancellation limits available under **Details**. For example:
 
-> Run `pnpm install` in `shop/apps/web`? This may update lockfiles and shared dependencies elsewhere in `shop`. Project and dependency scripts can run with your permissions. Cancelling won't undo changes already made.
+> **Install dependencies for web?**
+>
+> `pnpm install` may update lockfiles and run scripts with your permissions.
 
 Stream output in the existing project output pane. Keep cancellation, a finite timeout, noninteractive input and confirmed cleanup. Report the actual outcome. An expected lockfile creation or update is not a stale approval or a failed install. Success means the command completed successfully, not that dependencies will remain current.
 
@@ -137,7 +138,7 @@ Keep the registered working folder separate from the physical reservation. Do no
 - When the selected manager may use a workspace within that boundary (npm `workspaces` or a pnpm workspace file), **reserve all projects in Dev Manager**. Even ordinary globs can reach another checkout through a sibling symlink. Explain the app-wide pause before approval. Do not infer that a package is excluded or that a workspace file contains only build settings.
 - An install cannot begin while a conflicting run, setup or install is pending, active or held for recovery. The reverse also applies. For an exclusive install this covers every project until cleanup is confirmed. Opening or declining a review takes no reservation.
 - A manager may discover a parent workspace above the proposed boundary, even across a nested `.git`. Block Install for such a parent, known unsafe redirects, unresolved aliases or safeguards that cannot be enforced. Explain why on Install; don't block Add or an otherwise safe Start. Exclusivity is not a way to bypass a safety check.
-- Ordinary manager settings and build policy belong to the manager. Keep user and global configuration private. Retain the current restriction on project `.npmrc` for Install until the same safeguards can be demonstrated without it. Never expose registry credentials.
+- Ordinary manager settings and build policy belong to the manager. For example, let npm enforce `devEngines` and report warnings or failures in Output. Recheck the reviewed policy before launch without evaluating it or forcing a retry. Keep user and global configuration private. Allow empty or ASCII whitespace-only project `.npmrc` files for Install. Recheck them before dispatch and block nonblank files. Never expose registry credentials.
 
 ## 5. Guarantees that remain unchanged
 

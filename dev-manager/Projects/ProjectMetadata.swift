@@ -332,6 +332,14 @@ nonisolated enum ProjectMetadataReader {
             if directory === root { outside = true }
             guard local || workspace else { continue }
             try checkInstallPaths(directory, tool: tool)
+            if let npmrc = try directory.bytes(".npmrc") {
+                // Some workspace templates ship a blank .npmrc. No settings to interpret.
+                let source = path + "/.npmrc"
+                guard npmrc.allSatisfy({ $0 == 0x20 || (0x09...0x0D).contains($0) }) else {
+                    throw problem("Dev Manager can only install dependencies with a blank .npmrc. Check \(source).")
+                }
+                configuration[source] = npmrc
+            }
             if let yaml {
                 let source = path + "/pnpm-workspace.yaml"
                 try checkPnpmConfiguration(yaml, source: source)
@@ -339,16 +347,15 @@ nonisolated enum ProjectMetadataReader {
             }
             if var manifest {
                 let source = path + "/package.json"
-                if tool == .npm, manifest["devEngines"] != nil {
-                    throw problem("Cannot verify manager configuration in \(source) (devEngines).")
-                }
                 if tool == .pnpm {
                     let settings = manifest["pnpm"] as? [String: Any] ?? [:]
                     if manifest["configDependencies"] != nil || settings.keys.contains(where: isPnpmOverride) {
                         throw problem("Cannot review dependency installation with a path or startup override in \(source).")
                     }
                 }
-                // Keep reviewed lifecycle scripts and configuration fresh, not tool hints.
+                // Managers enforce project policy (including npm's devEngines).
+                // Keep it in the approval snapshot without evaluating compatibility.
+                // Only advisory tool hints are excluded.
                 manifest.removeValue(forKey: "engines")
                 manifest.removeValue(forKey: "packageManager")
                 configuration[source] = try JSONSerialization.data(withJSONObject: manifest, options: .sortedKeys)
@@ -359,9 +366,6 @@ nonisolated enum ProjectMetadataReader {
     }
 
     private static func checkInstallPaths(_ directory: Directory, tool: ManagedToolchain.Tool) throws {
-        if try directory.entry(".npmrc") != nil {
-            throw problem("Dependency installation does not support project configuration at \(directory.path)/.npmrc.")
-        }
         if let modules = try directory.entry("node_modules", directoryAllowed: true),
            modules.st_mode & S_IFMT != S_IFDIR {
             throw problem("Expected a normal directory at \(directory.path)/node_modules.")

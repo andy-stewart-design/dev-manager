@@ -23,23 +23,28 @@ struct ProjectAddSheet: View {
                 .font(.title2)
                 .padding(.horizontal, horizontalInset)
                 .padding(.top)
-            Form {
-                if let folder {
-                    LabeledContent("Folder", value: folder.path).textSelection(.enabled)
+            if draft == nil, errorMessage == nil, folderError == nil {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Reading project metadata")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Form {
+                    if let folder {
+                        LabeledContent("Folder", value: folder.path).textSelection(.enabled)
+                    }
+                    if let draft = Binding($draft) {
+                        ProjectVersionRows(draft: draft, script: $script)
+                    }
+                    if let message = errorMessage ?? folderError {
+                        Label("\(message) Choose a folder again or close this sheet.", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange).textSelection(.enabled)
+                    }
                 }
-                if let draft = Binding($draft) {
-                    ProjectVersionRows(draft: draft, script: $script)
-                } else if errorMessage == nil, folderError == nil {
-                    ProgressView("Reading project metadata…")
-                }
-                if let message = errorMessage ?? folderError {
-                    Label("\(message) Choose a folder again or close this sheet.", systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange).textSelection(.enabled)
-                }
+                .formStyle(.grouped)
+                // The grouped form already insets its rows by 20 points.
+                .padding(.horizontal, horizontalInset - 20)
             }
-            .formStyle(.grouped)
-            // The grouped form already insets its rows by 20 points.
-            .padding(.horizontal, horizontalInset - 20)
             Divider()
             HStack {
                 Button("Choose Another Folder…", action: onReselect)

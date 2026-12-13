@@ -4,6 +4,9 @@ import SwiftUI
 struct ProjectVersionRows: View {
     @Binding var draft: ProjectWorkflow.Draft
     @Binding var script: String?
+    @State private var customNode = false
+    @State private var customManager = false
+    @FocusState private var focusedTool: ManagedToolchain.Tool?
 
     var body: some View {
         if draft.scripts.isEmpty && draft.inspection.metadata.recognized {
@@ -14,10 +17,12 @@ struct ProjectVersionRows: View {
                 ForEach(draft.scripts, id: \.self) { Text($0).tag(Optional($0)) }
             }
 
-            version("Node version", tool: .node, value: $draft.nodeVersion, option: "lts", title: "Latest LTS")
-            note(draft.suggestions.nodeNote)
+            version(.node, value: $draft.nodeVersion, custom: $customNode)
+            if draft.nodeVersion.isEmpty && !customNode { note(draft.suggestions.nodeNote) }
+
             Picker("Package manager", selection: Binding(get: { draft.managerTool }, set: { tool in
                 guard let tool, tool != draft.managerTool else { return }
+                customManager = false
                 draft.managerTool = tool
                 if let hint = draft.suggestions.manager, hint.tool == tool {
                     draft.managerVersion = hint.value
@@ -29,14 +34,15 @@ struct ProjectVersionRows: View {
                 Text("npm").tag(Optional(ManagedToolchain.Tool.npm))
                 Text("pnpm").tag(Optional(ManagedToolchain.Tool.pnpm))
             }
+            .help(draft.suggestions.managerNote)
             if let tool = draft.managerTool {
-                version("\(tool.rawValue) version", tool: tool, value: $draft.managerVersion,
-                        option: tool == .npm ? "bundled" : "latest",
-                        title: tool == .npm ? bundledTitle : "Latest supported pnpm")
+                version(tool, value: $draft.managerVersion, custom: $customManager)
+            } else {
+                note(draft.suggestions.managerNote)
             }
-            note(draft.suggestions.managerNote)
-            if !draft.suggestions.engines.isEmpty { note(draft.suggestions.engines) }
-            if let message = draft.versionError { note(message) }
+            if !draft.nodeVersion.isEmpty, !draft.managerVersion.isEmpty, let message = draft.versionError {
+                note(message)
+            }
         }
         ForEach(draft.inspection.metadata.diagnostics.indices, id: \.self) { index in
             note(draft.inspection.metadata.diagnostics[index].message)
@@ -50,34 +56,57 @@ struct ProjectVersionRows: View {
         return "Bundled with Node (npm \(npm.version))"
     }
 
-    private func version(_ name: String, tool: ManagedToolchain.Tool, value: Binding<String>,
-                         option: String, title: String) -> some View {
-        LabeledContent(name) {
-            if value.wrappedValue == option {
-                Text(title)
-            } else {
-                TextField("Enter \(name)", text: value)
-                    .labelsHidden().accessibilityLabel(name).frame(width: 135)
-            }
-            Menu {
-                Button(title) { value.wrappedValue = option }
-                let installed = draft.inventory.installedVersions(for: tool)
-                if !installed.isEmpty {
-                    Section("Installed") {
-                        ForEach(installed, id: \.self) { pin in
-                            Button(pin.version) { value.wrappedValue = pin.version }
-                        }
-                    }
-                }
-                Button("Enter \(name)…") { value.wrappedValue = "" }
-            } label: {
-                Image(systemName: "chevron.down")
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("Choose \(name)")
+    @ViewBuilder
+    private func version(_ tool: ManagedToolchain.Tool, value: Binding<String>, custom: Binding<Bool>) -> some View {
+        let (name, option, title, example) = switch tool {
+        case .node: ("Node", "lts", "Latest LTS", "22.24.0")
+        case .npm: ("npm", "bundled", bundledTitle, "11.19.0")
+        case .pnpm: ("pnpm", "latest", "Latest supported pnpm", "12.6.0")
         }
+        let installed = draft.inventory.installedVersions(for: tool).map(\.version)
+        let source = tool == .node ? draft.suggestions.nodeNote : draft.suggestions.managerNote
+        // Keep the picker on Custom even when the typed version matches an installed one.
+        let choice = Binding<String?>(get: { custom.wrappedValue ? nil : value.wrappedValue }, set: { selection in
+            custom.wrappedValue = selection == nil
+            value.wrappedValue = selection ?? ""
+        })
+        Picker("\(name) version", selection: choice) {
+            if value.wrappedValue.isEmpty && !custom.wrappedValue {
+                Text("Choose a version").tag(Optional(""))
+            }
+            Text(title).tag(Optional(option))
+            ForEach(otherVersions(for: tool, excluding: installed + [option]), id: \.self) {
+                Text($0).tag(Optional($0))
+            }
+            if !installed.isEmpty {
+                Section("Installed") {
+                    ForEach(installed, id: \.self) { Text($0).tag(Optional($0)) }
+                }
+            }
+            Divider()
+            Text("Custom version").tag(nil as String?)
+        }
+        .help([source, draft.suggestions.engines].filter { !$0.isEmpty }.joined(separator: "\n"))
+
+        if custom.wrappedValue {
+            TextField("Custom \(name) version", text: value, prompt: Text("e.g. \(example)"))
+                .multilineTextAlignment(.trailing)
+                .focused($focusedTool, equals: tool)
+                .onAppear { focusedTool = tool }
+        }
+    }
+
+    /// Keep saved and suggested releases selectable even when they aren't installed yet.
+    private func otherVersions(for tool: ManagedToolchain.Tool, excluding listed: [String]) -> [String] {
+        let saved = draft.original?.guidedVersions
+        let versions: [String]
+        if tool == .node {
+            versions = [saved?.nodeChoice.value, draft.suggestions.node?.value].compactMap { $0 }
+        } else {
+            versions = [saved?.managerChoice, draft.suggestions.manager].compactMap { $0?.tool == tool ? $0?.value : nil }
+        }
+        var seen = Set(listed)
+        return versions.filter { seen.insert($0).inserted }
     }
 
     private func note(_ text: String) -> some View {

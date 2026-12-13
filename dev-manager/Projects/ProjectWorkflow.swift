@@ -34,13 +34,13 @@ final class ProjectWorkflow: ObservableObject {
 
         var versionError: String? {
             if (try? GuidedVersions.decodeNode(nodeVersion)) == nil {
-                return "Choose Latest LTS or enter a Node release such as 22, 22.1 or 22.1.0."
+                return "Use a Node version like 22, 22.1 or 22.1.0."
             }
             guard let tool = managerTool else { return "Choose npm or pnpm." }
             if selection == nil {
-                if tool == .npm { return "Choose Bundled with Node or enter an exact npm version." }
+                if tool == .npm { return "Enter a full npm version, like 11.19.0." }
                 let majors = Tools.supportedPnpmMajors.sorted().map(String.init).joined(separator: ", ")
-                return "Choose Latest supported pnpm or enter an exact version. Supported majors: \(majors)."
+                return "Enter a full pnpm version. Supported majors: \(majors)."
             }
             return nil
         }

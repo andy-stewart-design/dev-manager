@@ -88,23 +88,27 @@ struct DependencyInstallReviewView: View {
         let command = disclosure.command
         let manager = command.selection.manager
         return VStack(alignment: .leading, spacing: 12) {
-            Text("Install dependencies").font(.title2)
-            Text("\(projectName) · Node \(command.selection.node.version) · \(manager.tool.rawValue) \(manager.version)")
-                .foregroundStyle(.secondary)
-            reviewValue("Command", command.outputCommand)
-            reviewValue("Working folder", disclosure.folder.path)
-            if disclosure.scope.exclusive {
-                Label("Reserves all projects in Dev Manager", systemImage: "lock.fill")
-                Text("This workspace may reach other folders. No other project can start, set up tools or install dependencies until cleanup finishes.")
-            } else if let root = disclosure.scope.workspace {
-                reviewValue("Reserved in Dev Manager", NSString.path(withComponents: root.path))
-            }
-            Text("This may update lockfiles and shared dependencies. Project and dependency scripts can run with your permissions. Cancelling won’t undo changes.")
+            Text("Install dependencies for \(projectName)?")
+                .font(.headline)
                 .fixedSize(horizontal: false, vertical: true)
+            Text("\(Text(command.outputCommand).monospaced()) may update lockfiles and run scripts with your permissions.")
+                .fixedSize(horizontal: false, vertical: true)
+            if disclosure.scope.exclusive {
+                Label("Other projects can’t start, set up tools or install dependencies until cleanup finishes.", systemImage: "lock.fill")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             DisclosureGroup("Details", isExpanded: $showsDetails) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
-                        reviewValue("Command", ([command.executable.path] + command.arguments).map(shellArgument).joined(separator: " "))
+                        Text("Node \(command.selection.node.version) · \(manager.tool.rawValue) \(manager.version)")
+                        reviewValue("Working folder", disclosure.folder.path)
+                        if let root = disclosure.scope.workspace, !disclosure.scope.exclusive {
+                            let path = NSString.path(withComponents: root.path)
+                            reviewValue("Reserved in Dev Manager", path == disclosure.folder.path ? "Working folder" : path)
+                        }
+                        Text("Shared dependencies may change. Cancelling won’t undo changes.")
+                            .fixedSize(horizontal: false, vertical: true)
+                        reviewValue("Full command", ([command.executable.path] + command.arguments).map(shellArgument).joined(separator: " "))
                         if manager.tool == .pnpm {
                             reviewValue("Node executable", command.selection.nodeExecutable.path)
                         }
@@ -114,13 +118,12 @@ struct DependencyInstallReviewView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 6)
                 }
-                .frame(maxHeight: 150)
+                .frame(height: 220)
             }
             if !canConfirm {
                 Text(disclosure.scope.exclusive ? "Stop other projects or wait for their operations to finish first." : "Stop conflicting projects or wait for cleanup before installing.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Divider()
             HStack {
                 Spacer()
                 Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
@@ -128,7 +131,7 @@ struct DependencyInstallReviewView: View {
             }
         }
         .padding(20)
-        .frame(width: 460)
+        .frame(width: 400)
     }
 
     private func reviewValue(_ title: String, _ value: String) -> some View {

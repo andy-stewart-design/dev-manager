@@ -35,6 +35,35 @@ struct DependencyInstallTests {
         #expect(fixture.launches.count == 1)
     }
 
+    @Test(arguments: [false, true])
+    func npmOwnsDevEnginesPolicyButEditsInvalidateApproval(workspace: Bool) async throws {
+        let fixture = try Fixture(tool: .npm, workspace: workspace, body: "echo EBADDEVENGINES >&2; exit 1")
+        defer { fixture.remove() }
+        let folder = workspace ? fixture.root : fixture.folder
+        let manifest = folder.appendingPathComponent("package.json")
+        try Data().write(to: folder.appendingPathComponent(".npmrc"))
+        func writePolicy(_ mode: String) throws {
+            let policy = #"{"runtime":{"name":"node","version":"<20","onFail":"\#(mode)"}}"#
+            let fields = workspace ? #""workspaces":["selected"]"# : #""scripts":{"dev":"echo dev"}"#
+            let source = #"{\#(fields),"devEngines":\#(policy)}"#
+            try Data(source.utf8).write(to: manifest)
+        }
+
+        try writePolicy("warn")
+        let install = fixture.backend()
+        let original = try await install.review(fixture.verified())
+        try writePolicy("error")
+        await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: original) { _, _ in } }
+        #expect(fixture.launches.isEmpty)
+
+        let fresh = try await install.review(fixture.verified())
+        #expect(fresh.scope.exclusive == workspace)
+        let outcome = try await install.execute(approved: fresh) { _, _ in }
+        #expect(!outcome.succeeded && outcome.message.contains("EBADDEVENGINES"))
+        #expect(fixture.launches.map(\.folder) == [fixture.folder])
+        #expect(fixture.launches.map(\.arguments) == [[fixture.selection.managerEntry.path, "install"]])
+    }
+
     @Test(arguments: ["11.29.1", "12.6.0"])
     func workspacePatternsAndBuildPolicyBelongToPnpm(version: String) async throws {
         let fixture = try Fixture(tool: .pnpm, workspace: true, pnpmVersion: version)
@@ -73,7 +102,7 @@ struct DependencyInstallTests {
         #expect(fixture.launches.isEmpty)
     }
 
-    @Test(arguments: ["node_modules", "pnpm-lock.yaml", "pnpm-workspace.yaml"])
+    @Test(arguments: ["node_modules", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc"])
     func unsafeInstallAliasesBlockReview(name: String) async throws {
         let fixture = try Fixture(tool: .pnpm)
         defer { fixture.remove() }
@@ -179,13 +208,30 @@ struct DependencyInstallTests {
     }
 
     @Test(arguments: [ManagedToolchain.Tool.npm, .pnpm], [false, true])
+    func blankNpmrcAllowsWorkspaceInstall(tool: ManagedToolchain.Tool, member: Bool) async throws {
+        let fixture = try Fixture(tool: tool, workspace: true)
+        defer { fixture.remove() }
+        let folder = member ? fixture.folder : fixture.root
+        try Data((member ? " \t\r\n" : "").utf8).write(to: folder.appendingPathComponent(".npmrc"))
+        let install = fixture.backend()
+        let review = try await install.review(fixture.verified())
+        #expect(review.scope.exclusive)
+        let outcome = try await install.execute(approved: review) { _, _ in }
+        #expect(outcome.succeeded)
+        #expect(fixture.launches.map(\.folder) == [fixture.folder])
+    }
+
+    @Test(arguments: [ManagedToolchain.Tool.npm, .pnpm], [false, true])
     func projectConfigBlocksAtMemberAndWorkspaceRoot(tool: ManagedToolchain.Tool, member: Bool) async throws {
         let fixture = try Fixture(tool: tool, workspace: true)
         defer { fixture.remove() }
-        let install = fixture.backend()
-        let review = try await install.review(fixture.verified())
         let folder = member ? fixture.folder : fixture.root
-        try Data("prefix=elsewhere".utf8).write(to: folder.appendingPathComponent(".npmrc"))
+        let npmrc = folder.appendingPathComponent(".npmrc")
+        try Data().write(to: npmrc)
+        let install = fixture.backend(onPrepare: {
+            try Data("prefix=elsewhere".utf8).write(to: npmrc)
+        })
+        let review = try await install.review(fixture.verified())
         await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: review) { _, _ in } }
         await #expect(throws: ProjectMetadata.Diagnostic.self) { try await install.review(fixture.verified()) }
         #expect(fixture.launches.isEmpty)

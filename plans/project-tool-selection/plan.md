@@ -90,6 +90,8 @@ Do this before committing to the UI or deleting install safeguards. Use disposab
 
 The first full run failed the immediate post-repair recheck. A separate stress test reproduced false lock contention during unrelated child launches (522 of 16,000 checks before explicit unlock, zero afterward). This may also explain the older intermittent recheck failure, but its original error was not captured. After the fix, all 255 tests in 25 suites passed.
 
+**Workspace install follow-up:** Allow blank `.npmrc` files and leave `devEngines` enforcement to npm. All 260 tests passed, including checks that changes to reviewed configuration prevent dispatch. In a disposable `apps/web` workspace with a blank root `.npmrc`, Node 26.15.0 and npm 11.21.3 produced the expected results in six real installs through review and dispatch. Matching, warning, ignored and member-only policies succeeded with the selected tools in the install hook. Root mismatches with `error` or `download` returned npm’s `EBADDEVENGINES` without a retry, lockfile or hook execution.
+
 ### Manual Release acceptance — pending
 
 The project owner will perform these checks in a VM. They are separate from the automated test scheme and builds.
