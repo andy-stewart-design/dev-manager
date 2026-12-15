@@ -87,6 +87,11 @@ nonisolated enum ProjectMetadataReader {
                      scriptBodies: bodies, uncertainWorkspace: uncertainWorkspace, diagnostics: diagnostics)
     }
 
+    /// Find the nearest checkout without requiring a package.json or reading Git configuration.
+    static func checkoutRoot(for folder: URL) throws -> URL? {
+        try checkout(in: directories(for: folder)).map { URL(filePath: $0.path, directoryHint: .isDirectory) }
+    }
+
     private static func checkout(in paths: [Directory]) throws -> Directory? {
         for (index, directory) in paths.enumerated() {
             guard index <= ancestorLimit else { throw problem("Checkout search reached the ancestor limit.") }

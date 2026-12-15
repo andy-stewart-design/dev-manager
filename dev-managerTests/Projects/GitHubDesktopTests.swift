@@ -7,9 +7,7 @@ struct GitHubDesktopTests {
     private let application = URL(filePath: "/Users/test/Applications/GitHub Desktop.app")
 
     @Test func opensSuppliedFolderInDiscoveredApplication() async throws {
-        let folder = FileManager.default.temporaryDirectory
-            .appending(path: "Test Repository \(UUID().uuidString)", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let folder = try makeFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
 
         var opened: [URL] = []
@@ -26,7 +24,63 @@ struct GitHubDesktopTests {
         #expect(opened == [folder, application])
     }
 
-    @Test func rechecksInstallationBeforeOpening() async {
+    @Test func opensNearestCheckoutAndRechecksBeforeLaunch() async throws {
+        let root = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let package = root.appending(path: "packages/Example App", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root.appending(path: ".git"), withIntermediateDirectories: false)
+
+        var opened: [URL] = []
+        let desktop = GitHubDesktop(findApplication: { _ in application }, openFolder: { folder, _ in
+            opened.append(folder.resolvingSymlinksInPath())
+        })
+        try await desktop.openProject(at: root)
+        try await desktop.openProject(at: package)
+        #expect(opened == [root, root])
+
+        // A new nested checkout now owns the package. Don't reuse the old root.
+        let nested = package.deletingLastPathComponent()
+        try "gitdir: ../.git/worktrees/packages\n".write(to: nested.appending(path: ".git"), atomically: true, encoding: .utf8)
+        try await desktop.openProject(at: package)
+        #expect(opened == [root, root, nested])
+    }
+
+    @Test func doesNotHandOffAnUnavailableCheckout() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let desktop = GitHubDesktop(
+            findApplication: { _ in application },
+            openFolder: { _, _ in Issue.record("Should not open an unavailable checkout") }
+        )
+        let marker = folder.appending(path: ".git")
+        try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: false)
+        let detected = try await GitHubDesktop.repositoryURL(for: folder)
+        #expect(detected.resolvingSymlinksInPath() == folder)
+        try FileManager.default.removeItem(at: marker)
+        await #expect(throws: GitHubDesktop.OpenError.notRepository) {
+            try await desktop.openProject(at: folder)
+        }
+        await #expect(throws: ProjectMetadata.Diagnostic.self) {
+            try await desktop.openProject(at: folder.appending(path: "missing"))
+        }
+        try FileManager.default.createSymbolicLink(at: marker, withDestinationURL: folder)
+        await #expect(throws: ProjectMetadata.Diagnostic.self) {
+            try await desktop.openProject(at: folder)
+        }
+    }
+
+    private func makeFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory
+            .appending(path: "Test Repository \(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        return folder.resolvingSymlinksInPath()
+    }
+
+    @Test func rechecksInstallationBeforeOpening() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder.appending(path: ".git"), withIntermediateDirectories: false)
         var installedURL: URL? = application
         let desktop = GitHubDesktop(
             findApplication: { _ in installedURL },
@@ -36,7 +90,7 @@ struct GitHubDesktopTests {
         #expect(desktop.isInstalled)
         installedURL = nil
         await #expect(throws: GitHubDesktop.OpenError.notInstalled) {
-            try await desktop.open(repositoryURL: FileManager.default.temporaryDirectory)
+            try await desktop.openProject(at: folder)
         }
         #expect(!desktop.isInstalled)
     }

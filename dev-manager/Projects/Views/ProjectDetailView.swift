@@ -45,6 +45,9 @@ struct ProjectDetailView: View {
         .padding()
         .navigationTitle(project.name)
         .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                GitHubDesktopButton(folder: project.folderURL, openSetup: openSetup)
+            }
             if project.guidedScript != nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button(action: openSettings) {

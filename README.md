@@ -23,6 +23,8 @@ Under **Project tools**, **Install** downloads and verifies the app’s private 
 3. **Ready** on a project means Dev Manager verified the selected tools. It does not mean the project supports them or that dependencies are installed. If the saved script disappears, choose another in **Project Settings** before starting.
 4. **Start** runs the selected script from the registered folder. Check **Output** for errors from the package manager or project. Start doesn't install missing tools or dependencies, require a previous install, or fall back to global tools. Scripts themselves can download or change files. Only run projects you trust.
 
+Use **Open in GitHub Desktop** in the project toolbar to switch to the nearest Git checkout, even for a project nested in a monorepo. If the repository is new to GitHub Desktop, confirm **Add Repository** there. If the app is missing, the button offers to open Setup. The button is disabled when the project folder is unavailable or no checkout is found.
+
 There is no arbitrary command editor, shell fallback or interactive terminal.
 
 ## Installing dependencies

@@ -2,11 +2,15 @@ import AppKit
 
 @MainActor
 struct GitHubDesktop {
-    enum OpenError: LocalizedError {
+    nonisolated enum OpenError: LocalizedError {
         case notInstalled
+        case notRepository
 
         var errorDescription: String? {
-            "GitHub Desktop is not installed."
+            switch self {
+            case .notInstalled: return "GitHub Desktop is not installed."
+            case .notRepository: return "This project isn’t in a Git repository."
+            }
         }
     }
 
@@ -27,6 +31,20 @@ struct GitHubDesktop {
 
     var isInstalled: Bool {
         applicationURL != nil
+    }
+
+    @concurrent
+    static func repositoryURL(for projectFolder: URL) async throws -> URL {
+        guard let root = try ProjectMetadataReader.checkoutRoot(for: projectFolder) else {
+            throw OpenError.notRepository
+        }
+        return root
+    }
+
+    func openProject(at folder: URL) async throws {
+        let root = try await Self.repositoryURL(for: folder)
+        try Task.checkCancellation()
+        try await open(repositoryURL: root)
     }
 
     /// The caller supplies the checkout root. Desktop handles selection or prompts to add it.
