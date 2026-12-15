@@ -25,7 +25,7 @@ struct ProvisioningView: View {
                             }
                         }
                         .help("Right-click the title for Advanced setup…")
-                    Text("Set up the tools needed to run projects on this Mac.")
+                    Text("Check and install development tools on this Mac.")
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -115,6 +115,7 @@ struct ProvisioningView: View {
         case .developerTools: return "Request Apple installer"
         case .homebrew: return "Download and open Homebrew.pkg"
         case .githubCLI: return "Install GitHub CLI"
+        case .githubDesktop: return "Install GitHub Desktop"
         }
     }
 
@@ -124,6 +125,8 @@ struct ProvisioningView: View {
             return "Dev Manager will request Apple's graphical Command Line Tools installer. Opening the dialog is not completion; finish or cancel it, then use Check installation. No password is collected."
         case .homebrew:
             return "Dev Manager will download the official Homebrew.pkg and open it in macOS Installer. Complete or cancel that external installer, then use Check installation. No project tools will be installed by this action."
+        case .githubDesktop:
+            return "If GitHub Desktop is missing, Dev Manager will recheck Apple developer tools and Homebrew, then run `brew install --cask github`. This won’t install GitHub CLI or sign you in."
         case .githubCLI:
             return "Dev Manager will ask for consent, recheck Apple developer tools and Homebrew, then run only `brew install gh`. It will reuse a working existing GitHub CLI without upgrading or repairing it. Project tools, authentication, and Git configuration are not involved."
         }

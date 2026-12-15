@@ -10,7 +10,9 @@ The settings gear exposes the project folder, its script and versions, and entry
 - Apple Silicon and a logged-in administrator for optional machine-changing setup
 - A readable `package.json` with a usable script and npm or pnpm support
 
-Open **Setup** to check Apple developer tools, Homebrew, and the optional GitHub CLI. Setup can hand off Command Line Tools to Apple’s graphical installer and Homebrew.pkg to macOS Installer; Dev Manager does not collect passwords. Check installation again after completing or cancelling either installer. GitHub CLI can be reused or explicitly installed through Homebrew; signing in is separate.
+Open **Setup** to check Apple developer tools, Homebrew, and the optional GitHub CLI and GitHub Desktop. Setup can hand off Command Line Tools to Apple’s graphical installer and Homebrew.pkg to macOS Installer; Dev Manager does not collect passwords. Check installation again after completing or cancelling either installer. GitHub CLI can be reused or explicitly installed through Homebrew; signing in is separate.
+
+Setup detects GitHub Desktop even if you installed it outside Homebrew. If it’s missing, choose **Install** next to **GitHub Desktop** and confirm to run `brew install --cask github`. This does not require GitHub CLI or sign you in.
 
 Under **Project tools**, **Install** downloads and verifies the app’s private copy of mise. If that copy fails verification, **Repair** verifies a replacement before swapping it in. Neither action requires Apple developer tools or Homebrew, changes your shell, or installs Node, package managers or project dependencies. **Ready** here means only that private mise is verified.
 

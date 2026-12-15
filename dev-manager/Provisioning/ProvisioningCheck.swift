@@ -5,6 +5,7 @@ nonisolated struct ProvisioningCheck: Identifiable, Equatable, Sendable {
         case developerTools
         case homebrew
         case githubCLI
+        case githubDesktop
 
         nonisolated var id: String { rawValue }
 
@@ -13,6 +14,7 @@ nonisolated struct ProvisioningCheck: Identifiable, Equatable, Sendable {
             case .developerTools: return "Apple developer tools"
             case .homebrew: return "Homebrew"
             case .githubCLI: return "GitHub CLI"
+            case .githubDesktop: return "GitHub Desktop"
             }
         }
     }
@@ -59,6 +61,7 @@ nonisolated struct ProvisioningInspection: Sendable {
     let developerToolsExecutableURL: URL?
     let homebrew: ProvisioningCheck
     let githubCLI: ProvisioningCheck
+    let githubDesktop: ProvisioningCheck
     let githubCLIContext: ProvisioningGitHubCLIContext?
     let githubCLICleanupUnconfirmed: Bool
 
@@ -68,12 +71,14 @@ nonisolated struct ProvisioningInspection: Sendable {
         homebrew: ProvisioningCheck,
         githubCLI: ProvisioningCheck = ProvisioningCheck(id: .githubCLI, state: .checking),
         githubCLIContext: ProvisioningGitHubCLIContext? = nil,
-        githubCLICleanupUnconfirmed: Bool = false
+        githubCLICleanupUnconfirmed: Bool = false,
+        githubDesktop: ProvisioningCheck = ProvisioningCheck(id: .githubDesktop, state: .checking)
     ) {
         self.developerTools = developerTools
         self.developerToolsExecutableURL = developerToolsExecutableURL
         self.homebrew = homebrew
         self.githubCLI = githubCLI
+        self.githubDesktop = githubDesktop
         self.githubCLIContext = githubCLIContext
         self.githubCLICleanupUnconfirmed = githubCLICleanupUnconfirmed
     }

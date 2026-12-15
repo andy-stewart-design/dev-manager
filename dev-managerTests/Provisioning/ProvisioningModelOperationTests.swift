@@ -643,6 +643,8 @@ private func targetedInspection(
     case .developerTools: check = .init(id: target, state: developerToolsState)
     case .homebrew: check = .init(id: target, state: .ready(target.title))
     case .githubCLI: check = .init(id: target, state: githubCLIState)
+    case .githubDesktop: check = .init(id: target, state: .checking)
+
     }
     return ProvisioningTargetedInspection(
         checks: [check],

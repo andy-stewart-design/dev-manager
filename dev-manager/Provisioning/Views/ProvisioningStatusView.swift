@@ -134,7 +134,7 @@ struct ProvisioningStatusView: View {
                 noticeView(presentation)
             }
             if let issue = model.supportedEnvironmentIssue {
-                noticeView(.error("Apple developer tools, Homebrew, and GitHub CLI installation actions are disabled: \(issue)."))
+                noticeView(.error("Installation of Apple developer tools, Homebrew, GitHub CLI, and GitHub Desktop is disabled: \(issue)."))
             }
 
             VStack(alignment: .leading, spacing: 0) {
@@ -180,6 +180,8 @@ struct ProvisioningStatusView: View {
             statusRow(for: .githubCLI, indented: true)
             childDivider
             gitHubAuthenticationRow
+            childDivider
+            statusRow(for: .githubDesktop, indented: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -273,7 +275,7 @@ struct ProvisioningStatusView: View {
                 state: check.state,
                 detail: detail(for: check.state),
                 indented: indented,
-                subtitle: version(for: id, state: check.state)
+                subtitle: subtitle(for: id, state: check.state)
             ) {
                 rowAction(model.rowAction(for: id), for: id)
             }
@@ -426,10 +428,10 @@ struct ProvisioningStatusView: View {
         }
     }
 
-    private func version(for id: ProvisioningCheck.ID, state: ProvisioningCheck.State) -> String? {
-        guard state.isReady else { return nil }
+    private func subtitle(for id: ProvisioningCheck.ID, state: ProvisioningCheck.State) -> String? {
         switch id {
-        case .githubCLI: return model.githubCLIContext?.version
+        case .githubDesktop: return "Optional"
+        case .githubCLI where state.isReady: return model.githubCLIContext?.version
         default: return nil
         }
     }
@@ -440,7 +442,7 @@ struct ProvisioningStatusView: View {
 
     private func detail(for state: ProvisioningCheck.State) -> String {
         switch state {
-        case .checking: return "The app is checking this requirement."
+        case .checking: return "The app is checking this tool."
         case let .waiting(detail), let .unverified(detail), let .ready(detail), let .missing(detail), let .attention(detail): return detail
         }
     }
