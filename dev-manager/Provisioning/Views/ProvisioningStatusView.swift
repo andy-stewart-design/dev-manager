@@ -11,11 +11,21 @@ enum GitHubAuthSummaryPresentation {
         }
     }
 
-    static func hostLabel(_ host: String, summary: GitHubAuthSummary?) -> String {
-        let count = otherHosts(summary, selectedHost: host).filter {
-            if case .authenticated = $0.outcome { return true }; return false
-        }.count
-        return count == 0 ? host : "\(host) +\(count)"
+    // The direct check is authoritative for the selected host. Only count other hosts
+    // from the summary, and prefer the selected host for display if it is signed in.
+    static func authenticatedHosts(_ host: String, status: GitHubAuthStatus?, summary: GitHubAuthSummary?) -> [String] {
+        var hosts: [String] = []
+        if status?.host == host, case .authenticated = status?.outcome { hosts.append(host) }
+        for other in otherHosts(summary, selectedHost: host) {
+            if case .authenticated = other.outcome { hosts.append(other.host) }
+        }
+        return hosts
+    }
+
+    static func hostLabel(_ host: String, status: GitHubAuthStatus?, summary: GitHubAuthSummary?) -> String {
+        let hosts = authenticatedHosts(host, status: status, summary: summary)
+        guard let first = hosts.first else { return host }
+        return hosts.count == 1 ? first : "\(first) +\(hosts.count - 1)"
     }
 
     static func detail(status: GitHubAuthStatus?, host: String, available: Bool, summary: GitHubAuthSummary?, plaintext: Set<String>, nonExpiring: Set<String>, checkingSummary: Bool = false) -> String {
@@ -57,15 +67,21 @@ enum GitHubAuthSummaryPresentation {
 enum GitHubGroupPresentation: Equatable {
     case ready, checking, setup, unverified, attention
 
-    static func derive(cli: ProvisioningCheck.State, hasContext: Bool, auth: GitHubAuthStatus?, host: String = "github.com") -> Self {
+    static func derive(cli: ProvisioningCheck.State, hasContext: Bool, auth: GitHubAuthStatus?, host: String = "github.com",
+                       summary: GitHubAuthSummary? = nil, checkingSummary: Bool = false, cleanupUnconfirmed: Bool = false) -> Self {
         if case .attention = cli { return .attention }
         if case .checking = cli { return .checking }
         guard cli.isReady, hasContext else { return .setup }
+        if cleanupUnconfirmed || summary == .cleanupUnconfirmed || auth?.outcome == .unavailable(reason: .cleanupUnconfirmed) {
+            return .attention
+        }
+        if !GitHubAuthSummaryPresentation.authenticatedHosts(host, status: auth, summary: summary).isEmpty { return .ready }
+        if checkingSummary { return .checking }
         guard let auth, auth.host == host else { return .setup }
         switch auth.outcome {
         case .authenticated: return .ready
         case .checking: return .checking
-        case .notSignedIn: return .setup
+        case .notSignedIn: return summary == .unavailable || summary == .unsupported ? .unverified : .setup
         case .unverified: return .unverified
         case .invalidCredentials, .unavailable, .unsupported: return .attention
         }
@@ -85,6 +101,15 @@ enum GitHubGroupPresentation: Equatable {
         case .ready: return .green
         case .attention: return .orange
         default: return .secondary
+        }
+    }
+    var authenticationLabel: String {
+        switch self {
+        case .ready: return "Authenticated"
+        case .checking: return "Checking authentication"
+        case .setup: return "Not signed in"
+        case .unverified: return "Authentication unverified"
+        case .attention: return "Authentication needs attention"
         }
     }
     var label: String {
@@ -159,7 +184,8 @@ struct ProvisioningStatusView: View {
     private var gitHubEnvironment: some View {
         let presentation = GitHubGroupPresentation.derive(
             cli: checkState(for: .githubCLI), hasContext: model.githubCLIContext != nil,
-            auth: model.gitHubAuthStatus, host: model.selectedAuthHost
+            auth: model.gitHubAuthStatus, host: model.selectedAuthHost, summary: model.gitHubAuthSummary,
+            checkingSummary: model.isCheckingGitHubAuthSummary, cleanupUnconfirmed: model.loginCoordinator.cleanupUnconfirmed
         )
         return VStack(alignment: .leading, spacing: 0) {
             Self.rowLayout(
@@ -179,39 +205,38 @@ struct ProvisioningStatusView: View {
             )
             statusRow(for: .githubCLI, indented: true)
             childDivider
-            gitHubAuthenticationRow
+            gitHubAuthenticationRow(presentation)
             childDivider
             statusRow(for: .githubDesktop, indented: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var gitHubAuthenticationRow: some View {
+    private func gitHubAuthenticationRow(_ group: GitHubGroupPresentation) -> some View {
         let available = checkState(for: .githubCLI).isReady && model.githubCLIContext != nil
         let status = available ? model.gitHubAuthStatus : nil
-        let presentation = authPresentation(status, available: available)
-        let isAuthenticated: Bool
-        if case .authenticated = status?.outcome { isAuthenticated = true } else { isAuthenticated = false }
+        let summary = available ? model.gitHubAuthSummary : nil
+        let presentation: GitHubGroupPresentation = available ? group : .setup
         let host = model.selectedAuthHost
         return Self.rowLayout(
             leadingStatus: {
                 Image(systemName: presentation.icon)
                     .foregroundStyle(presentation.color)
-                    .accessibilityLabel(presentation.label)
+                    .accessibilityLabel(available ? presentation.authenticationLabel : "Authentication not checked")
             },
             titleInfo: {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text("Authentication").fontWeight(.medium)
-                    Text(GitHubAuthSummaryPresentation.hostLabel(host, summary: model.gitHubAuthSummary))
+                    Text(GitHubAuthSummaryPresentation.hostLabel(host, status: status, summary: summary))
                         .font(.callout)
                         .fontWeight(.regular)
                         .foregroundStyle(.secondary)
-                    ProvisioningInfoButton(title: "Authentication", detail: GitHubAuthSummaryPresentation.detail(status: status, host: host, available: available, summary: model.gitHubAuthSummary, plaintext: model.plaintextWarningHosts, nonExpiring: model.nonExpiringWarningHosts, checkingSummary: model.isCheckingGitHubAuthSummary))
+                    ProvisioningInfoButton(title: "Authentication", detail: GitHubAuthSummaryPresentation.detail(status: status, host: host, available: available, summary: summary, plaintext: model.plaintextWarningHosts, nonExpiring: model.nonExpiringWarningHosts, checkingSummary: model.isCheckingGitHubAuthSummary))
                 }
             },
             details: {
                 if let attention = model.loginCoordinator.cleanupUnconfirmed ? GitHubLoginCoordinator.cleanupMessage : status.flatMap(authAttention) {
-                    Text(attention)
+                    Text(presentation == .ready ? "\(host): \(attention)" : attention)
                         .font(.callout)
                         .foregroundStyle(Color.orange)
                         .textSelection(.enabled)
@@ -223,7 +248,7 @@ struct ProvisioningStatusView: View {
                     Button { Task { await model.rediscoverGitHubCLIAndRefreshAuth() } } label: { Image(systemName: "arrow.clockwise") }
                         .help("Rediscover GitHub CLI and check status")
                         .disabled(!model.canRefreshGitHubAuth)
-                    Button(isAuthenticated ? "Add login" : "Sign in") { model.presentLogin() }
+                    Button(presentation == .ready ? "Add login" : "Sign in") { model.presentLogin() }
                         .buttonStyle(.bordered)
                         .disabled(!model.canPresentLogin)
                 }
@@ -231,18 +256,6 @@ struct ProvisioningStatusView: View {
             },
             leadingInset: Layout.childIndent
         )
-    }
-
-    private func authPresentation(_ status: GitHubAuthStatus?, available: Bool) -> (icon: String, color: Color, label: String) {
-        guard available, let status else { return ("circle.dashed", .secondary, "Authentication not checked") }
-        switch status.outcome {
-        case .authenticated: return ("checkmark.circle.fill", .green, "Authenticated")
-        case .notSignedIn: return ("circle.dashed", .secondary, "Not signed in")
-        case .checking: return ("ellipsis.circle", .secondary, "Checking")
-        case .invalidCredentials: return ("exclamationmark.triangle.fill", .orange, "Needs attention")
-        case .unavailable, .unsupported: return ("exclamationmark.triangle.fill", .orange, "Authentication needs attention")
-        case .unverified: return ("questionmark.circle", .secondary, "Authentication unverified")
-        }
     }
 
     private var fullWidthDivider: some View {

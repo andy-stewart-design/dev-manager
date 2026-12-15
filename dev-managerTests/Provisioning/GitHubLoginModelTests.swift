@@ -80,7 +80,7 @@ struct GitHubLoginModelTests {
             await operationIdle(model)
             for await value in model.$gitHubAuthSummary.values where value == summary { break }
             #expect(model.gitHubAuthStatus == selected)
-            #expect(GitHubAuthSummaryPresentation.hostLabel("github.com", summary: model.gitHubAuthSummary) == "github.com +1")
+            #expect(GitHubAuthSummaryPresentation.hostLabel("github.com", status: model.gitHubAuthStatus, summary: model.gitHubAuthSummary) == "github.com +1")
             if case .blocked = model.loginState {} else { Issue.record("expected blocked state") }
         }
     }
