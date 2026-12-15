@@ -18,7 +18,7 @@ struct GitHubDesktopButton: View {
 
     var body: some View {
         let request: Request = isOpening ? .open : .check(scenePhase)
-        Button("Open in GitHub Desktop", systemImage: "arrow.triangle.branch") {
+        Button("Open in GitHub Desktop", image: .gitHubMark) {
             isOpening = true
         }
         .disabled(isOpening || disabledReason != nil)
