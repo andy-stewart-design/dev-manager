@@ -6,7 +6,8 @@ struct GitHubDesktopButton: View {
     let reviewInitialization: (GitRepositoryReview) -> Void
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var disabledReason: String? = "Checking for a Git repository…"
+    // Both opening and initializing are valid actions. Disable only on a confirmed lookup error.
+    @State private var disabledReason: String?
     @State private var isOpening = false
     @State private var openError: Error?
     @State private var showingError = false
