@@ -1,5 +1,18 @@
 import AppKit
 
+/// The sheet keeps the exact project and physical folder that the user reviewed.
+struct GitRepositoryReview: Identifiable {
+    let id = UUID()
+    let project: Project
+    let scope: WorkspaceScope
+
+    init(project: Project) throws {
+        self.project = project
+        let folder = project.folderURL
+        scope = try WorkspaceScope(folder: folder, reservationRoot: folder.path, exclusive: false)
+    }
+}
+
 @MainActor
 struct GitHubDesktop {
     nonisolated enum OpenError: LocalizedError {
@@ -39,6 +52,18 @@ struct GitHubDesktop {
             throw OpenError.notRepository
         }
         return root
+    }
+
+    /// Never initialize on click. Only a confirmed absence of a checkout can lead to a review.
+    func openOrReview(_ project: Project) async throws -> GitRepositoryReview? {
+        do {
+            try await openProject(at: project.folderURL)
+            return nil
+        } catch OpenError.notRepository {
+            try Task.checkCancellation()
+            guard isInstalled else { throw OpenError.notInstalled }
+            return try GitRepositoryReview(project: project)
+        }
     }
 
     func openProject(at folder: URL) async throws {

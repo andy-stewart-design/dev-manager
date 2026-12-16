@@ -36,7 +36,9 @@ struct GitHubDesktopTests {
             opened.append(folder.resolvingSymlinksInPath())
         })
         try await desktop.openProject(at: root)
-        try await desktop.openProject(at: package)
+        let project = Project(id: UUID(), folderPath: package.path)
+        let review = try await desktop.openOrReview(project)
+        #expect(review == nil)
         #expect(opened == [root, root])
 
         // A new nested checkout now owns the package. Don't reuse the old root.
@@ -75,6 +77,73 @@ struct GitHubDesktopTests {
             .appending(path: "Test Repository \(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         return folder.resolvingSymlinksInPath()
+    }
+
+    @Test func reviewDoesNotCreateOrOpenAnythingWithoutConfirmation() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let project = Project(id: UUID(), folderPath: folder.path)
+        var installed: URL? = nil
+        let desktop = GitHubDesktop(
+            findApplication: { _ in installed },
+            openFolder: { _, _ in Issue.record("Should not open a non-repository") }
+        )
+        await #expect(throws: GitHubDesktop.OpenError.notInstalled) {
+            _ = try await desktop.openOrReview(project)
+        }
+        installed = application
+        let review = try #require(try await desktop.openOrReview(project))
+        #expect(review.project == project)
+        #expect(try ProjectMetadataReader.checkoutRoot(for: folder) == nil)
+        try FileManager.default.createSymbolicLink(at: folder.appending(path: ".git"), withDestinationURL: folder)
+        await #expect(throws: ProjectMetadata.Diagnostic.self) {
+            _ = try await desktop.openOrReview(project)
+        }
+    }
+
+    @Test(arguments: [true, false]) func confirmedInitializationPrecedesDesktopLaunch(launchSucceeds: Bool) async throws {
+        let h = try await ProjectWorkflowTests.Harness()
+        defer { h.fixture.remove() }
+        let project = try await h.add("Vite project")
+        var launches = 0
+        let desktop = GitHubDesktop(findApplication: { _ in application }, openFolder: { folder, _ in
+            #expect(folder == project.folderURL)
+            #expect(FileManager.default.fileExists(atPath: folder.appending(path: ".git/HEAD").path))
+            launches += 1
+            if !launchSucceeds { throw CocoaError(.fileReadUnknown) }
+        })
+        let review = try #require(try await desktop.openOrReview(project))
+        let result: Result<Void, Error> = await withCheckedContinuation { continuation in
+            h.workflow.confirmGitInitialization(review, desktop: desktop) { continuation.resume(returning: $0) }
+            #expect(h.workflow.ownedProjectIDs.contains(project.id))
+        }
+        if launchSucceeds {
+            try result.get()
+        } else if case .failure(let error) = result {
+            #expect(error.localizedDescription.contains("repository was created"))
+        } else {
+            Issue.record("Expected Desktop launch failure")
+        }
+        #expect(launches == 1)
+        #expect(!h.workflow.ownedProjectIDs.contains(project.id))
+        #expect(try ProjectMetadataReader.checkoutRoot(for: project.folderURL) != nil)
+        _ = await h.workflow.cancelAndWait()
+    }
+
+    @Test func staleReviewCannotCreateRepository() async throws {
+        let h = try await ProjectWorkflowTests.Harness()
+        defer { h.fixture.remove() }
+        let project = try await h.add("Removed project")
+        let desktop = GitHubDesktop(findApplication: { _ in application }, openFolder: { _, _ in
+            Issue.record("Should not open a removed project")
+        })
+        let review = try #require(try await desktop.openOrReview(project))
+        try h.workflow.removeProject(project)
+        let result: Result<Void, Error> = await withCheckedContinuation { continuation in
+            h.workflow.confirmGitInitialization(review, desktop: desktop) { continuation.resume(returning: $0) }
+        }
+        #expect(throws: ManagedStoreError.stale) { try result.get() }
+        #expect(try ProjectMetadataReader.checkoutRoot(for: project.folderURL) == nil)
     }
 
     @Test func rechecksInstallationBeforeOpening() async throws {

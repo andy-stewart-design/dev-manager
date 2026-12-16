@@ -1,8 +1,9 @@
 import SwiftUI
 
 struct GitHubDesktopButton: View {
-    let folder: URL
+    let project: Project
     let openSetup: () -> Void
+    let reviewInitialization: (GitRepositoryReview) -> Void
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var disabledReason: String? = "Checking for a Git repository…"
@@ -52,17 +53,22 @@ struct GitHubDesktopButton: View {
 
     private func checkAvailability() async {
         do {
-            _ = try await GitHubDesktop.repositoryURL(for: folder)
-            if !Task.isCancelled { disabledReason = nil }
+            _ = try await GitHubDesktop.repositoryURL(for: project.folderURL)
+        } catch GitHubDesktop.OpenError.notRepository {
+            // An accessible folder without a checkout is eligible for initialization.
         } catch {
             if !Task.isCancelled { disabledReason = error.localizedDescription }
+            return
         }
+        if !Task.isCancelled { disabledReason = nil }
     }
 
     private func openProject() async {
         defer { isOpening = false }
         do {
-            try await GitHubDesktop().openProject(at: folder)
+            if let review = try await GitHubDesktop().openOrReview(project), !Task.isCancelled {
+                reviewInitialization(review)
+            }
         } catch {
             guard !Task.isCancelled else { return }
             openError = error
