@@ -341,6 +341,55 @@ final class ProjectWorkflow: ObservableObject {
         dependencyStates[id] = .init(phase: .cancelled, disclosure: nil, scope: nil)
     }
 
+    /// Own the mutation through completion, even if the presenting view goes away.
+    func confirmGitInitialization(_ review: GitRepositoryReview, desktop: GitHubDesktop,
+                                  initialize: @escaping @Sendable (URL, WorkspaceScope) async throws -> Void = GitRepositoryInitialization.initialize,
+                                  completion: @escaping (Result<Void, Error>) -> Void) {
+        let project = review.project
+        let id = project.id
+        do {
+            try checkProjectEdit(id)
+            guard projects.currentProjectForLaunch(id) == project else { throw ManagedStoreError.stale }
+            guard desktop.isInstalled else { throw GitHubDesktop.OpenError.notInstalled }
+            try workspaces.claimSetup(projectID: id, scope: review.scope, owner: review.id)
+        } catch {
+            completion(.failure(error))
+            return
+        }
+
+        tasks[id] = Task {
+            var created = false
+            var cleanupConfirmed = true
+            defer {
+                tasks[id] = nil
+                if cleanupConfirmed { workspaces.releaseSetup(projectID: id, owner: review.id) }
+                if created, project.guidedScript != nil, !stopping { refresh(projectID: id) }
+            }
+            do {
+                try await initialize(project.folderURL, review.scope)
+                created = true
+                try Task.checkCancellation()
+                guard projects.currentProjectForLaunch(id) == project,
+                      try WorkspaceScope.Directory(project.folderURL) == review.scope.target else {
+                    throw WorkspaceLeaseError.changed
+                }
+                try await desktop.open(repositoryURL: project.folderURL)
+                completion(.success(()))
+            } catch {
+                cleanupConfirmed = (error as? GitRepositoryInitialization.Failure) != .cleanupUnconfirmed
+                if !cleanupConfirmed {
+                    workspaces.retainUnconfirmedGitInitialization(projectID: id, owner: review.id)
+                }
+                if created {
+                    completion(.failure(ProjectWorkflowError.attention(
+                        "The local repository was created, but GitHub Desktop couldn’t open it. \(error.localizedDescription)")))
+                } else {
+                    completion(.failure(error))
+                }
+            }
+        }
+    }
+
     /// The displayed token is single-use. Acquire durable ownership before yielding.
     func confirmDependencyInstall(projectID id: UUID, approvalID: UUID) {
         guard !stopping, tasks[id] == nil, jobs[id] == nil, let backend = dependencyInstall,

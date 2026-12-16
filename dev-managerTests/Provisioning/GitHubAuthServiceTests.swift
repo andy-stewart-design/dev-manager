@@ -255,7 +255,7 @@ struct GitHubAuthSummaryTests {
             let summary = GitHubAuthService.parseSummary(result(json))
             guard case .available(let statuses) = summary else { Issue.record("Expected available"); continue }
             #expect(statuses.map(\.outcome) == [.authenticated(login: "alice", source: .unknown), .unverified(reason: .malformedResponse), .authenticated(login: "carol", source: .unknown)])
-            #expect(GitHubAuthSummaryPresentation.hostLabel("a.example", summary: summary) == "a.example +1")
+            #expect(GitHubAuthSummaryPresentation.hostLabel("a.example", status: statuses.first, summary: summary) == "a.example +1")
             #expect(!String(describing: summary).contains("secret-marker"))
         }
     }

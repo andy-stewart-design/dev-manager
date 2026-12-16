@@ -8,6 +8,7 @@ struct ProjectDetailView: View {
     let outputPosition: ProjectOutputPositions.Position
     let openSettings: () -> Void
     let openSetup: () -> Void
+    let reviewGitInitialization: (GitRepositoryReview) -> Void
 
     private var canRun: Bool {
         workflow.canStart(projectID: project.id) && project.validationError == nil
@@ -45,6 +46,9 @@ struct ProjectDetailView: View {
         .padding()
         .navigationTitle(project.name)
         .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                GitHubDesktopButton(project: project, openSetup: openSetup, reviewInitialization: reviewGitInitialization)
+            }
             if project.guidedScript != nil {
                 ToolbarItem(placement: .primaryAction) {
                     Button(action: openSettings) {

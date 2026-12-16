@@ -6,6 +6,7 @@ struct ContentView: View {
     @ObservedObject var runner: ProjectRunner
     @ObservedObject var workflow: ProjectWorkflow
     var loginCoordinator: GitHubLoginCoordinator = GitHubLoginCoordinator()
+    let homebrewInstalls: HomebrewInstallCoordinator
     var managedStore: ManagedStoreOperations? = nil
     var managedStoreIssue: String? = nil
     @State private var selectedProjectID: UUID?
@@ -36,12 +37,14 @@ struct ContentView: View {
 
     private enum Sheet: Identifiable {
         case add(URL), folderError(String), settings(Project), setup, install(InstallReview), dependencies(DependencyReview)
+        case initializeGit(GitRepositoryReview)
 
         var id: String {
             switch self {
             case .add, .folderError: "add"
             case .settings: "settings"
             case .setup: "setup"
+            case .initializeGit(let review): "initialize-git-\(review.id)"
             case .install(let review): "install-\(review.approvalID)"
             case .dependencies(let review): "dependencies-\(review.disclosure.id)"
             }
@@ -63,7 +66,11 @@ struct ContentView: View {
                let project = store.projects.first(where: { $0.id == selectedProjectID }) {
                 ProjectDetailView(project: project, store: store, runner: runner, workflow: workflow,
                                   outputPosition: outputPositions.position(for: project.id),
-                                  openSettings: { present(.settings(project)) }, openSetup: { present(.setup) })
+                                  openSettings: { present(.settings(project)) }, openSetup: { present(.setup) },
+                                  reviewGitInitialization: { review in
+                                      guard self.selectedProjectID == review.project.id else { return }
+                                      present(.initializeGit(review))
+                                  })
                     .id(project.id)
             } else {
                 ContentUnavailableView(
@@ -129,9 +136,12 @@ struct ContentView: View {
             case .settings(let project):
                 ProjectSettingsSheet(project: project, store: store, runner: runner, workflow: workflow)
             case .setup:
-                ProvisioningView(loginCoordinator: loginCoordinator, managedStore: managedStore, managedStoreIssue: managedStoreIssue,
+                ProvisioningView(loginCoordinator: loginCoordinator, homebrewInstalls: homebrewInstalls,
+                                 managedStore: managedStore, managedStoreIssue: managedStoreIssue,
                                  onProjectToolsRechecked: workflow.warmInstalledVersions)
                     .onDisappear { workflow.warmInstalledVersions() }
+            case .initializeGit(let review):
+                GitRepositoryReviewSheet(review: review, workflow: workflow, workspaces: runner.workspaces)
             case .install(let review):
                 installSheet(review)
             case .dependencies(let review):
@@ -146,6 +156,9 @@ struct ContentView: View {
                         sheet = nil
                     })
             }
+        }
+        .onChange(of: store.projects.first { $0.id == selectedProjectID }) { _, project in
+            if case .initializeGit(let review) = sheet, project != review.project { sheet = nil }
         }
         .onChange(of: store.projects) { _, projects in
             outputPositions.retain(Set(projects.map(\.id)))
@@ -294,5 +307,6 @@ private struct StoreErrorBanner: View {
 #Preview {
     let projects = ProjectStore(settingsURL: URL(fileURLWithPath: "/tmp/dev-manager-preview-settings.json"))
     let runner = ProjectRunner()
-    ContentView(store: projects, runner: runner, workflow: ProjectWorkflow(projects: projects, runner: runner, store: nil))
+    ContentView(store: projects, runner: runner, workflow: ProjectWorkflow(projects: projects, runner: runner, store: nil),
+                homebrewInstalls: HomebrewInstallCoordinator())
 }

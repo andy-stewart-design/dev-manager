@@ -29,8 +29,51 @@ struct GitHubGroupPresentationTests {
         let summary = GitHubAuthSummary.available([status(auth), status(auth, host: "GITHUB.COM"),
             status(auth, host: "enterprise.example"), status(auth, host: "ENTERPRISE.EXAMPLE"),
             status(.invalidCredentials, host: "bad.example"), status(.unverified(reason: .unknownState), host: "unknown.example")])
-        #expect(GitHubAuthSummaryPresentation.hostLabel("github.com", summary: summary) == "github.com +1")
-        #expect(GitHubAuthSummaryPresentation.hostLabel("github.com", summary: .unavailable) == "github.com")
+        #expect(GitHubAuthSummaryPresentation.hostLabel("github.com", status: status(auth), summary: summary) == "github.com +1")
+        #expect(GitHubAuthSummaryPresentation.hostLabel("github.com", status: status(.notSignedIn), summary: .unavailable) == "github.com")
+    }
+
+    @Test func enterpriseLoginAloneCompletesSetup() {
+        let signedIn = status(.authenticated(login: "alice", source: .keychain), host: "git.example.com")
+        let summary = GitHubAuthSummary.available([signedIn, status(.invalidCredentials, host: "old.example.com")])
+        for selected in [status(.notSignedIn), status(.unverified(reason: .processFailure)), status(.invalidCredentials)] {
+            let group = GitHubGroupPresentation.derive(cli: .ready("gh"), hasContext: true, auth: selected, summary: summary)
+            #expect(group == .ready)
+            #expect(group.authenticationLabel == "Authenticated")
+            #expect(GitHubAuthSummaryPresentation.hostLabel("github.com", status: selected, summary: summary) == "git.example.com")
+        }
+    }
+
+    @Test func countsOnlySignedInHostsWhenSelectedHostIsSignedOut() {
+        let auth: GitHubAuthStatus.Outcome = .authenticated(login: "alice", source: .stored)
+        let summary = GitHubAuthSummary.available([status(auth, host: "z.example"), status(auth, host: "a.example")])
+        let selected = status(.notSignedIn, host: "other.example")
+        #expect(GitHubAuthSummaryPresentation.hostLabel(selected.host, status: selected, summary: summary) == "a.example +1")
+        #expect(GitHubGroupPresentation.derive(cli: .ready("gh"), hasContext: true, auth: selected,
+                                              host: selected.host, summary: summary) == .ready)
+    }
+
+    @Test func summaryMustVerifyAnotherHost() {
+        let selected = status(.notSignedIn)
+        let duplicate = status(.authenticated(login: "alice", source: .stored), host: "GITHUB.COM")
+        let invalid = status(.invalidCredentials, host: "git.example.com")
+        func group(_ summary: GitHubAuthSummary?, checking: Bool = false) -> GitHubGroupPresentation {
+            .derive(cli: .ready("gh"), hasContext: true, auth: selected, summary: summary, checkingSummary: checking)
+        }
+        #expect(group(nil, checking: true) == .checking)
+        #expect(group(.available([])) == .setup)
+        #expect(group(.available([duplicate, invalid])) == .setup)
+        #expect(group(.unavailable) == .unverified)
+        #expect(group(.unsupported) == .unverified)
+    }
+
+    @Test func additionalLoginDoesNotOverrideCLIOrCleanupProblems() {
+        let summary = GitHubAuthSummary.available([status(.authenticated(login: "alice", source: .stored), host: "git.example.com")])
+        let selected = status(.notSignedIn)
+        #expect(GitHubGroupPresentation.derive(cli: .missing("gh"), hasContext: false, auth: selected, summary: summary) == .setup)
+        #expect(GitHubGroupPresentation.derive(cli: .ready("gh"), hasContext: false, auth: selected, summary: summary) == .setup)
+        #expect(GitHubGroupPresentation.derive(cli: .ready("gh"), hasContext: true, auth: selected,
+                                              summary: summary, cleanupUnconfirmed: true) == .attention)
     }
 
     @Test func additionalHostDetailIsSafeAndIncludesWarnings() {

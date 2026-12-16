@@ -24,6 +24,10 @@ nonisolated struct RunJournalEntry: Codable, Sendable, Equatable {
     // Keep the original dependencyInstall key for journals from earlier builds.
     var dependencyInstall: BootMarker? = nil
     var unconfirmedLaunch: BootMarker? = nil
+    enum LaunchKind: String, Codable, Sendable { case gitInitialization }
+    var unconfirmedLaunchKind: LaunchKind? = nil
+
+    var isGitInitialization: Bool { unconfirmedLaunchKind == .gitInitialization }
 
     var marker: BootMarker? { dependencyInstall ?? unconfirmedLaunch }
 
@@ -33,6 +37,7 @@ nonisolated struct RunJournalEntry: Codable, Sendable, Equatable {
         UUID(uuidString: projectID) != nil && scope?.hasPhysicalIdentity == true
             && pid == 0 && pgid == 0 && OSprocessStartTime == .init(seconds: 0, microseconds: 0)
             && observedDescendantGroups == nil && (dependencyInstall == nil || unconfirmedLaunch == nil)
+            && (!isGitInitialization || unconfirmedLaunch != nil)
     }
 }
 
@@ -63,9 +68,29 @@ nonisolated struct RunJournal: Sendable {
         return (entry, recordReservation(entry))
     }
 
-    private func recordReservation(_ entry: RunJournalEntry) -> Bool {
-        guard entry.isReservation, var entries = load() else { return false }
-        if let owner = entry.marker?.owner, entries.contains(where: { $0.marker?.owner == owner }) { return false }
+    func gitInitializationReservation(projectID: UUID, scope: WorkspaceScope, owner: UUID) -> RunJournalEntry {
+        RunJournalEntry(projectID: projectID.uuidString, pid: 0, pgid: 0,
+            OSprocessStartTime: .init(seconds: 0, microseconds: 0), scope: scope,
+            unconfirmedLaunch: (try? bootSession()).map { .init(owner: owner, boot: $0) },
+            unconfirmedLaunchKind: .gitInitialization)
+    }
+
+    func recordGitInitialization(_ entry: inout RunJournalEntry, owner: UUID, requireJournal: Bool) -> Bool {
+        guard entry.isGitInitialization else { return false }
+        // If the boot lookup initially failed, establish a conservative baseline.
+        // Never replace an already captured boot or adopt another owner's record.
+        if entry.unconfirmedLaunch == nil, let boot = try? bootSession() {
+            entry.unconfirmedLaunch = .init(owner: owner, boot: boot)
+        }
+        guard entry.unconfirmedLaunch?.owner == owner else { return false }
+        return recordReservation(entry, requireJournal: requireJournal)
+    }
+
+    private func recordReservation(_ entry: RunJournalEntry, requireJournal: Bool = false) -> Bool {
+        guard entry.isReservation, var entries = load(requireJournal: requireJournal) else { return false }
+        if let owner = entry.marker?.owner, entries.contains(where: {
+            $0.dependencyInstall?.owner == owner || $0.unconfirmedLaunch?.owner == owner
+        }) { return false }
         entries.append(entry)
         return save(entries)
     }
@@ -105,7 +130,7 @@ nonisolated struct RunJournal: Sendable {
     func remove(projectID: UUID, identity: ProcessIdentity) -> Bool {
         update { entries in
             entries.removeAll {
-                $0.marker == nil && $0.projectID == projectID.uuidString &&
+                $0.marker == nil && !$0.isGitInitialization && $0.projectID == projectID.uuidString &&
                 $0.pid == identity.processID && $0.pgid == identity.processGroupID &&
                 $0.OSprocessStartTime == identity.startTime
             }
@@ -119,10 +144,14 @@ nonisolated struct RunJournal: Sendable {
         // marker or recheck the run identity and every known group.
         let loaded = entries
         for entry in retained {
+            // Quit may rely on this exact Git record. An empty or replaced
+            // journal is not proof of a durable transfer.
+            if entry.isGitInitialization, !loaded.contains(entry) { return nil }
             if let index = entries.firstIndex(where: {
                 $0.projectID == entry.projectID && $0.pid == entry.pid && $0.pgid == entry.pgid &&
                     $0.OSprocessStartTime == entry.OSprocessStartTime && $0.scope == entry.scope &&
-                    $0.dependencyInstall == entry.dependencyInstall && $0.unconfirmedLaunch == entry.unconfirmedLaunch
+                    $0.dependencyInstall == entry.dependencyInstall && $0.unconfirmedLaunch == entry.unconfirmedLaunch &&
+                    $0.unconfirmedLaunchKind == entry.unconfirmedLaunchKind
             }) {
                 if let groups = entry.observedDescendantGroups {
                     entries[index].observedDescendantGroups = Set(entries[index].observedDescendantGroups ?? [])
@@ -136,6 +165,7 @@ nonisolated struct RunJournal: Sendable {
         let markers = entries.flatMap { [$0.dependencyInstall, $0.unconfirmedLaunch].compactMap { $0 } }
         let owners = Dictionary(grouping: markers, by: \.owner)
         let currentBoot = entries.contains { $0.isReservation } ? try? bootSession() : nil
+        var retiredGitOwners: Set<UUID> = []
         for index in entries.indices.reversed() {
             let entry = entries[index]
             if let marker = entry.marker {
@@ -143,11 +173,16 @@ nonisolated struct RunJournal: Sendable {
                 // Invalid or duplicate ownership never authorizes cleanup or signaling.
                 if entry.isReservation, owners[marker.owner]?.count == 1,
                    let currentBoot, currentBoot != marker.boot {
-                    entries.remove(at: index)
-                    guard save(entries) else { return nil }
+                    if entry.isGitInitialization {
+                        retiredGitOwners.insert(marker.owner)
+                    } else {
+                        entries.remove(at: index)
+                        guard save(entries) else { return nil }
+                    }
                 }
                 continue
             }
+            if entry.isGitInitialization { continue } // A malformed Git reservation never identifies a process.
             if entry.isReservation, let currentBoot {
                 // Legacy launches have no known boot. Establish a baseline now;
                 // retain the block until a subsequent boot proves cleanup.
@@ -174,6 +209,14 @@ nonisolated struct RunJournal: Sendable {
                 guard recover(entries[index], childGroups: discovered) else { continue }
             }
             entries.remove(at: index)
+            guard save(entries) else { return nil }
+        }
+        // Remove Git records last, in one write, so a failed recovery cannot
+        // remove one and then leave the caller expecting to verify it again.
+        if !retiredGitOwners.isEmpty {
+            entries.removeAll { entry in
+                entry.isGitInitialization && entry.unconfirmedLaunch.map { retiredGitOwners.contains($0.owner) } == true
+            }
             guard save(entries) else { return nil }
         }
         return entries

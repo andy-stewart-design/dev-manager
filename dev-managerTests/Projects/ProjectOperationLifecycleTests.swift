@@ -9,6 +9,31 @@ struct ProjectOperationLifecycleTests {
     private typealias Gate = ProjectWorkflowTests.Gate
     private let node = ManagedToolchain.Pin(tool: .node, version: "24.2.0")!
 
+    @Test func uncertainGitInitializationSettlesWorkflowWithoutReleasingWorkspace() async throws {
+        let h = try await Harness()
+        defer { h.fixture.remove() }
+        let project = try await h.add("uncertain-git-init")
+        let review = try GitRepositoryReview(project: project)
+        let desktop = GitHubDesktop(findApplication: { _ in review.project.folderURL }, openFolder: { _, _ in
+            Issue.record("GitHub Desktop should not open a repository with unverified initialization")
+        })
+        let error = await withCheckedContinuation { continuation in
+            h.workflow.confirmGitInitialization(review, desktop: desktop, initialize: { _, _ in
+                throw GitRepositoryInitialization.Failure.cleanupUnconfirmed
+            }) { result in
+                switch result {
+                case .success: continuation.resume(returning: nil as GitRepositoryInitialization.Failure?)
+                case .failure(let error): continuation.resume(returning: error as? GitRepositoryInitialization.Failure)
+                }
+            }
+        }
+        #expect(error == .cleanupUnconfirmed)
+        #expect(await h.workflow.cancelAndWait())
+        #expect(await h.runner.finishStoppingRuns())
+        #expect(!h.runner.canStart(projectID: project.id))
+        #expect(h.runner.recoveryIssue?.contains("Git initialization") == true)
+    }
+
     @Test(arguments: [false, true])
     func changedNodeHintNeverSelectsAnotherVersion(install: Bool) async throws {
         let h = try await Harness()

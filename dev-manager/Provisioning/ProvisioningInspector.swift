@@ -1,7 +1,11 @@
 import Foundation
 
 nonisolated enum ProvisioningInspector {
-    nonisolated static func inspect() async -> ProvisioningInspection {
+    typealias ApplicationLookup = @MainActor @Sendable (String) -> URL?
+
+    nonisolated static func inspect(
+        findApplication: ApplicationLookup? = nil
+    ) async -> ProvisioningInspection {
         let developerTools = await checkDeveloperTools()
         let homebrew = await checkHomebrew()
         let githubCLI = await ProvisioningGitHubCLIInspector.inspect()
@@ -10,11 +14,15 @@ nonisolated enum ProvisioningInspector {
             developerToolsExecutableURL: developerTools.executableURL,
             homebrew: homebrew.check,
             githubCLI: githubCLI.check,
-            githubCLIContext: githubCLI.context, githubCLICleanupUnconfirmed: githubCLI.cleanupUnconfirmed
+            githubCLIContext: githubCLI.context, githubCLICleanupUnconfirmed: githubCLI.cleanupUnconfirmed,
+            githubDesktop: await checkGitHubDesktop(findApplication: findApplication)
         )
     }
 
-    nonisolated static func inspect(target id: ProvisioningCheck.ID) async -> ProvisioningTargetedInspection {
+    nonisolated static func inspect(
+        target id: ProvisioningCheck.ID,
+        findApplication: ApplicationLookup? = nil
+    ) async -> ProvisioningTargetedInspection {
         switch id {
         case .developerTools:
             let result = await checkDeveloperTools()
@@ -22,6 +30,8 @@ nonisolated enum ProvisioningInspector {
         case .homebrew:
             let result = await checkHomebrew()
             return ProvisioningTargetedInspection(checks: [result.check])
+        case .githubDesktop:
+            return ProvisioningTargetedInspection(checks: [await checkGitHubDesktop(findApplication: findApplication)])
         case .githubCLI:
             let result = await ProvisioningGitHubCLIInspector.inspect()
             return ProvisioningTargetedInspection(
@@ -30,6 +40,17 @@ nonisolated enum ProvisioningInspector {
                 githubCLIContext: result.context, githubCLICleanupUnconfirmed: result.cleanupUnconfirmed
             )
         }
+    }
+
+    @MainActor
+    private static func checkGitHubDesktop(findApplication: ApplicationLookup?) -> ProvisioningCheck {
+        var desktop = GitHubDesktop()
+        if let findApplication { desktop.findApplication = findApplication }
+        return ProvisioningCheck(
+            id: .githubDesktop,
+            state: desktop.isInstalled ? .ready("GitHub Desktop was found by macOS.")
+                : .missing("GitHub Desktop was not found by macOS.")
+        )
     }
 
     private nonisolated static func checkDeveloperTools() async -> (check: ProvisioningCheck, executableURL: URL?) {

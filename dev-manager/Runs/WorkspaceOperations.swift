@@ -21,6 +21,7 @@ final class WorkspaceOperations: ObservableObject {
     private let leases = WorkspaceLeaseRegistry()
     @Published private var active: [UUID: Claim] = [:] // project ID → live claim
     private var retained: [UUID: RunJournalEntry] = [:] // lease owner → unresolved record
+    private var pendingGit: [UUID: RunJournalEntry] = [:] // lease owner → not yet persisted
     private var recoveryTask: Task<Void, Never>?
     private var recoveryReadFailed = false
     @Published private(set) var isRecovering = true
@@ -32,7 +33,7 @@ final class WorkspaceOperations: ObservableObject {
     private func permitsWork(_ id: UUID) -> Bool {
         guard !isRecovering, !isTerminating, !recoveryReadFailed else { return false }
         return !retained.values.contains { entry in
-            entry.scope?.hasPhysicalIdentity != true || (entry.marker != nil && !entry.isReservation)
+            entry.scope?.hasPhysicalIdentity != true || ((entry.marker != nil || entry.isGitInitialization) && !entry.isReservation)
                 || UUID(uuidString: entry.projectID) == id
         }
     }
@@ -40,7 +41,7 @@ final class WorkspaceOperations: ObservableObject {
     var hasExclusiveInstall: Bool { leases.hasExclusiveClaim }
 
     func canClaim(projectID: UUID, scope: WorkspaceScope? = nil) -> Bool {
-        guard active[projectID] == nil, permitsWork(projectID) else { return false }
+        guard active[projectID] == nil, pendingGit.isEmpty, permitsWork(projectID) else { return false }
         if let scope { return !leases.conflicts(with: scope) }
         return !hasExclusiveInstall
     }
@@ -103,6 +104,28 @@ final class WorkspaceOperations: ObservableObject {
         release(projectID, owner: owner)
     }
 
+    /// The task has settled, but its process cleanup is uncertain. Keep the
+    /// lease continuously held, including while a journal write needs retrying.
+    func retainUnconfirmedGitInitialization(projectID: UUID, owner: UUID) {
+        guard let claim = active[projectID], claim.owner == owner, case .setup = claim.work else { return }
+        pendingGit[owner] = journal.gitInitializationReservation(projectID: projectID, scope: claim.scope, owner: owner)
+        active[projectID] = nil
+        persistPendingGit()
+        updateRecoveryIssue()
+    }
+
+    private func persistPendingGit() {
+        for (owner, var entry) in pendingGit {
+            if journal.recordGitInitialization(&entry, owner: owner,
+                                               requireJournal: recoveryReadFailed || !retained.isEmpty) {
+                retained[owner] = entry
+                pendingGit[owner] = nil
+            } else {
+                pendingGit[owner] = entry
+            }
+        }
+    }
+
     func claimDependencyInstall(projectID: UUID, scope: WorkspaceScope, owner: UUID) throws {
         try acquire(projectID, scope: scope, owner: owner) {
             guard let entry = journal.recordDependencyInstall(projectID: projectID, scope: scope, owner: owner) else {
@@ -159,7 +182,13 @@ final class WorkspaceOperations: ObservableObject {
         if retained.values.contains(where: { $0.dependencyInstall != nil }) {
             issues.append("A dependency installation's cleanup or ownership record could not be confirmed. Conflicting work remains blocked. A restart of this Mac can clear verified stale ownership, but does not confirm installation success or undo changes.")
         }
-        if retained.values.contains(where: { $0.isReservation && $0.dependencyInstall == nil }) {
+        if !pendingGit.isEmpty || retained.values.contains(where: \.isGitInitialization) {
+            issues.append("Git initialization cleanup could not be verified. The repository may be partial. Conflicting work remains blocked. Restart this Mac to clear verified stale ownership; this does not repair the repository.")
+        }
+        if !pendingGit.isEmpty {
+            issues.append("The Git initialization reservation could not be saved. Verify the operation journal is intact and writable, then retry Quit.")
+        }
+        if retained.values.contains(where: { $0.isReservation && $0.dependencyInstall == nil && !$0.isGitInitialization }) {
             issues.append("A launch could not be verified as stopped. Conflicting work remains blocked. Restart this Mac to confirm cleanup.")
         }
         if retained.values.contains(where: { !$0.isReservation }) {
@@ -172,10 +201,16 @@ final class WorkspaceOperations: ObservableObject {
         if let recoveryTask { await recoveryTask.value; return }
         // Recovery is the only off-actor writer. Exclude all live claim owners.
         guard active.isEmpty, isRecovering || recoveryIssue != nil else { return }
+        persistPendingGit()
+        guard pendingGit.isEmpty else {
+            updateRecoveryIssue()
+            isRecovering = false
+            return
+        }
         isRecovering = true
         let journal = self.journal
         let previous = Array(retained.values)
-        let requireJournal = recoveryReadFailed
+        let requireJournal = recoveryReadFailed || previous.contains(where: \.isGitInitialization)
         let task = Task {
             let unresolved = await Task.detached(priority: .utility) {
                 journal.recover(retaining: previous, requireJournal: requireJournal)
@@ -208,6 +243,10 @@ final class WorkspaceOperations: ObservableObject {
 
     func finishStopping() async -> Bool {
         await recover()
-        return active.isEmpty && recoveryIssue == nil
+        guard active.isEmpty, pendingGit.isEmpty, !recoveryReadFailed else { return false }
+        // Only well-formed, uniquely owned Git reservations may survive normal Quit.
+        let owners = retained.values.compactMap { $0.unconfirmedLaunch?.owner }
+        return retained.values.allSatisfy { $0.isGitInitialization && $0.isReservation }
+            && Set(owners).count == retained.count
     }
 }

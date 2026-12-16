@@ -42,6 +42,7 @@ struct ProvisioningModelDependencies {
     let downloadHomebrew: HomebrewDownloader
     let openHomebrewPackage: @MainActor @Sendable (URL) -> Bool
     let installGitHubCLI: @Sendable () async -> ProvisioningProcessResult
+    let installGitHubDesktop: @Sendable () async -> ProvisioningProcessResult
     let recordInstallation: InstallationRecorder
 
     @MainActor
@@ -58,6 +59,7 @@ struct ProvisioningModelDependencies {
         downloadHomebrew: @escaping HomebrewDownloader = { try await HomebrewPackageInstaller.downloadPackage(onDownloadReady: $0) },
         openHomebrewPackage: @escaping @MainActor @Sendable (URL) -> Bool = { HomebrewPackageInstaller.openPackage($0) },
         installGitHubCLI: @escaping @Sendable () async -> ProvisioningProcessResult = { await ProvisioningGitHubCLIInstaller.install() },
+        installGitHubDesktop: @escaping @Sendable () async -> ProvisioningProcessResult = { await ProvisioningGitHubDesktopInstaller.install() },
         recordInstallation: @escaping InstallationRecorder = { label, result in
             ProvisioningInstallationLog.append(commandLabel: label, result: result)
         }
@@ -76,6 +78,7 @@ struct ProvisioningModelDependencies {
         self.downloadHomebrew = downloadHomebrew
         self.openHomebrewPackage = openHomebrewPackage
         self.installGitHubCLI = installGitHubCLI
+        self.installGitHubDesktop = installGitHubDesktop
         self.recordInstallation = recordInstallation
     }
 
@@ -133,6 +136,7 @@ final class ProvisioningModel: ObservableObject {
     @Published private(set) var plaintextWarningHosts: Set<String> = []
     @Published private(set) var nonExpiringWarningHosts: Set<String> = []
     let loginCoordinator: GitHubLoginCoordinator
+    private let homebrewInstalls: HomebrewInstallCoordinator
     private var loginCoordinatorSubscription: AnyCancellable?
     private var loginCode: String?
     private var loginURL: URL?
@@ -219,10 +223,12 @@ final class ProvisioningModel: ObservableObject {
 
     @MainActor
     init(dependencies: ProvisioningModelDependencies? = nil, loginCoordinator: GitHubLoginCoordinator? = nil,
+         homebrewInstalls: HomebrewInstallCoordinator? = nil,
          managedStore: ManagedStoreOperations? = nil, managedStoreIssue: String? = nil) {
         self.managedStore = managedStore
         self.managedStoreIssue = managedStoreIssue
         self.loginCoordinator = loginCoordinator ?? GitHubLoginCoordinator()
+        self.homebrewInstalls = homebrewInstalls ?? HomebrewInstallCoordinator()
         self.dependencies = dependencies ?? ProvisioningModelDependencies(runGitHubLogin: { context, host, event in
             await GitHubAuthOperation.run(using: context, hostname: host, onEvent: event)
         }, openLoginURL: { _ = NSWorkspace.shared.open($0) }, copyLoginCode: { code in
@@ -367,7 +373,7 @@ final class ProvisioningModel: ObservableObject {
         switch id {
         case .developerTools: return "Requesting Apple's installer…"
         case .homebrew: return "Opening Homebrew Installer…"
-        case .githubCLI: return "Installing GitHub CLI…"
+        case .githubCLI, .githubDesktop: return "Installing \(id.title)…"
         }
     }
 
@@ -375,7 +381,7 @@ final class ProvisioningModel: ObservableObject {
         switch id {
         case .developerTools: return state(for: id)?.isMissing == true && !commandLineToolsRequestNeedsCheck
         case .homebrew: return state(for: id)?.isMissing == true && !homebrewHandoffNeedsCheck && developerToolsReady
-        case .githubCLI: return state(for: id)?.isMissing == true
+        case .githubCLI, .githubDesktop: return state(for: id)?.isMissing == true
         }
     }
 
@@ -383,7 +389,8 @@ final class ProvisioningModel: ObservableObject {
         guard isSupportedEnvironment else { return supportedEnvironmentIssue.map { "This action is unavailable: \($0)." } }
         guard hasCompletedCheck else { return "Check installation before installing a tool." }
         switch id {
-        case .githubCLI:
+        case .githubCLI, .githubDesktop:
+            guard !homebrewInstalls.terminating else { return "Dev Manager is preparing to quit." }
             guard developerToolsReady, state(for: .homebrew)?.isReady == true else {
                 return "Install and verify Apple developer tools and Homebrew first."
             }
@@ -406,8 +413,15 @@ final class ProvisioningModel: ObservableObject {
     }
 
     var canInstallGitHubCLI: Bool {
-        hasCompletedCheck && isSupportedEnvironment && !isBusy &&
-            prerequisiteReason(for: .githubCLI) == nil && isInstallableMissing(.githubCLI)
+        canInstallGitHubTool(.githubCLI)
+    }
+
+    var canInstallGitHubDesktop: Bool {
+        canInstallGitHubTool(.githubDesktop)
+    }
+
+    private func canInstallGitHubTool(_ id: ProvisioningCheck.ID) -> Bool {
+        !isBusy && prerequisiteReason(for: id) == nil && isInstallableMissing(id)
     }
 
     private var homebrewMissing: Bool { homebrewState?.isMissing == true }
@@ -435,7 +449,7 @@ final class ProvisioningModel: ObservableObject {
         guard let inspection = await loginCoordinator.discover(operation: dependencies.inspect, cleanupFailed: { $0.githubCLICleanupUnconfirmed }) else { return }
         guard !Task.isCancelled, ownsInspection(operationID, target: nil) else { return }
 
-        checks = [inspection.developerTools, inspection.homebrew, inspection.githubCLI]
+        checks = [inspection.developerTools, inspection.homebrew, inspection.githubCLI, inspection.githubDesktop]
         githubCLIContext = inspection.githubCLIContext
         refreshGitHubAuthStatus()
         hasCompletedCheck = true
@@ -804,42 +818,66 @@ final class ProvisioningModel: ObservableObject {
             await downloadAndOpenHomebrewPackage()
         case .githubCLI:
             await installGitHubCLI()
+        case .githubDesktop:
+            await installGitHubDesktop()
         }
     }
 
     func installGitHubCLI() async {
-        guard canInstallGitHubCLI else { return }
+        await installGitHubTool(.githubCLI, command: ProvisioningGitHubCLIInstaller.installLabel,
+                                install: dependencies.installGitHubCLI)
+    }
+
+    func installGitHubDesktop() async {
+        await installGitHubTool(.githubDesktop, command: ProvisioningGitHubDesktopInstaller.installLabel,
+                                install: dependencies.installGitHubDesktop)
+    }
+
+    private func installGitHubTool(_ id: ProvisioningCheck.ID, command: String,
+                                   install: @Sendable () async -> ProvisioningProcessResult) async {
+        guard canInstallGitHubTool(id) else { return }
+        guard homebrewInstalls.begin() else {
+            showError("Another Homebrew install is in progress. Wait for it to finish, then try again.")
+            return
+        }
+        defer { homebrewInstalls.finish() }
         let operationID = UUID()
-        operationState = .tool(token: operationID, target: .githubCLI, phase: .preflight(UUID()))
+        operationState = .tool(token: operationID, target: id, phase: .preflight(UUID()))
         installationFailureLogURL = nil
-        defer { finishToolOperation(.githubCLI, operationID: operationID) }
+        defer { finishToolOperation(id, operationID: operationID) }
 
-        guard await inspectTarget(.githubCLI, operationID: operationID, phase: .preflight),
-              ownsTool(.githubCLI, operationID: operationID),
-              let targetState = state(for: .githubCLI) else { return }
+        guard await inspectTarget(id, operationID: operationID, phase: .preflight),
+              ownsTool(id, operationID: operationID), let targetState = state(for: id) else { return }
         if targetState.isReady {
-            showProgress("GitHub CLI is already installed; no change was made.")
+            showProgress("\(id.title) is already installed; no change was made.")
             return
         }
-        guard targetState.isMissing, prerequisiteReason(for: .githubCLI) == nil else {
-            showError("GitHub CLI needs attention or Apple developer tools and Homebrew are not ready. No change was made.")
+        if id == .githubDesktop, targetState.isMissing {
+            // Recheck prerequisites without refreshing CLI discovery or auth.
+            for prerequisite in [ProvisioningCheck.ID.developerTools, .homebrew] {
+                if homebrewInstalls.terminating { break }
+                guard await inspectTarget(id, operationID: operationID, phase: .preflight, checking: prerequisite) else { return }
+            }
+        }
+        guard !homebrewInstalls.terminating, !Task.isCancelled else { clearMessage(); return }
+        guard state(for: id)?.isMissing == true, prerequisiteReason(for: id) == nil else {
+            showError("\(id.title) needs attention or Apple developer tools and Homebrew are not ready. No change was made.")
             return
         }
 
-        operationState = .tool(token: operationID, target: .githubCLI, phase: .installing)
-        showProgress("Installing GitHub CLI through /opt/homebrew/bin/brew…")
-        let result = await dependencies.installGitHubCLI()
-        guard !Task.isCancelled, ownsTool(.githubCLI, operationID: operationID) else { return }
-        let command = "brew install gh"
+        operationState = .tool(token: operationID, target: id, phase: .installing)
+        showProgress("Installing \(id.title) through /opt/homebrew/bin/brew…")
+        let result = await install()
+        guard !Task.isCancelled, ownsTool(id, operationID: operationID) else { return }
         recordInstallationResult(result, label: command)
-        guard await inspectTarget(.githubCLI, operationID: operationID, phase: .reinspecting),
-              ownsTool(.githubCLI, operationID: operationID) else { return }
-        if result.succeeded, state(for: .githubCLI)?.isReady == true {
+        guard await inspectTarget(id, operationID: operationID, phase: .reinspecting),
+              ownsTool(id, operationID: operationID) else { return }
+        if result.succeeded, state(for: id)?.isReady == true {
             clearMessage()
         } else if result.succeeded {
-            showError("GitHub CLI did not become usable after installation. No further action was taken.")
+            showError("\(id.title) did not become usable after installation. No further action was taken.")
         } else {
-            showError("GitHub CLI installation failed: \(result.failureDescription(for: command, timeout: ProvisioningConfiguration.installTimeout)). Review the installation log and Check again.")
+            showError("\(id.title) installation failed: \(result.failureDescription(for: command, timeout: ProvisioningConfiguration.installTimeout)). Review the installation log and Check again.")
         }
     }
 
@@ -855,7 +893,8 @@ final class ProvisioningModel: ObservableObject {
         }
     }
 
-    private func inspectTarget(_ id: ProvisioningCheck.ID, operationID: UUID, phase: InspectionPhase) async -> Bool {
+    private func inspectTarget(_ id: ProvisioningCheck.ID, operationID: UUID, phase: InspectionPhase,
+                               checking checkID: ProvisioningCheck.ID? = nil) async -> Bool {
         guard ownsTool(id, operationID: operationID) else { return false }
         let inspectionToken = UUID()
         switch phase {
@@ -864,11 +903,16 @@ final class ProvisioningModel: ObservableObject {
         case .reinspecting:
             operationState = .tool(token: operationID, target: id, phase: .reinspecting(inspectionToken))
         }
-        showProgress("Checking \(id.title)…")
+        let inspectedID = checkID ?? id
+        showProgress("Checking \(inspectedID.title)…")
         // Keep the parent tool operation while this inspection drains.
-        guard let inspection = await inspectToolSnapshot(id) else { return false }
+        guard let inspection = await inspectToolSnapshot(inspectedID) else { return false }
         guard !Task.isCancelled, ownsToolInspection(id, operationID: operationID, inspectionToken: inspectionToken) else { return false }
-        apply(inspection, for: id)
+        if id == .githubDesktop, !inspection.checks.contains(where: { $0.id == inspectedID }) {
+            showError("Could not verify \(inspectedID.title). Check installation again.")
+            return false
+        }
+        apply(inspection, for: inspectedID)
         operationState = .tool(token: operationID, target: id, phase: .installing)
         return true
     }
