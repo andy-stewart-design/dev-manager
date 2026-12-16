@@ -19,7 +19,7 @@ nonisolated struct GitRepositoryInitialization: Sendable {
             case .existingCheckout:
                 "This folder is already in a Git checkout. No new repository was created."
             case .cleanupUnconfirmed:
-                "Git process cleanup could not be confirmed. The workspace must stay reserved, and Git may have left .git metadata."
+                "Git initialization cleanup could not be verified. The repository may be partial. Restart this Mac to clear the workspace restriction, then inspect the repository before retrying."
             case .launchFailed(let detail):
                 "Could not start Git initialization: \(detail)."
             case .initializationFailed(let detail):

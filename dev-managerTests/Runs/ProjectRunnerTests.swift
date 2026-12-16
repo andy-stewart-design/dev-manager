@@ -58,6 +58,113 @@ func dependencyClaimSurvivesSameBootAndOnlyVerifiedRebootRetiresIt() async throw
 }
 
 @Test @MainActor
+func gitReservationAllowsQuitButBlocksConflictsUntilVerifiedReboot() async throws {
+    let root = try makeRunnerTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let project = try makeProject(in: root, scriptBody: "exit 0")
+    let scope = try GitRepositoryReview(project: project).scope
+    let boot = UUID(), nextBoot = UUID(), owner = UUID(), otherID = UUID()
+    let url = root.appendingPathComponent("runs.json")
+    let journal = RunJournal(url: url, bootSession: { boot })
+    let live = ProjectRunner(journal: journal)
+    await live.recoverStaleRuns()
+    try live.workspaces.claimSetup(projectID: project.id, scope: scope, owner: owner)
+    live.workspaces.retainUnconfirmedGitInitialization(projectID: project.id, owner: UUID())
+    #expect(!(await live.stopAll()))
+    live.workspaces.retainUnconfirmedGitInitialization(projectID: project.id, owner: owner)
+    #expect(live.workspaces.mutationProjectIDs.isEmpty)
+    #expect(await live.stopAll())
+    #expect(journal.recover()?.first?.isGitInitialization == true)
+
+    for sameOrUnknownBoot in [journal, RunJournal(url: url, bootSession: { throw CocoaError(.fileReadUnknown) })] {
+        let relaunched = ProjectRunner(journal: sameOrUnknownBoot)
+        await relaunched.recoverStaleRuns()
+        #expect(relaunched.recoveryIssue?.contains("repository may be partial") == true)
+        #expect(!relaunched.canStart(projectID: project.id))
+        #expect(throws: WorkspaceLeaseError.conflict) {
+            try relaunched.workspaces.claimRun(projectID: otherID, scope: scope, owner: UUID())
+        }
+        #expect(await relaunched.stopAll())
+    }
+
+    let rebooted = ProjectRunner(journal: RunJournal(url: url, bootSession: { nextBoot }))
+    await rebooted.recoverStaleRuns()
+    #expect(rebooted.recoveryIssue == nil)
+    try rebooted.workspaces.claimRun(projectID: otherID, scope: scope, owner: UUID())
+}
+
+@Test @MainActor
+func gitReservationVetoesQuitUntilPersistenceCanBeVerified() async throws {
+    let root = try makeRunnerTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let project = try makeProject(in: root, scriptBody: "exit 0")
+    let scope = try GitRepositoryReview(project: project).scope
+    let boot = UUID(), owner = UUID()
+    let url = root.appendingPathComponent("runs.json")
+    let runner = ProjectRunner(journal: RunJournal(url: url, bootSession: { boot }))
+    await runner.recoverStaleRuns()
+    try runner.workspaces.claimSetup(projectID: project.id, scope: scope, owner: owner)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+    runner.workspaces.retainUnconfirmedGitInitialization(projectID: project.id, owner: owner)
+    #expect(!runner.canStart(projectID: project.id))
+    #expect(!(await runner.stopAll()))
+    #expect(runner.recoveryIssue?.contains("could not be saved") == true)
+    try FileManager.default.removeItem(at: url)
+    #expect(await runner.stopAll())
+    let saved = try Data(contentsOf: url)
+
+    try FileManager.default.removeItem(at: url)
+    #expect(!(await runner.stopAll()))
+    for invalidJournal in ["corrupt", "[]"] {
+        try Data(invalidJournal.utf8).write(to: url)
+        #expect(!(await runner.stopAll()))
+        #expect(runner.recoveryIssue?.contains("could not be verified") == true)
+    }
+    try saved.write(to: url)
+    #expect(await runner.stopAll())
+}
+
+@Test @MainActor
+func gitReservationNeverAdoptsCollidingLaunchOrExcusesNonGitUncertainty() async throws {
+    let root = try makeRunnerTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let project = try makeProject(in: root, scriptBody: "exit 0")
+    let scope = try GitRepositoryReview(project: project).scope
+    let boot = UUID(), owner = UUID()
+    let url = root.appendingPathComponent("runs.json")
+    let journal = RunJournal(url: url, bootSession: { boot })
+    let runner = ProjectRunner(journal: journal)
+    await runner.recoverStaleRuns()
+    try runner.workspaces.claimSetup(projectID: project.id, scope: scope, owner: owner)
+    let launch = journal.recordUnconfirmed(projectID: project.id, scope: scope, owner: owner)
+    #expect(launch.recorded)
+    runner.workspaces.retainUnconfirmedGitInitialization(projectID: project.id, owner: owner)
+    #expect(!(await runner.stopAll()))
+    #expect(journal.recover() == [launch.entry])
+
+    var git = launch.entry
+    git.unconfirmedLaunchKind = .gitInitialization
+    var unrelatedLaunch = launch.entry
+    unrelatedLaunch.unconfirmedLaunch = .init(owner: UUID(), boot: boot)
+    var install = unrelatedLaunch
+    install.dependencyInstall = install.unconfirmedLaunch
+    install.unconfirmedLaunch = nil
+    var invalidGit = git
+    invalidGit.unconfirmedLaunch = nil
+    for records in [[git, git], [git, unrelatedLaunch], [git, install], [launch.entry], [invalidGit]] {
+        try JSONEncoder().encode(records).write(to: url)
+        let relaunched = ProjectRunner(journal: journal)
+        #expect(!(await relaunched.stopAll()))
+        #expect(relaunched.recoveryIssue != nil)
+    }
+    try JSONEncoder().encode([git, git]).write(to: url)
+    let nextBoot = UUID()
+    let rebooted = ProjectRunner(journal: RunJournal(url: url, bootSession: { nextBoot }))
+    #expect(!(await rebooted.stopAll()))
+    #expect(!rebooted.canStart(projectID: project.id))
+}
+
+@Test @MainActor
 func legacyUnconfirmedLaunchNeedsABootBaselineBeforeRecovery() throws {
     let root = try makeRunnerTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }

@@ -343,6 +343,7 @@ final class ProjectWorkflow: ObservableObject {
 
     /// Own the mutation through completion, even if the presenting view goes away.
     func confirmGitInitialization(_ review: GitRepositoryReview, desktop: GitHubDesktop,
+                                  initialize: @escaping @Sendable (URL, WorkspaceScope) async throws -> Void = GitRepositoryInitialization.initialize,
                                   completion: @escaping (Result<Void, Error>) -> Void) {
         let project = review.project
         let id = project.id
@@ -365,7 +366,7 @@ final class ProjectWorkflow: ObservableObject {
                 if created, project.guidedScript != nil, !stopping { refresh(projectID: id) }
             }
             do {
-                try await GitRepositoryInitialization.initialize(in: project.folderURL, scope: review.scope)
+                try await initialize(project.folderURL, review.scope)
                 created = true
                 try Task.checkCancellation()
                 guard projects.currentProjectForLaunch(id) == project,
@@ -376,6 +377,9 @@ final class ProjectWorkflow: ObservableObject {
                 completion(.success(()))
             } catch {
                 cleanupConfirmed = (error as? GitRepositoryInitialization.Failure) != .cleanupUnconfirmed
+                if !cleanupConfirmed {
+                    workspaces.retainUnconfirmedGitInitialization(projectID: id, owner: review.id)
+                }
                 if created {
                     completion(.failure(ProjectWorkflowError.attention(
                         "The local repository was created, but GitHub Desktop couldn’t open it. \(error.localizedDescription)")))
