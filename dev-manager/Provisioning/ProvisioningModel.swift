@@ -136,6 +136,7 @@ final class ProvisioningModel: ObservableObject {
     @Published private(set) var plaintextWarningHosts: Set<String> = []
     @Published private(set) var nonExpiringWarningHosts: Set<String> = []
     let loginCoordinator: GitHubLoginCoordinator
+    private let homebrewInstalls: HomebrewInstallCoordinator
     private var loginCoordinatorSubscription: AnyCancellable?
     private var loginCode: String?
     private var loginURL: URL?
@@ -222,10 +223,12 @@ final class ProvisioningModel: ObservableObject {
 
     @MainActor
     init(dependencies: ProvisioningModelDependencies? = nil, loginCoordinator: GitHubLoginCoordinator? = nil,
+         homebrewInstalls: HomebrewInstallCoordinator? = nil,
          managedStore: ManagedStoreOperations? = nil, managedStoreIssue: String? = nil) {
         self.managedStore = managedStore
         self.managedStoreIssue = managedStoreIssue
         self.loginCoordinator = loginCoordinator ?? GitHubLoginCoordinator()
+        self.homebrewInstalls = homebrewInstalls ?? HomebrewInstallCoordinator()
         self.dependencies = dependencies ?? ProvisioningModelDependencies(runGitHubLogin: { context, host, event in
             await GitHubAuthOperation.run(using: context, hostname: host, onEvent: event)
         }, openLoginURL: { _ = NSWorkspace.shared.open($0) }, copyLoginCode: { code in
@@ -387,6 +390,7 @@ final class ProvisioningModel: ObservableObject {
         guard hasCompletedCheck else { return "Check installation before installing a tool." }
         switch id {
         case .githubCLI, .githubDesktop:
+            guard !homebrewInstalls.terminating else { return "Dev Manager is preparing to quit." }
             guard developerToolsReady, state(for: .homebrew)?.isReady == true else {
                 return "Install and verify Apple developer tools and Homebrew first."
             }
@@ -832,6 +836,11 @@ final class ProvisioningModel: ObservableObject {
     private func installGitHubTool(_ id: ProvisioningCheck.ID, command: String,
                                    install: @Sendable () async -> ProvisioningProcessResult) async {
         guard canInstallGitHubTool(id) else { return }
+        guard homebrewInstalls.begin() else {
+            showError("Another Homebrew install is in progress. Wait for it to finish, then try again.")
+            return
+        }
+        defer { homebrewInstalls.finish() }
         let operationID = UUID()
         operationState = .tool(token: operationID, target: id, phase: .preflight(UUID()))
         installationFailureLogURL = nil
@@ -846,9 +855,11 @@ final class ProvisioningModel: ObservableObject {
         if id == .githubDesktop, targetState.isMissing {
             // Recheck prerequisites without refreshing CLI discovery or auth.
             for prerequisite in [ProvisioningCheck.ID.developerTools, .homebrew] {
+                if homebrewInstalls.terminating { break }
                 guard await inspectTarget(id, operationID: operationID, phase: .preflight, checking: prerequisite) else { return }
             }
         }
+        guard !homebrewInstalls.terminating, !Task.isCancelled else { clearMessage(); return }
         guard state(for: id)?.isMissing == true, prerequisiteReason(for: id) == nil else {
             showError("\(id.title) needs attention or Apple developer tools and Homebrew are not ready. No change was made.")
             return

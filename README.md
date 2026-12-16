@@ -12,7 +12,7 @@ The settings gear exposes the project folder, its script and versions, and entry
 
 Open **Setup** to check Apple developer tools, Homebrew, and the optional GitHub CLI and GitHub Desktop. Setup can hand off Command Line Tools to Apple’s graphical installer and Homebrew.pkg to macOS Installer; Dev Manager does not collect passwords. Check installation again after completing or cancelling either installer. GitHub CLI can be reused or explicitly installed through Homebrew; signing in is separate.
 
-Setup detects GitHub Desktop even if you installed it outside Homebrew. If it’s missing, choose **Install** next to **GitHub Desktop** and confirm to run `brew install --cask github`. This does not require GitHub CLI or sign you in.
+Setup detects GitHub Desktop even if you installed it outside Homebrew. If it’s missing, choose **Install** next to **GitHub Desktop** and confirm to run `brew install --cask github`. This does not require GitHub CLI or sign you in. Normal Quit waits for an in-progress Homebrew install to finish, even if you’ve closed Setup.
 
 Under **Project tools**, **Install** downloads and verifies the app’s private copy of mise. If that copy fails verification, **Repair** verifies a replacement before swapping it in. Neither action requires Apple developer tools or Homebrew, changes your shell, or installs Node, package managers or project dependencies. **Ready** here means only that private mise is verified.
 
@@ -24,6 +24,8 @@ Under **Project tools**, **Install** downloads and verifies the app’s private 
 4. **Start** runs the selected script from the registered folder. Check **Output** for errors from the package manager or project. Start doesn't install missing tools or dependencies, require a previous install, or fall back to global tools. Scripts themselves can download or change files. Only run projects you trust.
 
 Use **Open in GitHub Desktop** in the project toolbar to switch to the nearest Git checkout, even for a project nested in a monorepo. If the repository is new to GitHub Desktop, confirm **Add Repository** there. If the app is missing, the button offers to open Setup. If no enclosing checkout is found, **Initialize & Open** creates a local Git repository in the displayed project folder using Apple Git, then opens it in GitHub Desktop. This requires Xcode or the Command Line Tools. Dev Manager does not stage files, make a commit, or publish anything. If the folder is unavailable or the checkout cannot be inspected, the button is disabled.
+
+If Dev Manager can’t confirm that Git stopped during initialization, it saves a workspace restriction before quitting. Conflicting operations remain blocked until Dev Manager verifies a Mac restart. Check the repository before trying again; restarting doesn’t repair a partial initialization.
 
 There is no arbitrary command editor, shell fallback or interactive terminal.
 

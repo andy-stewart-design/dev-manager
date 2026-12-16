@@ -34,7 +34,8 @@ struct dev_managerApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView(store: projectStore, runner: projectRunner, workflow: workflow, loginCoordinator: loginCoordinator, managedStore: managedStore, managedStoreIssue: managedStoreIssue)
+            ContentView(store: projectStore, runner: projectRunner, workflow: workflow, loginCoordinator: loginCoordinator,
+                        homebrewInstalls: lifecycle.homebrewInstalls, managedStore: managedStore, managedStoreIssue: managedStoreIssue)
                 .onAppear {
                     lifecycle.runner = projectRunner
                     lifecycle.workflow = workflow

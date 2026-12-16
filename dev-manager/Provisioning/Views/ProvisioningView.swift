@@ -7,10 +7,12 @@ struct ProvisioningView: View {
     @State private var pendingConsent: ProvisioningCheck.ID?
     private let onProjectToolsRechecked: () -> Void
 
-    init(loginCoordinator: GitHubLoginCoordinator, managedStore: ManagedStoreOperations? = nil, managedStoreIssue: String? = nil,
+    init(loginCoordinator: GitHubLoginCoordinator, homebrewInstalls: HomebrewInstallCoordinator,
+         managedStore: ManagedStoreOperations? = nil, managedStoreIssue: String? = nil,
          onProjectToolsRechecked: @escaping () -> Void = {}) {
         self.onProjectToolsRechecked = onProjectToolsRechecked
-        _model = StateObject(wrappedValue: ProvisioningModel(loginCoordinator: loginCoordinator, managedStore: managedStore, managedStoreIssue: managedStoreIssue))
+        _model = StateObject(wrappedValue: ProvisioningModel(loginCoordinator: loginCoordinator, homebrewInstalls: homebrewInstalls,
+                                                             managedStore: managedStore, managedStoreIssue: managedStoreIssue))
     }
 
     var body: some View {

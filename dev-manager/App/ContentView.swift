@@ -6,6 +6,7 @@ struct ContentView: View {
     @ObservedObject var runner: ProjectRunner
     @ObservedObject var workflow: ProjectWorkflow
     var loginCoordinator: GitHubLoginCoordinator = GitHubLoginCoordinator()
+    let homebrewInstalls: HomebrewInstallCoordinator
     var managedStore: ManagedStoreOperations? = nil
     var managedStoreIssue: String? = nil
     @State private var selectedProjectID: UUID?
@@ -135,7 +136,8 @@ struct ContentView: View {
             case .settings(let project):
                 ProjectSettingsSheet(project: project, store: store, runner: runner, workflow: workflow)
             case .setup:
-                ProvisioningView(loginCoordinator: loginCoordinator, managedStore: managedStore, managedStoreIssue: managedStoreIssue,
+                ProvisioningView(loginCoordinator: loginCoordinator, homebrewInstalls: homebrewInstalls,
+                                 managedStore: managedStore, managedStoreIssue: managedStoreIssue,
                                  onProjectToolsRechecked: workflow.warmInstalledVersions)
                     .onDisappear { workflow.warmInstalledVersions() }
             case .initializeGit(let review):
@@ -305,5 +307,6 @@ private struct StoreErrorBanner: View {
 #Preview {
     let projects = ProjectStore(settingsURL: URL(fileURLWithPath: "/tmp/dev-manager-preview-settings.json"))
     let runner = ProjectRunner()
-    ContentView(store: projects, runner: runner, workflow: ProjectWorkflow(projects: projects, runner: runner, store: nil))
+    ContentView(store: projects, runner: runner, workflow: ProjectWorkflow(projects: projects, runner: runner, store: nil),
+                homebrewInstalls: HomebrewInstallCoordinator())
 }
