@@ -12,8 +12,7 @@ struct ProjectAddSheet: View {
     @State private var errorMessage: String?
 
     private var canAdd: Bool {
-        guard let draft, let script else { return false }
-        return draft.scripts.contains(script) && draft.selection != nil && errorMessage == nil
+        draft?.canRegister == true && errorMessage == nil && folderError == nil
     }
 
     var body: some View {
@@ -52,9 +51,9 @@ struct ProjectAddSheet: View {
     }
 
     private func save() {
-        guard canAdd, let draft, let guidedScript = script else { return }
+        guard canAdd, let draft else { return }
         do {
-            let project = try workflow.save(draft, guidedScript: guidedScript)
+            let project = try workflow.save(draft, guidedScript: script)
             onAdd(project)
         } catch {
             errorMessage = error.localizedDescription

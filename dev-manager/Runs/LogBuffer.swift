@@ -180,6 +180,39 @@ final class LogBuffer: ObservableObject {
     }
 }
 
+/// Install PTYs merge both streams. Remove terminal formatting and cursor
+/// controls from the plain text log, even when a sequence crosses reads.
+struct TerminalText {
+    private enum State { case text, escape, control, title, titleEscape }
+    private var state = State.text
+
+    mutating func consume(_ data: Data) -> Data {
+        guard state != .text || data.contains(0x1b) else { return data }
+        var text = Data()
+        for byte in data {
+            switch state {
+            case .text:
+                if byte == 0x1b { state = .escape }
+                else { text.append(byte) }
+            case .escape:
+                switch byte {
+                case 0x5b: state = .control // CSI
+                case 0x5d: state = .title   // OSC
+                default: state = .text
+                }
+            case .control:
+                if (0x40...0x7e).contains(byte) { state = .text }
+            case .title:
+                if byte == 0x07 { state = .text }
+                else if byte == 0x1b { state = .titleEscape }
+            case .titleEscape:
+                state = byte == 0x5c ? .text : .title
+            }
+        }
+        return text
+    }
+}
+
 /// Keeps stream-local incomplete lines out of the lifecycle coordinator. It preserves
 /// split UTF-8, treats CR as progress, and bounds unterminated output per stream.
 @MainActor

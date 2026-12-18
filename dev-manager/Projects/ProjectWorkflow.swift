@@ -16,6 +16,7 @@ final class ProjectWorkflow: ObservableObject {
         var managerTool: Tools.Tool?
         var managerVersion: String
 
+        var canRegister: Bool { inspection.metadata.recognized && selection != nil }
         var scripts: [String] { inspection.metadata.scripts }
         var suggestedScript: String? { scripts.contains("dev") ? "dev" : (scripts.count == 1 ? scripts.first : nil) }
 
@@ -96,6 +97,7 @@ final class ProjectWorkflow: ObservableObject {
         let disclosure: DependencyDisclosure?
         /// The confirmed scope while owned or after dispatch.
         let scope: WorkspaceScope?
+        var terminalInput: ProvisioningTerminalInput? = nil
     }
 
     @Published private(set) var dependencyStates: [UUID: DependencyState] = [:]
@@ -137,7 +139,7 @@ final class ProjectWorkflow: ObservableObject {
 
     init(projects: ProjectStore, runner: ProjectRunner, store: Store?, storeIssue: String? = nil, dependencyInstall: DependencyInstall? = nil) {
         self.projects = projects
-        unopenedGuidedProjects = Set(projects.projects.filter { $0.guidedScript != nil }.map(\.id))
+        unopenedGuidedProjects = Set(projects.projects.filter(\.isGuided).map(\.id))
         dependencyHistory = DependencyInstallHistory(settingsURL: projects.settingsURL)
         self.runner = runner
         self.store = store
@@ -161,11 +163,14 @@ final class ProjectWorkflow: ObservableObject {
     }
 
     @discardableResult
-    func save(_ draft: Draft, guidedScript: String) throws -> Project {
+    func save(_ draft: Draft, guidedScript: String?) throws -> Project {
         guard !stopping else { throw ManagedStoreError.stopping }
         let folder = draft.inspection.metadata.registeredFolder
-        guard draft.original == nil, let selection = draft.selection else { throw ManagedStoreError.stale }
-        try draft.inspection.validateScript(guidedScript, against: ProjectInspection(folder))
+        guard draft.original == nil, draft.inspection.metadata.recognized,
+              let selection = draft.selection else { throw ManagedStoreError.stale }
+        let current = try ProjectInspection(folder)
+        guard draft.inspection.scope == current.scope, current.metadata.recognized else { throw ManagedStoreError.stale }
+        if let guidedScript { try draft.inspection.validateScript(guidedScript, against: current) }
         let project = try projects.addProject(folderURL: folder, guidedScript: guidedScript, selection: selection)
         seed(project.id, selection)
         return project
@@ -177,13 +182,15 @@ final class ProjectWorkflow: ObservableObject {
         return Draft(inspection: current.inspection, inventory: snapshot, original: current.project)
     }
 
-    func saveSettings(_ draft: Draft, script: String) throws {
+    func saveSettings(_ draft: Draft, script: String?) throws {
         guard let project = draft.original, let selection = draft.selection else { throw ManagedStoreError.stale }
         let id = project.id
         try checkProjectEdit(id)
         let current = try binding(id)
-        guard current.project == project else { throw ManagedStoreError.stale }
-        try draft.inspection.validateScript(script, against: current.inspection)
+        guard current.project == project, draft.inspection.scope == current.inspection.scope else {
+            throw ManagedStoreError.stale
+        }
+        if let script { try draft.inspection.validateScript(script, against: current.inspection) }
         try projects.saveSelection(selection, script: script, for: id)
         resetDependencyState(id)
         reviews[id] = nil
@@ -219,7 +226,7 @@ final class ProjectWorkflow: ObservableObject {
         await seedIfNeeded(projectID: id)
         guard unopenedGuidedProjects.contains(id) else { return }
         await inventoryWarm?.value
-        guard !Task.isCancelled, !stopping, projects.currentProjectForLaunch(id)?.guidedScript != nil,
+        guard !Task.isCancelled, !stopping, projects.currentProjectForLaunch(id)?.isGuided == true,
               unopenedGuidedProjects.remove(id) != nil,
               tasks[id] == nil, jobs[id] == nil, reviews[id] == nil, dependencyStates[id] == nil,
               !workspaces.hasDependencyOwnership(projectID: id), states[id]?.phase == .unchecked else { return }
@@ -230,8 +237,8 @@ final class ProjectWorkflow: ObservableObject {
     /// Cache-only advisory display, without starting provider processes.
     func seedIfNeeded(projectID id: UUID) async {
         guard !stopping, states[id] == nil,
-              let project = projects.currentProjectForLaunch(id), project.guidedScript != nil else { return }
-        if let versions = project.guidedVersions { seed(id, versions) }
+              let versions = projects.currentProjectForLaunch(id)?.guidedVersions else { return }
+        seed(id, versions)
     }
 
     private func seed(_ id: UUID, _ selection: GuidedVersions) {
@@ -264,8 +271,7 @@ final class ProjectWorkflow: ObservableObject {
             defer { if jobs[projectID] == nil { workspaces.releaseSetup(projectID: projectID, owner: lease) } }
             let project = review.binding.project
             if project.guidedVersions != review.summary.versions {
-                guard let script = project.guidedScript else { throw ManagedStoreError.stale }
-                try projects.saveSelection(review.summary.versions, script: script, for: projectID)
+                try projects.saveSelection(review.summary.versions, script: project.guidedScript, for: projectID)
                 var expected = project
                 expected.guidedVersions = review.summary.versions
                 let saved = try binding(projectID)
@@ -363,7 +369,7 @@ final class ProjectWorkflow: ObservableObject {
             defer {
                 tasks[id] = nil
                 if cleanupConfirmed { workspaces.releaseSetup(projectID: id, owner: review.id) }
-                if created, project.guidedScript != nil, !stopping { refresh(projectID: id) }
+                if created, project.isGuided, !stopping { refresh(projectID: id) }
             }
             do {
                 try await initialize(project.folderURL, review.scope)
@@ -406,12 +412,15 @@ final class ProjectWorkflow: ObservableObject {
         }
         let output = runner.output.buffer(for: id)
         let accumulator = RunOutputAccumulator()
+        var terminalText = TerminalText()
         let inbox = OutputInbox { stream, data, eof, droppedBytes in
             if droppedBytes > 0 {
+                terminalText = TerminalText()
                 output.append(runID: owner, stream: stream,
                               text: "[Dev Manager dropped \(droppedBytes) bytes of pending output to keep controls responsive.]\n")
             }
-            if !data.isEmpty { accumulator.consume(data: data, stream: stream, runID: owner, logBuffer: output) }
+            let text = terminalText.consume(data)
+            if !text.isEmpty { accumulator.consume(data: text, stream: stream, runID: owner, logBuffer: output) }
             if eof { accumulator.finish(stream: stream, runID: owner, logBuffer: output) }
             output.publish()
         }
@@ -429,7 +438,8 @@ final class ProjectWorkflow: ObservableObject {
                 }, onDispatch: {
                     dispatched = true
                     output.begin("[INSTALL] \(disclosure.command.outputCommand)", operationID: owner)
-                    dependencyStates[id] = .init(phase: .working, disclosure: disclosure, scope: review.scope)
+                    dependencyStates[id] = .init(phase: .working, disclosure: disclosure, scope: review.scope,
+                                                 terminalInput: review.terminalInput)
                 }, onOutput: { stream, data in
                     inbox.enqueue(stream: stream == .stdout ? .stdout : .stderr, data: data, eof: false)
                 })
@@ -539,8 +549,7 @@ final class ProjectWorkflow: ObservableObject {
 
     private func binding(_ id: UUID) throws -> ProjectSnapshot {
         guard let project = projects.currentProjectForLaunch(id) else { throw ManagedStoreError.stale }
-        guard project.guidedScript != nil else { throw ProjectWorkflowError.attention(Project.legacySetupMessage) }
-        guard project.guidedVersions != nil else { throw ProjectStoreError.invalidFormat }
+        guard project.isGuided else { throw ProjectWorkflowError.attention(Project.legacySetupMessage) }
         return try ProjectSnapshot(project)
     }
 
@@ -554,7 +563,7 @@ final class ProjectWorkflow: ObservableObject {
 
     private func inspectProject(_ id: UUID, setupRequested: Bool) {
         guard !stopping, tasks[id] == nil, jobs[id] == nil,
-              projects.projects.contains(where: { $0.id == id && $0.guidedScript != nil }) else { return }
+              projects.projects.contains(where: { $0.id == id && $0.isGuided }) else { return }
         if setupRequested, reviews[id] != nil || dependencyReviews[id] != nil || workspaces.hasDependencyOwnership(projectID: id) { return }
         if let token = dependencyStates[id]?.disclosure?.id { declineDependencyInstall(projectID: id, approvalID: token) }
         reviews[id] = nil

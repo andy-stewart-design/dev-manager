@@ -31,6 +31,49 @@ struct ProjectWorkflowTests {
         #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("marker").path))
     }
 
+    @Test func scriptlessProjectCanSetUpAndReviewInstallButCannotStart() async throws {
+        let h = try await Harness()
+        defer { h.fixture.remove() }
+        await h.fixture.setLatest("24.2.0")
+        let folder = try h.folder("scriptless", selector: "24")
+        let manifest = folder.appendingPathComponent("package.json")
+        try Data(#"{"name":"scriptless"}"#.utf8).write(to: manifest)
+        let draft = try await h.workflow.previewAdd(folder: folder)
+        #expect(draft.canRegister)
+        #expect(draft.suggestedScript == nil)
+        let project = try h.workflow.save(draft, guidedScript: nil)
+        #expect(project.isGuided)
+        #expect(project.guidedScript == nil)
+        #expect(await h.installs().isEmpty)
+
+        let setupApproval = try await h.review(project)
+        #expect(await h.installs().isEmpty)
+        h.workflow.confirmSetup(projectID: project.id, approvalID: setupApproval)
+        let ready = try await h.until(project.id, .ready)
+        #expect(ready.readyProject?.scriptAvailable == false)
+        #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions?.node == node)
+        #expect(h.workflow.start(projectID: project.id) == nil)
+
+        #expect(h.workflow.canReviewDependencies(projectID: project.id))
+        h.workflow.requestDependencyReview(projectID: project.id)
+        let deadline = ContinuousClock.now + .seconds(4)
+        while h.workflow.dependencyStates[project.id]?.phase == .reviewing, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(h.workflow.dependencyStates[project.id]?.phase == .approval)
+        let disclosure = try #require(h.workflow.dependencyStates[project.id]?.disclosure)
+        h.workflow.declineDependencyInstall(projectID: project.id, approvalID: disclosure.id)
+        #expect(h.runner.activeProjectIDs.isEmpty)
+
+        try Data(#"{"scripts":{"dev":"false"}}"#.utf8).write(to: manifest)
+        let withScript = try await h.workflow.previewSettings(projectID: project.id)
+        try h.workflow.saveSettings(withScript, script: "dev")
+        #expect(h.projects.currentProjectForLaunch(project.id)?.guidedScript == "dev")
+        let withoutScript = try await h.workflow.previewSettings(projectID: project.id)
+        try h.workflow.saveSettings(withoutScript, script: nil)
+        #expect(h.projects.currentProjectForLaunch(project.id)?.guidedScript == nil)
+    }
+
     @Test func dashboardSeedAndSettingsRoundTripStayAdvisory() async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
@@ -138,7 +181,7 @@ struct ProjectWorkflowTests {
         try Data("""
             #!/bin/sh
             while [ "$#" -gt 3 ]; do shift; done
-            [ "$1" = run-script ] && [ "$2" = -- ] && [ "$3" = dev ] || exit 1
+            [ "$1" = run ] && [ "$2" = -- ] && [ "$3" = dev ] || exit 1
             printf 'guided-fixture-ok\\n'
             /bin/pwd -P
 
@@ -166,7 +209,7 @@ struct ProjectWorkflowTests {
 
     @Test(arguments: [nil, "{invalid",
                       #"{"scripts":{"dev":" "}}"#] as [String?])
-    func unsupportedFolderCannotBeSaved(manifest: String?) async throws {
+    func unavailableStartScriptCannotBeSaved(manifest: String?) async throws {
         let h = try await Harness()
         defer { h.fixture.remove() }
         let folder = h.fixture.base.appendingPathComponent("unsupported", isDirectory: true)
@@ -174,6 +217,11 @@ struct ProjectWorkflowTests {
         if let manifest { try Data(manifest.utf8).write(to: folder.appendingPathComponent("package.json")) }
         let draft = try await h.workflow.previewAdd(folder: folder)
         #expect(!draft.scripts.contains("dev"))
+        if !draft.inspection.metadata.recognized {
+            #expect(!draft.canRegister)
+            #expect(throws: ManagedStoreError.stale) { try h.workflow.save(draft, guidedScript: nil) }
+            #expect(throws: ProjectStoreError.invalidFormat) { try h.projects.addProject(folderURL: folder, guidedScript: nil, selection: testVersions()) }
+        }
         #expect(throws: ManagedStoreError.stale) { try h.workflow.save(draft, guidedScript: "dev") }
         #expect(throws: ProjectStoreError.invalidFormat) { try h.projects.addProject(folderURL: folder, guidedScript: "dev", selection: testVersions()) }
         #expect(h.projects.projects.isEmpty)

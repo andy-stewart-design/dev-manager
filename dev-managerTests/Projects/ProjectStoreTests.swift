@@ -22,6 +22,22 @@ func projectSettingsRoundTrip() throws {
     #expect(restoredStore.projects[0].guidedScript == "dev")
 }
 
+@Test("guided versions round-trip without a Start script")
+@MainActor
+func scriptlessSettingsRoundTrip() throws {
+    let root = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try Data(#"{"name":"scriptless"}"#.utf8).write(to: root.appendingPathComponent("package.json"))
+    let settingsURL = root.appendingPathComponent("settings.json")
+    let store = ProjectStore(settingsURL: settingsURL)
+    let project = try store.addProject(folderURL: root, guidedScript: nil, selection: testVersions())
+
+    let restoredStore = ProjectStore(settingsURL: settingsURL)
+    #expect(restoredStore.projects == [project])
+    #expect(restoredStore.projects.first?.isGuided == true)
+    #expect(restoredStore.projects.first?.commandSummary == "No Start script")
+}
+
 @Test("folder validation rejects missing and non-directory inputs")
 @MainActor
 func projectInputValidation() throws {
@@ -235,7 +251,7 @@ func oldProjectsRemainInactive(schema: Int) throws {
     #"{"schemaVersion":3,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","unknown":true}]}"#,
     #"{"schemaVersion":3,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"relative"}]}"#,
     #"{"schemaVersion":4,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","guidedScript":"dev"}]}"#,
-    #"{"schemaVersion":4,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","guidedVersions":{"node":"lts","npm":"bundled"}}]}"#
+    #"{"schemaVersion":4,"projects":[{"id":"F00E5981-02A7-42D9-8D49-011A7928EE3A","folderPath":"/tmp","guidedVersions":{"node":"lts","npm":"not-a-version"}}]}"#
 ])
 @MainActor
 func invalidRegistrations(json: String) throws {

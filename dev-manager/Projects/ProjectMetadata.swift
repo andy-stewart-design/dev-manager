@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -37,7 +38,6 @@ nonisolated struct ProjectMetadata: Equatable, Sendable {
 nonisolated enum ProjectMetadataReader {
     private static let byteLimit = 1_048_576
     private static let ancestorLimit = 32
-    private static let declarationLimit = 128
     private static let tokenLimit = 256
 
     static func inspect(_ folder: URL) -> ProjectMetadata {
@@ -51,27 +51,18 @@ nonisolated enum ProjectMetadataReader {
         do {
             let paths = try directories(for: folder)
             let selected = paths[0]
-            // Reserve a shared physical ancestor without interpreting workspace patterns.
-            // A non-Git ancestor marker is never a source of version suggestions.
-            var root: Directory?
-            do {
-                root = try checkout(in: paths)
-                if root?.path != selected.path {
-                    for ancestor in paths.dropFirst() {
-                        if try ancestor.entry("package.json") != nil || ancestor.entry("pnpm-workspace.yaml") != nil {
-                            reservationRoot = ancestor.path
-                        }
-                        if ancestor.path == root?.path { break }
-                    }
-                }
-            } catch {
+            let root = try? checkout(in: paths)
+            reservationRoot = paths.dropFirst().last {
+                $0.hasPnpmWorkspace || isNpmWorkspace(try? $0.manifest())
+            }?.path
+            if paths.last?.path != "/" {
                 uncertainWorkspace = "/"
-                diagnostics.append(.init(level: .warning, message: error.localizedDescription))
+                diagnostics.append(.init(level: .warning, message: "Workspace search reached the ancestor limit."))
             }
             guard let manifest = try selected.manifest() else {
                 throw problem("No package.json in the selected folder.")
             }
-            names = try scripts(in: manifest, source: selected.path + "/package.json", diagnostics: &diagnostics)
+            names = scripts(in: manifest, source: selected.path + "/package.json", diagnostics: &diagnostics)
             bodies = (manifest["scripts"] as? [String: Any] ?? [:]).compactMapValues { $0 as? String }
             let local = scope(selected, manifest: manifest, diagnostics: &diagnostics)
             package = local
@@ -95,7 +86,16 @@ nonisolated enum ProjectMetadataReader {
     private static func checkout(in paths: [Directory]) throws -> Directory? {
         for (index, directory) in paths.enumerated() {
             guard index <= ancestorLimit else { throw problem("Checkout search reached the ancestor limit.") }
-            if try directory.entry(".git", directoryAllowed: true) != nil { return directory }
+            // GitHub Desktop handoff and initialization need a real checkout
+            // marker. An unreadable marker isn't evidence that Git is absent.
+            guard let marker = directory.info(".git", flags: AT_SYMLINK_NOFOLLOW) else {
+                if errno == ENOENT { continue }
+                throw problem("Cannot inspect \(directory.path)/.git.")
+            }
+            guard [S_IFREG, S_IFDIR].contains(marker.st_mode & S_IFMT) else {
+                throw problem("Expected a file or directory at \(directory.path)/.git.")
+            }
+            return directory
         }
         return nil
     }
@@ -131,7 +131,8 @@ nonisolated enum ProjectMetadataReader {
         let path: String
 
         init(parent: Int32, name: String, path: String) throws {
-            let descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            // Searching for known names does not require listing an ancestor.
+            let descriptor = openat(parent, name, O_SEARCH | O_NOFOLLOW | O_CLOEXEC)
             guard descriptor >= 0 else { throw problem("Cannot access directory: \(path)") }
             fd = descriptor
             self.path = path
@@ -139,33 +140,47 @@ nonisolated enum ProjectMetadataReader {
 
         deinit { close(fd) }
 
-        func entry(_ name: String, directoryAllowed: Bool = false) throws -> stat? {
+        func info(_ name: String, flags: Int32 = 0) -> stat? {
             var info = stat()
-            guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-                if errno == ENOENT { return nil }
-                throw problem("Cannot inspect \(path)/\(name).")
-            }
-            let kind = info.st_mode & S_IFMT
-            // Reject even contained metadata symlinks: this avoids guessing the scope of an
-            // aliased declaration before workspace membership is known. Never open their targets.
-            guard kind == S_IFREG || (directoryAllowed && kind == S_IFDIR) else {
-                throw problem("Unsafe \(path)/\(name): expected a normal file\(directoryAllowed ? " or directory" : ""); metadata symlinks are not supported.")
-            }
-            return info
+            return fstatat(fd, name, &info, flags) == 0 ? info : nil
+        }
+
+        var hasCheckoutMarker: Bool {
+            guard let marker = info(".git") else { return false }
+            return [S_IFREG, S_IFDIR].contains(marker.st_mode & S_IFMT)
+        }
+
+        var hasPnpmWorkspace: Bool {
+            guard let marker = info("pnpm-workspace.yaml") else { return false }
+            return marker.st_mode & S_IFMT == S_IFREG
+        }
+
+        var identity: WorkspaceScope.Directory.Identity? {
+            var info = stat()
+            guard fstat(fd, &info) == 0 else { return nil }
+            return .init(device: info.st_dev, inode: info.st_ino)
+        }
+
+        // Never read opaque settings, especially .npmrc, which can contain tokens.
+        // Stamp both a symlink and its target to catch retargeting and target edits.
+        func fingerprint(_ name: String) -> DependencyInputs.Fingerprint? {
+            guard let entry = info(name, flags: AT_SYMLINK_NOFOLLOW) else { return nil }
+            let target = entry.st_mode & S_IFMT == S_IFLNK ? info(name).map(DependencyInputs.FileStamp.init) : nil
+            return .metadata(entry: .init(entry), linkTarget: target)
         }
 
         func bytes(_ name: String) throws -> Data? {
-            guard let original = try entry(name) else { return nil }
+            guard let original = info(name) else { return nil }
             let source = "\(path)/\(name)"
             let oversized = problem("\(source) exceeds the 1 MiB metadata limit.")
-            guard original.st_nlink == 1 else { throw problem("Unsafe \(source): hard-linked metadata is not supported.") }
+            guard original.st_mode & S_IFMT == S_IFREG else { throw problem("Expected a normal file at \(source).") }
             guard original.st_size <= byteLimit else { throw oversized }
-            let file = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            let file = openat(fd, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
             guard file >= 0 else { throw problem("Cannot safely open \(source).") }
             defer { close(file) }
             var info = stat()
             guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-                  info.st_dev == original.st_dev, info.st_ino == original.st_ino, info.st_nlink == 1 else {
+                  info.st_dev == original.st_dev, info.st_ino == original.st_ino else {
                 throw problem("\(source) changed before it could be read safely.")
             }
             guard info.st_size <= byteLimit else { throw oversized }
@@ -184,7 +199,7 @@ nonisolated enum ProjectMetadataReader {
             var after = stat()
             guard fstat(file, &after) == 0 else { throw problem("Cannot recheck \(source).") }
             guard after.st_size <= byteLimit else { throw oversized }
-            guard after.st_size == info.st_size, after.st_size == data.count, after.st_nlink == 1,
+            guard after.st_size == info.st_size, after.st_size == data.count,
                   after.st_mtimespec.tv_sec == info.st_mtimespec.tv_sec,
                   after.st_mtimespec.tv_nsec == info.st_mtimespec.tv_nsec else {
                 throw problem("\(source) changed while being read.")
@@ -282,22 +297,18 @@ nonisolated enum ProjectMetadataReader {
                        ("yarn.lock", "yarn"), (".yarnrc.yml", "yarn"), (".yarnrc", "yarn"),
                        ("bun.lock", "bun"), ("bun.lockb", "bun"), ("bunfig.toml", "bun")]
         let evidence = (needsManager ? markers : []).compactMap { name, manager -> ProjectMetadata.Declaration? in
-            do {
-                guard try directory.entry(name) != nil else { return nil }
-                return .init(value: manager, source: directory.path + "/" + name)
-            } catch {
-                diagnostics.append(.init(level: .warning, message: error.localizedDescription))
-                return nil
-            }
+            guard directory.fingerprint(name) != nil else { return nil }
+            return .init(value: manager, source: directory.path + "/" + name)
         }
         return .init(folder: directory.path, selectors: selectors, engines: engines, manager: manager, managerEvidence: evidence)
     }
 
     private static func scripts(in manifest: [String: Any], source: String,
-                                diagnostics: inout [ProjectMetadata.Diagnostic]) throws -> [String] {
+                                diagnostics: inout [ProjectMetadata.Diagnostic]) -> [String] {
         guard let raw = manifest["scripts"] else { return [] }
-        guard let map = raw as? [String: Any], map.count <= declarationLimit else {
-            throw problem("Unsupported scripts object in \(source).")
+        guard let map = raw as? [String: Any] else {
+            diagnostics.append(.init(level: .warning, message: "Ignored invalid scripts object in \(source)."))
+            return []
         }
         let names = map.keys.sorted().filter {
             guard let body = map[$0] as? String, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -310,103 +321,80 @@ nonisolated enum ProjectMetadataReader {
         return names
     }
 
-    /// Inspect possible configuration locations, never workspace members. Managers
-    /// can discover a workspace above a nested checkout, so continue to /.
+    private static func isNpmWorkspace(_ manifest: [String: Any]?) -> Bool {
+        // Detect workspace roots, not membership or package-manager policy.
+        manifest?["workspaces"] is [Any] || (manifest?["workspaces"] as? [String: Any])?["packages"] is [Any]
+    }
+
+    /// The manager owns configuration interpretation. Keep an in-memory approval
+    /// fingerprint and reserve the outermost detected workspace or checkout.
     static func dependencyInputs(_ folder: URL, tool: ManagedToolchain.Tool) throws -> DependencyInputs {
         let paths = try directories(for: folder)
-        guard paths.last?.path == "/" else { throw problem("Cannot check all enclosing install locations.") }
         let selected = paths[0]
-        let root = try checkout(in: paths) ?? selected
-        var outside = false
-        var exclusive = false
-        var configuration: [String: Data] = [:]
+        guard let selectedManifest = selected.fingerprint("package.json") else {
+            throw problem("Missing package.json in the selected folder.")
+        }
+        let checkout = paths.first { $0.hasCheckoutMarker }
+        var root = selected
+        var configuration: [String: DependencyInputs.Fingerprint] = [:]
         for directory in paths {
-            let path = directory.path
             let local = directory === selected
-            let yaml = tool == .pnpm ? try directory.bytes("pnpm-workspace.yaml") : nil
-            let manifest = (local || tool == .npm || yaml != nil) ? try directory.manifest() : nil
-            guard !local || manifest != nil else { throw problem("Missing package.json in the selected folder.") }
-            let workspace = tool == .npm ? manifest?["workspaces"] != nil : yaml != nil
-            if workspace {
-                guard !outside else {
-                    throw problem("An enclosing workspace at \(path) is outside the install folder or checkout. Review it before installing outside Dev Manager.")
-                }
-                // Even a simple pattern can include a symlink into another checkout.
-                exclusive = true
+            let manifest = (local || tool == .npm || directory.hasPnpmWorkspace) ? try? directory.manifest() : nil
+            let workspace = tool == .pnpm ? directory.hasPnpmWorkspace : isNpmWorkspace(manifest)
+            if workspace || directory === checkout { root = directory }
+            guard local || workspace || directory === checkout else { continue }
+            let prefix = directory.path + "/"
+            for name in tool == .pnpm ? [".npmrc", "pnpm-workspace.yaml", ".pnpmfile.cjs"] : [".npmrc"] {
+                configuration[prefix + name] = directory.fingerprint(name)
             }
-            if directory === root { outside = true }
-            guard local || workspace else { continue }
-            try checkInstallPaths(directory, tool: tool)
-            if let npmrc = try directory.bytes(".npmrc") {
-                // Some workspace templates ship a blank .npmrc. No settings to interpret.
-                let source = path + "/.npmrc"
-                guard npmrc.allSatisfy({ $0 == 0x20 || (0x09...0x0D).contains($0) }) else {
-                    throw problem("Dev Manager can only install dependencies with a blank .npmrc. Check \(source).")
-                }
-                configuration[source] = npmrc
-            }
-            if let yaml {
-                let source = path + "/pnpm-workspace.yaml"
-                try checkPnpmConfiguration(yaml, source: source)
-                configuration[source] = yaml
-            }
-            if var manifest {
-                let source = path + "/package.json"
-                if tool == .pnpm {
-                    let settings = manifest["pnpm"] as? [String: Any] ?? [:]
-                    if manifest["configDependencies"] != nil || settings.keys.contains(where: isPnpmOverride) {
-                        throw problem("Cannot review dependency installation with a path or startup override in \(source).")
+            if local || workspace {
+                let source = prefix + "package.json"
+                if var manifest {
+                    // Advisory hints don't change the fixed install command. Hash
+                    // the rest rather than keeping manifest contents in the review.
+                    manifest.removeValue(forKey: "engines")
+                    manifest.removeValue(forKey: "packageManager")
+                    if let bytes = try? JSONSerialization.data(withJSONObject: manifest, options: .sortedKeys) {
+                        configuration[source] = .manifest(SHA256.hash(data: bytes))
+                        continue
                     }
                 }
-                // Managers enforce project policy (including npm's devEngines).
-                // Keep it in the approval snapshot without evaluating compatibility.
-                // Only advisory tool hints are excluded.
-                manifest.removeValue(forKey: "engines")
-                manifest.removeValue(forKey: "packageManager")
-                configuration[source] = try JSONSerialization.data(withJSONObject: manifest, options: .sortedKeys)
+                configuration[source] = local ? selectedManifest : directory.fingerprint("package.json")
             }
         }
-        let scope = try WorkspaceScope(folder: folder, reservationRoot: root.path, exclusive: exclusive)
+        let scope = try WorkspaceScope(folder: folder, reservationRoot: root.path, exclusive: paths.last?.path != "/")
+        guard let targetIdentity = selected.identity, scope.target.ancestry.last == targetIdentity,
+              let rootIdentity = root.identity, scope.workspace?.ancestry.last == rootIdentity else {
+            throw WorkspaceLeaseError.changed
+        }
         return .init(scope: scope, configuration: configuration)
-    }
-
-    private static func checkInstallPaths(_ directory: Directory, tool: ManagedToolchain.Tool) throws {
-        if let modules = try directory.entry("node_modules", directoryAllowed: true),
-           modules.st_mode & S_IFMT != S_IFDIR {
-            throw problem("Expected a normal directory at \(directory.path)/node_modules.")
-        }
-        // Reject aliases without reading, selecting or recording a lockfile.
-        let names = tool == .npm ? ["npm-shrinkwrap.json", "package-lock.json"] : ["pnpm-lock.yaml"]
-        for name in names {
-            if let info = try directory.entry(name), info.st_nlink != 1 {
-                throw problem("Unsafe hard-linked file at \(directory.path)/\(name).")
-            }
-        }
-    }
-
-    private static func isPnpmOverride(_ token: String) -> Bool {
-        switch token.lowercased().replacingOccurrences(of: "-", with: "") {
-        case "configdependencies", "lockfiledir", "modulesdir", "virtualstoredir", "storedir",
-             "global", "globaldir", "globalbindir": true
-        default: false
-        }
-    }
-
-    // A conservative safety screen, not a YAML parser. Don't interpret patterns,
-    // aliases, build settings or lockfile policy. Escapes can disguise a setting.
-    private static func checkPnpmConfiguration(_ data: Data, source: String) throws {
-        guard let text = String(data: data, encoding: .utf8), !text.contains("\0"), !text.contains("\\") else {
-            throw problem("Cannot check escaped or non-UTF-8 settings in \(source) before installation.")
-        }
-        for word in text.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "-" }) {
-            if isPnpmOverride(String(word)) {
-                throw problem("Cannot review dependency installation with \(word) in \(source).")
-            }
-        }
     }
 }
 
 nonisolated struct DependencyInputs: Equatable, Sendable {
+    struct FileStamp: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let mode: mode_t
+        let modified: [Int]
+        let changed: [Int]
+
+        init(_ info: stat) {
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            mode = info.st_mode
+            modified = [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec]
+            changed = [info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
+        }
+    }
+
+    enum Fingerprint: Equatable, Sendable {
+        case manifest(SHA256.Digest)
+        case metadata(entry: FileStamp, linkTarget: FileStamp?)
+    }
+
     let scope: WorkspaceScope
-    let configuration: [String: Data]
+    let configuration: [String: Fingerprint]
 }

@@ -129,6 +129,33 @@ struct ProjectOperationLifecycleTests {
         #expect(refreshed.readyProject?.pairing.manager.version == "11.0.3")
     }
 
+    @Test func installCanAnswerAnUnterminatedPromptOnlyWhileRunning() async throws {
+        let h = try await Harness()
+        defer { h.fixture.remove() }
+        _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm))
+        try await h.fixture.addInstalled(node)
+        let project = try await h.add("prompt")
+        let pairing = try #require(try await ready(project, in: h).summary?.pairing)
+        try Data(#"""
+            #!/bin/sh
+            [ -t 0 ] || exit 1
+            printf '\033[32mContinue?\033[0m'
+            read -r answer && [ "$answer" = yes ]
+            """#.utf8).write(to: pairing.nodeExecutable)
+        let disclosure = try await review(project, in: h)
+        let buffer = h.runner.output.buffer(for: project.id)
+        #expect(h.workflow.dependencyStates[project.id]?.terminalInput == nil)
+        h.workflow.confirmDependencyInstall(projectID: project.id, approvalID: disclosure.id)
+        defer { h.workflow.cancelDependencyInstall(projectID: project.id) }
+        try await until { buffer.entries.contains { $0.text == "Continue?" } }
+        let input = try #require(h.workflow.dependencyStates[project.id]?.terminalInput)
+        #expect(input.send(Data("yes\r".utf8)) == 4)
+        try await until { if case .succeeded = h.workflow.dependencyStates[project.id]?.phase { true } else { false } }
+        #expect(!input.isAvailable)
+        #expect(h.workflow.dependencyStates[project.id]?.terminalInput == nil)
+        #expect(!buffer.entries.contains { $0.text.contains("yes") })
+    }
+
     @Test func onlyDisplayedApprovalDispatchesAndRunDoesNotNeedHistory() async throws {
         var launches: [StructuredInvocation] = []
         let h = try await Harness(dependencyBackend: { projects, store in
@@ -146,7 +173,7 @@ struct ProjectOperationLifecycleTests {
         try Data("""
             #!/bin/sh
             case "$*" in
-                *run-script*) echo verified-run ;;
+                *"run -- dev"*) echo verified-run ;;
                 *) printf '%s\\n' "$@"; /bin/pwd -P ;;
             esac
             """.utf8).write(to: pairing.nodeExecutable)
@@ -237,7 +264,7 @@ struct ProjectOperationLifecycleTests {
     }
 
     @Test(arguments: [false, true])
-    func aliasConflictsInBothDirectionsAndPendingCancelNeverDispatches(exclusive: Bool) async throws {
+    func aliasConflictsInBothDirectionsAndPendingCancelNeverDispatches(workspace: Bool) async throws {
         let active = Gate()
         var launches = 0
         let h = try await Harness(dependencyBackend: { projects, store in
@@ -254,7 +281,7 @@ struct ProjectOperationLifecycleTests {
         defer { active.open(); h.fixture.remove() }
         _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm)) // Initialize the fake store context.
         try await h.fixture.addInstalled(node)
-        let root = try h.folder("workspace", extra: exclusive ? ",\"workspaces\":[\"**\",\"!internal\"]" : "")
+        let root = try h.folder("workspace", extra: workspace ? ",\"workspaces\":[\"**\",\"!internal\"]" : "")
         try FileManager.default.createDirectory(at: root.appendingPathComponent(".git"), withIntermediateDirectories: false)
         let target = root.appendingPathComponent("app")
         let peer = root.appendingPathComponent("peer")
@@ -270,7 +297,7 @@ struct ProjectOperationLifecycleTests {
         let peerPairing = try #require(try await ready(peerProject, in: h).summary?.pairing)
         try Data("#!/bin/sh\nexec /bin/sleep 20\n".utf8).write(to: peerPairing.nodeExecutable)
         let displayed = try await review(guided, in: h)
-        #expect(displayed.scope.exclusive == exclusive)
+        #expect(!displayed.scope.exclusive)
         _ = try #require(h.workflow.start(projectID: peerProject.id)) // owns scope before its launch task executes
         h.workflow.confirmDependencyInstall(projectID: guided.id, approvalID: displayed.id)
         guard case .failed(let conflict) = h.workflow.dependencyStates[guided.id]?.phase else {
@@ -306,14 +333,9 @@ struct ProjectOperationLifecycleTests {
         #expect(liveOutput.entries.contains { $0.text == "active install" })
         #expect(liveOutput.entries.first { $0.stream == .stderr }?.text.utf8.count == 64 * 1024)
         liveOutput.clear()
-        if exclusive {
-            #expect(h.workflow.start(projectID: unrelated.id) == nil)
-            #expect(!h.workflow.canReviewDependencies(projectID: unrelated.id))
-        } else {
-            _ = try #require(h.workflow.start(projectID: unrelated.id))
-            try await h.waitForRunToFinish(unrelated.id)
-            #expect(h.runner.output.buffer(for: unrelated.id).entries.contains { $0.text == "unrelated-run\n" })
-        }
+        _ = try #require(h.workflow.start(projectID: unrelated.id))
+        try await h.waitForRunToFinish(unrelated.id)
+        #expect(h.runner.output.buffer(for: unrelated.id).entries.contains { $0.text == "unrelated-run\n" })
         #expect(liveOutput.isEmpty)
         h.workflow.cancelDependencyInstall(projectID: guided.id)
         active.open()
@@ -322,7 +344,7 @@ struct ProjectOperationLifecycleTests {
         #expect(entries(in: h.journal)?.isEmpty == true)
     }
 
-    @Test(arguments: [false, true]) func changedInputsNeverInheritSuccess(duringDispatch: Bool) async throws {
+    @Test(arguments: [false, true]) func inputChangesInvalidateApprovalButNotSuccessfulExit(duringDispatch: Bool) async throws {
         let gate = Gate()
         var launches = 0
         let h = try await Harness(dependencyBackend: { projects, store in
@@ -352,15 +374,21 @@ struct ProjectOperationLifecycleTests {
         #expect(entries(in: h.journal)?.isEmpty == true)
         _ = try await h.until(project.id, .ready)
         let current = try await review(project, in: h)
-        #expect(current.scope.exclusive && !stale.scope.exclusive)
+        #expect(!current.scope.exclusive && !stale.scope.exclusive)
         h.workflow.confirmDependencyInstall(projectID: project.id, approvalID: current.id)
         try await gate.wait()
         try Data(#"{"scripts":{"other":"false"}}"#.utf8).write(to: project.folderURL.appendingPathComponent("package.json"))
         gate.open()
-        try await until { if case .failed = h.workflow.dependencyStates[project.id]?.phase { true } else { false } }
+        try await until {
+            switch h.workflow.dependencyStates[project.id]?.phase {
+            case .succeeded(let message): duringDispatch && message.contains("inputs changed")
+            case .failed: !duringDispatch
+            default: false
+            }
+        }
         let refreshed = try await h.until(project.id, .ready)
         let history = ProjectWorkflow(projects: h.projects, runner: h.runner, store: nil)
-        #expect(history.lastDependencyInstall(projectID: project.id)?.result == (duringDispatch ? .failed : nil))
+        #expect(history.lastDependencyInstall(projectID: project.id)?.result == (duringDispatch ? .succeeded : nil))
         #expect(launches == (duringDispatch ? 1 : 0))
         #expect(refreshed.readyProject?.pairing.node == node)
         #expect(refreshed.readyProject?.scriptAvailable == false)

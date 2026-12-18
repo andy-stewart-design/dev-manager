@@ -112,7 +112,7 @@ struct DependencyInstallReviewView: View {
                         if manager.tool == .pnpm {
                             reviewValue("Node executable", command.selection.nodeExecutable.path)
                         }
-                        Text("The reservation prevents conflicting operations in Dev Manager. It does not restrict where scripts or tools can write.")
+                        Text("Dev Manager blocks detected conflicts. It does not restrict where scripts or tools can write.")
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)

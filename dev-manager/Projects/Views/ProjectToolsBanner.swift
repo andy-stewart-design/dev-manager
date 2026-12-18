@@ -2,7 +2,6 @@ import SwiftUI
 
 struct ProjectToolsBanner: View {
     let project: Project
-    let script: String
     @ObservedObject var workflow: ProjectWorkflow
     let canStart: Bool
     let openSetup: () -> Void
@@ -145,7 +144,7 @@ struct ProjectToolsBanner: View {
             }
             lines.append(summary.versions.label)
         }
-        lines += ["Script: \(script)", "Working folder: \(project.folderPath)",
+        lines += ["Start script: \(project.guidedScript ?? "None")", "Working folder: \(project.folderPath)",
                   "Project dependencies are not checked or installed here."]
         return lines.joined(separator: "\n")
     }

@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// Builds the offline check and the exact workload that will follow it. The
+/// Builds the exact project workload separately from private tool checks. The
 /// prepared script owns the launch directory until process cleanup is confirmed.
 nonisolated struct ManagedExecutionEnvironment {
     typealias Context = (cwd: URL, environment: [String: String])
@@ -14,10 +14,13 @@ nonisolated struct ManagedExecutionEnvironment {
         case install(ManagedToolchain.DependencyInstallCommand)
     }
 
-    let probe: StructuredInvocation
     let prepared: PreparedScript
 
-    init(selection: ManagedToolchain.Selection, workload: Workload, folder: URL, context: Context) throws {
+    // Prevent pnpm from handing off to a different manager.
+    static let pnpmSelectionArguments = ["--pm-on-fail=ignore"]
+
+    init(selection: ManagedToolchain.Selection, workload: Workload, folder: URL, context: Context,
+         userEnvironment: [String: String]) throws {
         let pin = selection.manager
         let npm = pin.tool == .npm
         let executable = npm ? selection.nodeExecutable : selection.managerEntry
@@ -26,50 +29,31 @@ nonisolated struct ManagedExecutionEnvironment {
         let shell = launch.appendingPathComponent("script-shell")
         guard !bin.path.contains(":") else { throw Attention.workloadBlocked }
 
-        var env = try Self.managerEnvironment(pin, context: context)
-        env["PATH"] = bin.path + ":" + Self.systemPath
-        env["npm_config_script_shell"] = shell.path
-        if !npm { env["pnpm_config_script_shell"] = shell.path }
-        let shellFlag = "--script-shell=" + shell.path
-        var controls = try Self.managerArguments(pin, entry: selection.managerEntry)
-        if npm { controls.append(shellFlag) }
+        // The runtime setting preserves the selected Node for Start and nested
+        // commands; Install also has the explicit --no-runtime argument.
+        var env = userEnvironment
+        let path = env["PATH"].flatMap { $0.isEmpty ? nil : $0 } ?? Self.systemPath
+        env["PATH"] = bin.path + ":" + path
+        env["PWD"] = folder.path
+        if !npm {
+            env = env.filter { $0.key.lowercased() != "pnpm_config_runtime" }
+            env["pnpm_config_runtime"] = "false"
+        }
+        let managerArguments = npm ? [selection.managerEntry.path] : Self.pnpmSelectionArguments
 
         let arguments: [String]
         let outputCommand: String?
-        let nestedArguments: [String]
-        let offline: [String: String]
         switch workload {
         case .script(let script):
-            if pin.tool == .pnpm, pin.majorVersion == 12 {
-                // pnpm 12 resolves config dependencies before applying CLI config
-                // overrides. Isolate both metadata (can write a lock) and packages
-                // (can install from a lock), without disabling workspace scripts.
-                env["pnpm_config_cache_dir"] = launch.appendingPathComponent("cache").path
-                controls.append("--store-dir=" + launch.appendingPathComponent("store").path)
-            }
-            offline = env
-            arguments = controls + [npm ? "run-script" : "run", "--", script]
-            // Nested npm scripts may explicitly target a workspace.
-            nestedArguments = npm ? [selection.managerEntry.path, "--offline", shellFlag] : controls
+            arguments = managerArguments + ["run", "--", script]
             let displayScript = script.allSatisfy { $0.isLetter || $0.isNumber || "-_.:".contains($0) }
                 ? script : script.debugDescription
             outputCommand = "\(pin.tool.rawValue) run \(displayScript)"
         case .install(let command):
-            // Never probe in the mutable checkout or change the approved argv.
             guard command.selection == selection, command.executable == executable else { throw ManagedStoreError.stale }
             arguments = command.arguments
-            nestedArguments = npm ? [selection.managerEntry.path, shellFlag] : ["--pm-on-fail=ignore"]
             outputCommand = nil
-            offline = env
-            env["npm_config_offline"] = "false"
-            if !npm { env["pnpm_config_offline"] = "false" }
         }
-
-        // Even --version can install cached pnpm config dependencies in a checkout.
-        probe = .init(executable: executable, arguments: controls + ["--version"], folder: context.cwd, environment: offline)
-        prepared = .init(invocation: .init(executable: executable, arguments: arguments, folder: folder, environment: env),
-                         launchDirectory: launch, outputCommand: outputCommand)
-
         guard mkdir(launch.path, 0o700) == 0 else { throw Attention.workloadBlocked }
         do {
             guard mkdir(bin.path, 0o700) == 0 else { throw Attention.workloadBlocked }
@@ -77,22 +61,38 @@ nonisolated struct ManagedExecutionEnvironment {
                                                        withDestinationURL: selection.nodeExecutable)
             // Pin npm to the selected Node and CLI, and pnpm to its standalone entry.
             // Only fixed paths and controls are quoted here. Forward script arguments literally.
-            let manager = ([executable.path] + nestedArguments).map(Self.quoted).joined(separator: " ")
-            // Some pnpm 11 releases ignore config overrides for --version.
-            // Run plain version queries outside the checkout, even from a nested script.
-            let versionCheck = npm ? "" : """
-            if [ "$#" -eq 1 ]; then
-              case "$1" in -v|--version) cd \(Self.quoted(context.cwd.path)) || exit 1 ;; esac
-            fi
-            """
-            try Self.writeWrapper(bin.appendingPathComponent(pin.tool.rawValue), body: versionCheck + "\nexec \(manager) \"$@\"")
-            // Both managers put project bins first before entering the lifecycle shell.
-            // Restore the selected pair without hiding other project executables.
-            try Self.writeWrapper(shell, body: "PATH=\(Self.quoted(bin.path))${PATH:+:$PATH}\nexport PATH\nexec /bin/sh \"$@\"")
+            let manager = ([executable.path] + managerArguments).map(Self.quoted).joined(separator: " ")
+            try Self.writeWrapper(bin.appendingPathComponent(pin.tool.rawValue), body: "exec \(manager) \"$@\"")
+            // Leave manager-configured shells alone unless a local bin would
+            // shadow a selected tool after the manager prepends project bins.
+            if Self.hasToolShadow(in: folder, manager: pin.tool.rawValue) {
+                let keys = npm ? ["npm_config_script_shell"] : ["pnpm_config_script_shell", "npm_config_script_shell"]
+                let delegate = keys.compactMap { key in
+                    env.first { $0.key.lowercased() == key && !$0.value.isEmpty }?.value
+                }.first ?? "/bin/sh"
+                env = env.filter { !keys.contains($0.key.lowercased()) }
+                for key in keys { env[key] = shell.path }
+                let body = "PATH=\(Self.quoted(bin.path))${PATH:+:$PATH}\nexport PATH\nexec \(Self.quoted(delegate)) \"$@\""
+                try Self.writeWrapper(shell, body: body)
+            }
         } catch {
-            try? prepared.removeLaunchDirectory()
+            try? FileManager.default.removeItem(at: launch)
             throw error
         }
+        prepared = .init(invocation: .init(executable: executable, arguments: arguments, folder: folder, environment: env),
+                         launchDirectory: launch, outputCommand: outputCommand)
+    }
+
+    private static func hasToolShadow(in folder: URL, manager: String) -> Bool {
+        var directory = folder.resolvingSymlinksInPath()
+        while directory.path != "/" && !directory.path.isEmpty {
+            let bin = directory.appendingPathComponent("node_modules/.bin")
+            if ["node", manager].contains(where: { access(bin.appendingPathComponent($0).path, X_OK) == 0 }) {
+                return true
+            }
+            directory.deleteLastPathComponent()
+        }
+        return false
     }
 
     private static func quoted(_ value: String) -> String {

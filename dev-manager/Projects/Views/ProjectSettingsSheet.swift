@@ -13,8 +13,8 @@ struct ProjectSettingsSheet: View {
     @State private var errorMessage: String?
 
     private var canSave: Bool {
-        guard canChangeProject, let draft, let scriptDraft, let selection = draft.selection else { return false }
-        return draft.scripts.contains(scriptDraft) && (scriptDraft != project.guidedScript || selection != project.guidedVersions)
+        guard canChangeProject, let draft, let selection = draft.selection else { return false }
+        return scriptDraft != project.guidedScript || selection != project.guidedVersions
     }
 
     private var canChangeProject: Bool {
@@ -76,7 +76,7 @@ struct ProjectSettingsSheet: View {
     }
 
     private var scriptSection: some View {
-        Section("Script and Versions") {
+        Section("Start Script and Versions") {
             if !store.isReadOnly, !canChangeProject {
                 Text("Wait for the current check, setup, or dependency installation to finish before changing this project.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -108,7 +108,7 @@ struct ProjectSettingsSheet: View {
     }
 
     private func saveSettings() {
-        guard canSave, let draft, let scriptDraft else { return }
+        guard canSave, let draft else { return }
         do {
             try workflow.saveSettings(draft, script: scriptDraft)
             dismiss()

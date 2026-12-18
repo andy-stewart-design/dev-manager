@@ -5,7 +5,7 @@ import Foundation
 /// both spelling and physical ancestry; compare identities across aliases.
 nonisolated struct WorkspaceScope: Codable, Equatable, Sendable {
     struct Directory: Codable, Equatable, Sendable {
-        struct Identity: Codable, Equatable, Sendable {
+        struct Identity: Codable, Hashable, Sendable {
             let device: Int32
             let inode: UInt64
         }
@@ -86,9 +86,29 @@ nonisolated struct WorkspaceScope: Codable, Equatable, Sendable {
         if exclusive || other.exclusive { return true }
         let lhs = URL(fileURLWithPath: registeredPath).pathComponents
         let rhs = URL(fileURLWithPath: other.registeredPath).pathComponents
-        return lhs.starts(with: rhs) || rhs.starts(with: lhs) || [target, workspace].compactMap { $0 }.contains { dir in
-            [other.target, other.workspace].compactMap { $0 }.contains { dir.overlaps($0) }
+        let roots = [target, workspace].compactMap { $0 }
+        let otherRoots = [other.target, other.workspace].compactMap { $0 }
+        if lhs.starts(with: rhs) || rhs.starts(with: lhs) ||
+            roots.contains(where: { dir in otherRoots.contains(where: dir.overlaps) }) { return true }
+        guard reservation != nil || other.reservation != nil else { return false }
+        // Linked install outputs can be shared even by unrelated checkouts.
+        // Compare live targets, not contents: managers may rewrite their locks.
+        let outputs = Self.outputIdentities(roots)
+        return !outputs.isEmpty && !outputs.isDisjoint(with: Self.outputIdentities(otherRoots))
+    }
+
+    private static func outputIdentities(_ roots: [Directory]) -> Set<Directory.Identity> {
+        var ids = Set<Directory.Identity>()
+        for path in Set(roots.map(\.path)) {
+            let root = NSString.path(withComponents: path)
+            for name in ["node_modules", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml"] {
+                var info = stat()
+                if stat(root + "/" + name, &info) == 0 {
+                    ids.insert(.init(device: info.st_dev, inode: info.st_ino))
+                }
+            }
         }
+        return ids
     }
 }
 

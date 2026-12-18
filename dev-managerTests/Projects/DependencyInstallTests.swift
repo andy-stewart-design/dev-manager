@@ -17,17 +17,17 @@ struct DependencyInstallTests {
         #expect(review.command.selection == fixture.selection)
         #expect(review.folder == fixture.project.folderURL)
         #expect(review.scope.workspace == (try WorkspaceScope.Directory(fixture.root)))
-        #expect(review.scope.exclusive == workspace)
+        #expect(!review.scope.exclusive)
         let expected: [String] = tool == .npm
             ? [fixture.selection.managerEntry.path, "install"]
-            : ["install", "--pm-on-fail=ignore", "--no-runtime", "--ignore-pnpmfile", "--config.config-dependencies=false"]
+            : ["install", "--pm-on-fail=ignore", "--no-runtime"]
         #expect(review.command.arguments == expected)
         let outcome = try await install.execute(approved: review) { id, scope in
             #expect(id == fixture.project.id && scope == review.scope)
         }
         #expect(outcome.process.succeeded)
         let cwd = try fixture.physicalPath(fixture.folder)
-        #expect(outcome.process.stdout == ([review.command.executable.path, cwd] + expected).joined(separator: "\n") + "\n")
+        #expect(outcome.process.stdout.split(whereSeparator: \.isNewline).map(String.init) == [review.command.executable.path, cwd] + expected)
         #expect(fixture.launches.count == 1)
         #expect(outcome.succeeded && !outcome.inputsChanged)
         #expect(fixture.wrappers.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
@@ -57,7 +57,7 @@ struct DependencyInstallTests {
         #expect(fixture.launches.isEmpty)
 
         let fresh = try await install.review(fixture.verified())
-        #expect(fresh.scope.exclusive == workspace)
+        #expect(!fresh.scope.exclusive)
         let outcome = try await install.execute(approved: fresh) { _, _ in }
         #expect(!outcome.succeeded && outcome.message.contains("EBADDEVENGINES"))
         #expect(fixture.launches.map(\.folder) == [fixture.folder])
@@ -79,8 +79,8 @@ struct DependencyInstallTests {
         try Data(yaml.utf8).write(to: fixture.root.appendingPathComponent("pnpm-workspace.yaml"))
         let install = fixture.backend()
         let review = try await install.review(fixture.verified())
-        #expect(review.scope.exclusive)
-        #expect(review.command.arguments.contains("--config.config-dependencies=false") == version.hasPrefix("11."))
+        #expect(!review.scope.exclusive)
+        #expect(review.command.arguments == ["install", "--pm-on-fail=ignore", "--no-runtime"])
         let sibling = fixture.root.appendingPathComponent("sibling")
         try FileManager.default.createSymbolicLink(at: sibling, withDestinationURL: fixture.folder)
         try fixture.writeLock()
@@ -92,35 +92,41 @@ struct DependencyInstallTests {
 
     @Test(arguments: ["lockfileDir: elsewhere", "'config-dependencies': {}", "virtualStoreDir: ../outside",
                       "modulesDir: ../external", #""modules\u0044ir": ../outside"#])
-    func unsafeOverridesBlockOnlyInstall(setting: String) async throws {
+    func pnpmOwnsWorkspaceSettings(setting: String) async throws {
         let fixture = try Fixture(tool: .pnpm, workspace: true)
         defer { fixture.remove() }
         let yaml = "packages: [selected]\nallowBuilds: { esbuild: true }\n" + setting + "\n"
         try Data(yaml.utf8).write(to: fixture.root.appendingPathComponent("pnpm-workspace.yaml"))
         #expect(ProjectMetadataReader.inspect(fixture.folder).recognized)
-        await #expect(throws: ProjectMetadata.Diagnostic.self) { try await fixture.backend().review(fixture.verified()) }
+        _ = try await fixture.backend().review(fixture.verified())
         #expect(fixture.launches.isEmpty)
     }
 
     @Test(arguments: ["node_modules", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc"])
-    func unsafeInstallAliasesBlockReview(name: String) async throws {
+    func installAllowsLinkedPaths(name: String) async throws {
         let fixture = try Fixture(tool: .pnpm)
         defer { fixture.remove() }
-        try FileManager.default.createSymbolicLink(at: fixture.folder.appendingPathComponent(name), withDestinationURL: fixture.root)
-        await #expect(throws: ProjectMetadata.Diagnostic.self) { try await fixture.backend().review(fixture.verified()) }
+        let target = fixture.root.appendingPathComponent("linked")
+        if name == "node_modules" {
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        } else {
+            try Data().write(to: target)
+        }
+        try FileManager.default.createSymbolicLink(at: fixture.folder.appendingPathComponent(name), withDestinationURL: target)
+        _ = try await fixture.backend().review(fixture.verified())
     }
 
     @Test(arguments: ["\"configDependencies\": {}", "\"pnpm\": {\"configDependencies\": {}}"])
-    func pnpmManifestConfigDependenciesPreventReview(setting: String) async throws {
+    func pnpmOwnsManifestConfigDependencies(setting: String) async throws {
         let fixture = try Fixture(tool: .pnpm, pnpmVersion: "12.6.0")
         defer { fixture.remove() }
         let manifest = #"{"scripts":{"dev":"echo dev"},"packageManager":"pnpm@12.6.0",\#(setting)}"#
         try Data(manifest.utf8).write(to: fixture.folder.appendingPathComponent("package.json"))
-        await #expect(throws: ProjectMetadata.Diagnostic.self) { try await fixture.backend().review(fixture.verified()) }
+        _ = try await fixture.backend().review(fixture.verified())
         #expect(fixture.launches.isEmpty)
     }
 
-    @Test func installFailureNeverRetriesAndMissingApprovalDoesNotLaunch() async throws {
+    @Test func noninteractiveFailureNeverRetriesAndMissingApprovalDoesNotLaunch() async throws {
         let fixture = try Fixture(tool: .npm, body: #"if read -r line; then exit 22; fi; echo 'input required' >&2; exit 7"#)
         defer { fixture.remove() }
         try fixture.writeLock()
@@ -128,7 +134,7 @@ struct DependencyInstallTests {
         await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: nil) { _, _ in } }
         #expect(fixture.launches.isEmpty)
         let review = try await install.review(fixture.verified())
-        let outcome = try await install.execute(approved: review) { _, _ in }
+        let outcome = try await install.execute(approved: review, interactive: false) { _, _ in }
         #expect(outcome.process.terminationStatus == 7)
         #expect(outcome.message.contains("input required"))
         #expect(!outcome.process.cleanupUnconfirmed)
@@ -208,21 +214,22 @@ struct DependencyInstallTests {
     }
 
     @Test(arguments: [ManagedToolchain.Tool.npm, .pnpm], [false, true])
-    func blankNpmrcAllowsWorkspaceInstall(tool: ManagedToolchain.Tool, member: Bool) async throws {
+    func projectNpmrcAllowsWorkspaceInstall(tool: ManagedToolchain.Tool, member: Bool) async throws {
         let fixture = try Fixture(tool: tool, workspace: true)
         defer { fixture.remove() }
         let folder = member ? fixture.folder : fixture.root
-        try Data((member ? " \t\r\n" : "").utf8).write(to: folder.appendingPathComponent(".npmrc"))
+        let settings = member ? "registry=https://registry.npmjs.org/\n" : "# Workspace settings\r\n@team:registry=https://packages.example.org/\r\n"
+        try Data(settings.utf8).write(to: folder.appendingPathComponent(".npmrc"))
         let install = fixture.backend()
         let review = try await install.review(fixture.verified())
-        #expect(review.scope.exclusive)
+        #expect(!review.scope.exclusive)
         let outcome = try await install.execute(approved: review) { _, _ in }
         #expect(outcome.succeeded)
         #expect(fixture.launches.map(\.folder) == [fixture.folder])
     }
 
     @Test(arguments: [ManagedToolchain.Tool.npm, .pnpm], [false, true])
-    func projectConfigBlocksAtMemberAndWorkspaceRoot(tool: ManagedToolchain.Tool, member: Bool) async throws {
+    func projectConfigEditsRequireNewApproval(tool: ManagedToolchain.Tool, member: Bool) async throws {
         let fixture = try Fixture(tool: tool, workspace: true)
         defer { fixture.remove() }
         let folder = member ? fixture.folder : fixture.root
@@ -233,7 +240,7 @@ struct DependencyInstallTests {
         })
         let review = try await install.review(fixture.verified())
         await #expect(throws: ManagedStoreError.stale) { try await install.execute(approved: review) { _, _ in } }
-        await #expect(throws: ProjectMetadata.Diagnostic.self) { try await install.review(fixture.verified()) }
+        _ = try await install.review(fixture.verified())
         #expect(fixture.launches.isEmpty)
     }
 

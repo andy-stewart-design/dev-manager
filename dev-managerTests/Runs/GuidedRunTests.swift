@@ -27,9 +27,9 @@ struct GuidedRunTests {
         let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { verified in
             #expect(verified.script == "dev")
             return .init(invocation: .init(executable: URL(fileURLWithPath: "/bin/sh"), arguments: [
-                "-c", #"if read -r line; then exit 11; fi; test -z "${HOME+x}" || exit 12; /bin/pwd -P; printf '%s\n' "$1" "$FIXTURE_VALUE"; printf 'stderr-ok\n' >&2; exec /bin/sleep 30"#,
+                "-c", #"if read -r line; then exit 11; fi; test "$HOME" = "/fixture/home" || exit 12; /bin/pwd -P; printf '%s\n' "$1" "$FIXTURE_VALUE"; printf 'stderr-ok\n' >&2; exec /bin/sleep 30"#,
                 "fixture", argument
-            ], folder: verified.snapshot.project.folderURL, environment: ["FIXTURE_VALUE": environmentValue]), launchDirectory: launch)
+            ], folder: verified.snapshot.project.folderURL, environment: ["HOME": "/fixture/home", "FIXTURE_VALUE": environmentValue]), launchDirectory: launch)
         })
         #expect(runner.start(try verifiedRunFixture(project)) == nil) // Can't bypass startup recovery.
         await runner.recoverStaleRuns()

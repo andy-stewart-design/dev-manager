@@ -50,22 +50,20 @@ struct ProjectSnapshot {
     }
 }
 
-/// A verified pair remains useful for Install even if the selected script disappears.
+/// A verified pair is useful for Install even without an available Start script.
 @MainActor
 final class VerifiedProject {
     let snapshot: ProjectSnapshot
     let pairing: ManagedToolchain.Selection
-    let script: String
-    var scriptAvailable: Bool { snapshot.inspection.scriptBody(script) != nil }
+    var script: String? { snapshot.project.guidedScript }
+    var scriptAvailable: Bool { script.flatMap(snapshot.inspection.scriptBody) != nil }
 
     init(snapshot: ProjectSnapshot, pairing: ManagedToolchain.Selection) throws {
         let project = snapshot.project
-        guard let script = project.guidedScript,
-              let versions = project.guidedVersions, versions.node == pairing.node,
+        guard let versions = project.guidedVersions, versions.node == pairing.node,
               versions.manager == pairing.managerChoice else { throw ManagedStoreError.stale }
         self.snapshot = snapshot
         self.pairing = pairing
-        self.script = script
     }
 }
 

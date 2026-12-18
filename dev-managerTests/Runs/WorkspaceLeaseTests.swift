@@ -34,9 +34,44 @@ import Testing
         leases.release(owner: owner)
         try Data(#"{"workspaces":true}"#.utf8).write(to: manifest)
         try leases.acquire(scope(first), owner: owner)
-        #expect(throws: WorkspaceLeaseError.conflict) { try leases.acquire(scope(second), owner: UUID()) }
-        leases.release(owner: owner)
         try leases.acquire(scope(second), owner: UUID())
+    }
+
+    @Test func installReservesOuterWorkspaceWithoutBlockingUnrelatedProjects() throws {
+        let fixture = try MetadataFixture()
+        defer { fixture.remove() }
+        try fixture.write(#"{"workspaces":["**"]}"#, "outer/package.json")
+        try fixture.write("gitdir: unused", "outer/checkout/.git")
+        for path in ["outer/checkout/app", "outer/sibling", "unrelated"] {
+            try fixture.write("{}", path + "/package.json")
+        }
+        let leases = WorkspaceLeaseRegistry()
+        func scope(_ path: String) throws -> WorkspaceScope {
+            try ProjectMetadataReader.dependencyInputs(fixture.url(path), tool: .npm).scope
+        }
+        try leases.acquire(scope("outer/checkout/app"), owner: UUID())
+        #expect(throws: WorkspaceLeaseError.conflict) { try leases.acquire(scope("outer/sibling"), owner: UUID()) }
+        try leases.acquire(scope("unrelated"), owner: UUID())
+    }
+
+    @Test(arguments: ["node_modules", "pnpm-lock.yaml"])
+    func linkedInstallOutputsConflictAcrossSeparateProjects(name: String) throws {
+        let fixture = try MetadataFixture()
+        defer { fixture.remove() }
+        for project in ["first", "second", "third"] { try fixture.write("{}", project + "/package.json") }
+        if name == "node_modules" {
+            _ = try fixture.directory("first/node_modules")
+        } else {
+            try fixture.write("", "first/pnpm-lock.yaml")
+        }
+        try FileManager.default.createSymbolicLink(at: fixture.url("second/" + name), withDestinationURL: fixture.url("first/" + name))
+        func install(_ project: String) throws -> WorkspaceScope {
+            try ProjectMetadataReader.dependencyInputs(fixture.url(project), tool: .pnpm).scope
+        }
+        let leases = WorkspaceLeaseRegistry()
+        try leases.acquire(install("first"), owner: UUID())
+        #expect(throws: WorkspaceLeaseError.conflict) { try leases.acquire(install("second"), owner: UUID()) }
+        try leases.acquire(install("third"), owner: UUID())
     }
 
     @Test func missingRegistrationKeepsPhysicalScopeWithoutBlockingUnrelatedVisits() throws {

@@ -9,6 +9,7 @@ final class DependencyInstall {
         let command: ManagedToolchain.DependencyInstallCommand
         let folder: URL
         let scope: WorkspaceScope
+        let terminalInput = ProvisioningTerminalInput()
         fileprivate weak var issuer: DependencyInstall?
         fileprivate let binding: Binding
         fileprivate let tools: [ExecutableStamp]
@@ -32,7 +33,7 @@ final class DependencyInstall {
         let inputsChanged: Bool
         let scope: WorkspaceScope
 
-        var succeeded: Bool { process.succeeded && !cancelled && !inputsChanged }
+        var succeeded: Bool { process.succeeded && !cancelled }
         var requiresRetainedClaim: Bool { process.cleanupUnconfirmed }
 
         var message: String {
@@ -41,9 +42,9 @@ final class DependencyInstall {
             else if process.succeeded { detail = "The approved dependency command exited successfully." }
             else if process.timedOut { detail = "Dependency installation exceeded its time limit." }
             else if process.cleanupUnconfirmed { detail = "Dependency installation could not be confirmed." }
-            else { detail = process.failureDescription(for: "Dependency installation", timeout: 0) + ". Interactive input is unavailable." }
+            else { detail = process.failureDescription(for: "Dependency installation", timeout: 0) + "." }
             return detail + (process.cleanupUnconfirmed ? " Owned cleanup is unconfirmed; keep the workspace reserved." : "")
-                + (inputsChanged ? " Reviewed inputs changed; inspect the project again." : "")
+                + (inputsChanged ? " Reviewed inputs changed during installation." : "")
         }
     }
 
@@ -55,14 +56,14 @@ final class DependencyInstall {
 
     typealias Select = (ManagedToolchain.Pin, ManagedToolchain.Manager) async throws -> ManagedToolchain.Selection
     typealias Prepare = (Review, WorkspaceScope.Directory.Identity) async throws -> PreparedDependencyInstall
-    typealias Dispatch = (PreparedDependencyInstall, TimeInterval, ProvisioningOutputCallback?) async -> ProvisioningProcessResult
+    typealias Dispatch = (PreparedDependencyInstall, TimeInterval?, ProvisioningOutputCallback?) async -> ProvisioningProcessResult
     typealias CheckClaim = (UUID, WorkspaceScope) throws -> Void
 
     private let projects: ProjectStore
     private let select: Select
     private let prepare: Prepare
     private let dispatch: Dispatch
-    private let timeout: TimeInterval
+    private let timeout: TimeInterval?
 
     convenience init(projects: ProjectStore, store: ManagedStoreOperations,
                      dispatch: @escaping Dispatch = { await $0.run(timeout: $1, onOutput: $2) }) {
@@ -76,7 +77,7 @@ final class DependencyInstall {
     }
 
     init(projects: ProjectStore, select: @escaping Select, prepare: @escaping Prepare,
-         timeout: TimeInterval = 600, dispatch: @escaping Dispatch = { await $0.run(timeout: $1, onOutput: $2) }) {
+         timeout: TimeInterval? = nil, dispatch: @escaping Dispatch = { await $0.run(timeout: $1, onOutput: $2) }) {
         self.projects = projects
         self.select = select
         self.prepare = prepare
@@ -108,7 +109,7 @@ final class DependencyInstall {
 
     /// A nil, foreign or already used review cannot dispatch. The caller supplies
     /// a synchronous check of its already-held claim (including stop/shutdown).
-    func execute(approved review: Review?, checkClaim: CheckClaim,
+    func execute(approved review: Review?, interactive: Bool = true, checkClaim: CheckClaim,
                  onDispatch: () -> Void = {}, onOutput: ProvisioningOutputCallback? = nil) async throws -> Outcome {
         guard let review else { throw ManagedStoreError.stale }
         guard review.issuer === self else { throw ManagedStoreError.stale }
@@ -121,7 +122,7 @@ final class DependencyInstall {
         let tool = selection.manager.tool
         guard let target = review.scope.target.ancestry.last else { throw ManagedStoreError.stale }
         try checkClaim(review.projectID, review.scope)
-        let prepared = try await prepare(review, target)
+        var prepared = try await prepare(review, target)
         var dispatched = false
         defer { if !dispatched { try? prepared.prepared.removeLaunchDirectory() } }
         let invocation = prepared.prepared.invocation
@@ -133,6 +134,7 @@ final class DependencyInstall {
         guard try ExecutableStamp.capture(selection) == review.tools else { throw ManagedStoreError.stale }
         try checkClaim(review.projectID, review.scope)
         try Task.checkCancellation()
+        prepared.terminalInput = interactive ? review.terminalInput : nil
         dispatched = true
         onDispatch()
         let process = await dispatch(prepared, timeout, onOutput)

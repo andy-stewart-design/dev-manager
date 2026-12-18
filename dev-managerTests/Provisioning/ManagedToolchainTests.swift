@@ -203,47 +203,25 @@ struct ManagedToolchainTests {
             _ = try await reopened.runVerificationFixture(selection, registeredFolder: project, script: "dev:fixture", timeout: 3)
             let call = try #require(await fixture.calls.last)
             #expect(call.folder.path == project.path)
+            #expect(call.environment["PWD"] == project.path)
             let preflight = await fixture.calls.dropFirst(before).dropLast()
             #expect(preflight.allSatisfy { $0.folder.path == fixture.base.appendingPathComponent("private store/context").path })
             #expect(preflight.allSatisfy { $0.environment["MISE_OFFLINE"] == "1" })
-            #expect(Array(call.arguments.suffix(3)) == [pin == npm ? "run-script" : "run", "--", "dev:fixture"])
-            #expect(call.environment["PATH"]?.hasSuffix("/bin:/usr/bin:/bin") == true)
-            #expect(call.environment["npm_config_script_shell"]?.hasSuffix("/script-shell") == true)
+            #expect(preflight.allSatisfy { $0.environment["FIXTURE_TOKEN"] == nil })
+            #expect(call.environment["PATH"]?.hasSuffix("/bin:/fixture/tools:/usr/bin:/bin") == true)
+            #expect(call.environment["npm_config_script_shell"] == nil)
+            #expect(call.environment["HOME"] == "/fixture/home")
+            #expect(call.environment["FIXTURE_TOKEN"] == "fake-token")
+            #expect(call.environment["npm_config_userconfig"] == "/fixture/home/custom-npmrc")
+            #expect(call.environment["npm_config_offline"] == nil)
+            #expect(call.environment["MISE_OFFLINE"] == nil)
             if pin == npm {
                 #expect(call.executable == selection.nodeExecutable)
-                #expect(call.arguments.first == selection.managerEntry.path)
-                let user = try #require(call.environment["npm_config_userconfig"])
-                let global = try #require(call.environment["npm_config_globalconfig"])
-                #expect(user != global)
-                let probe = try #require(await fixture.calls.last {
-                    $0.folder.path != project.path && $0.arguments.first == selection.managerEntry.path && $0.arguments.last == "--version"
-                })
-                #expect(probe.environment["npm_config_userconfig"] == user)
-                #expect(probe.environment["npm_config_globalconfig"] == global)
-                for path in [user, global] {
-                    #expect(URL(fileURLWithPath: path).deletingLastPathComponent().path == probe.folder.path)
-                    #expect(try Data(contentsOf: URL(fileURLWithPath: path)).isEmpty)
-                }
+                #expect(call.arguments == [selection.managerEntry.path, "run", "--", "dev:fixture"])
             } else {
                 #expect(call.executable == selection.managerEntry)
-                if pin == pnpm11 {
-                    #expect(call.arguments == ["--pm-on-fail=ignore", "--config.config-dependencies=false", "run", "--", "dev:fixture"])
-                    #expect(call.environment["pnpm_config_offline"] == "true")
-                } else {
-                    let shell = try #require(call.environment["pnpm_config_script_shell"])
-                    let launch = URL(fileURLWithPath: shell).deletingLastPathComponent()
-                    #expect(call.environment["pnpm_config_cache_dir"] == launch.appendingPathComponent("cache").path)
-                    #expect(call.arguments == ["--pm-on-fail=ignore", "--runtime-on-fail=ignore", "--ignore-pnpmfile", "--offline",
-                                               "--config.verify-deps-before-run=false", "--config.shell-emulator=false",
-                                               "--store-dir=" + launch.appendingPathComponent("store").path, "run", "--", "dev:fixture"])
-                }
-                #expect(call.environment["pnpm_config_pm_on_fail"] == "ignore")
-                #expect(call.environment["pnpm_config_runtime_on_fail"] == "ignore")
-                #expect(call.environment["pnpm_config_ignore_pnpmfile"] == "true")
-                #expect(call.environment["pnpm_config_runtime"] == "false")
-                #expect(call.environment["pnpm_config_verify_deps_before_run"] == "false")
-                #expect(call.environment["pnpm_config_shell_emulator"] == "false")
-                #expect(call.environment["pnpm_config_script_shell"] == call.environment["npm_config_script_shell"])
+                #expect(call.arguments == ["--pm-on-fail=ignore", "run", "--", "dev:fixture"])
+                #expect(call.environment["pnpm_config_script_shell"] == nil)
             }
         }
         let calls = await fixture.calls.count
@@ -252,9 +230,14 @@ struct ManagedToolchainTests {
         await #expect(throws: Attention.self) { try await reopened.installAfterApproval(.init(pin: unknown, node: node)) }
         #expect(await fixture.calls.count == calls)
 
-        let last = try #require(await fixture.calls.last)
+        let last = try #require(await fixture.calls.last { $0.environment["npm_config_offline"] == "true" })
         let user = try #require(last.environment["npm_config_userconfig"])
         let global = try #require(last.environment["npm_config_globalconfig"])
+        #expect(user != global)
+        for path in [user, global] {
+            #expect(URL(fileURLWithPath: path).deletingLastPathComponent().path == last.folder.path)
+            #expect(try Data(contentsOf: URL(fileURLWithPath: path)).isEmpty)
+        }
         try FileManager.default.removeItem(atPath: user)
         try FileManager.default.createSymbolicLink(atPath: user, withDestinationPath: global)
         do {
@@ -293,26 +276,27 @@ struct ManagedToolchainTests {
             #expect(invocation.arguments == command.arguments)
             #expect(invocation.executable == command.executable)
             #expect(invocation.folder == folder)
-            #expect(env["npm_config_offline"] == "false")
+            #expect(env["npm_config_offline"] == nil)
+            #expect(env["MISE_OFFLINE"] == nil)
+            #expect(env["HOME"] == "/fixture/home")
+            #expect(env["FIXTURE_TOKEN"] == "fake-token")
+            #expect(env["npm_config_userconfig"] == "/fixture/home/custom-npmrc")
             let bin = try #require(install.prepared.launchDirectory).appendingPathComponent("bin/node")
             #expect(try FileManager.default.destinationOfSymbolicLink(atPath: bin.path) == selection.nodeExecutable.path)
             if selection.manager.tool == .npm {
                 #expect(command.arguments == [selection.managerEntry.path, "install"])
                 #expect(command.executable == selection.nodeExecutable)
             } else {
-                let expected = ["install", "--pm-on-fail=ignore", "--no-runtime", "--ignore-pnpmfile"]
-                #expect(command.arguments == expected + (selection.manager.version.hasPrefix("11.") ? ["--config.config-dependencies=false"] : []))
+                #expect(command.arguments == ["install", "--pm-on-fail=ignore", "--no-runtime"])
                 #expect(command.executable == selection.managerEntry)
-                #expect(env["pnpm_config_offline"] == "false")
-                #expect(env["pnpm_config_runtime_on_fail"] == "ignore")
-                #expect(env["pnpm_config_pm_on_fail"] == "ignore")
-                #expect(env["pnpm_config_script_shell"] == env["npm_config_script_shell"])
+                #expect(env["pnpm_config_offline"] == nil)
+                #expect(env["pnpm_config_script_shell"] == nil)
             }
             let probes = await fixture.calls.dropFirst(count)
             #expect(probes.allSatisfy { $0.folder != folder })
-            let wrappedProbe = try #require(probes.first { $0.environment["npm_config_script_shell"] != nil })
-            #expect(wrappedProbe.arguments.last == "--version")
-            #expect(wrappedProbe.environment["npm_config_offline"] == "true")
+            let managerProbes = probes.filter { $0.environment["npm_config_offline"] == "true" }
+            #expect(!managerProbes.isEmpty && managerProbes.allSatisfy { $0.arguments.last == "--version" })
+            #expect(probes.allSatisfy { $0.environment["FIXTURE_TOKEN"] == nil })
             #expect(probes.allSatisfy { $0.environment["MISE_OFFLINE"] == "1" })
         }
         let selected = try await store.preflight(node: node)
@@ -415,7 +399,10 @@ struct ManagedToolchainTests {
                                      return result
                                  }
                                  return await self.respond(invocation)
-                             }, boot: boot)
+                             }, boot: boot, projectEnvironment: {
+                                 ["HOME": "/fixture/home", "PATH": "/fixture/tools:/usr/bin:/bin",
+                                  "FIXTURE_TOKEN": "fake-token", "npm_config_userconfig": "/fixture/home/custom-npmrc"]
+                             })
         }
         private func record(_ call: StructuredInvocation) { calls.append(call) }
 

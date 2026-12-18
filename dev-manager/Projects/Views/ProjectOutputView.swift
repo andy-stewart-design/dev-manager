@@ -33,6 +33,7 @@ struct ProjectOutputSection: View {
     @ObservedObject var buffer: LogBuffer
     let position: ProjectOutputPositions.Position
     let state: RunState?
+    let terminalInput: ProvisioningTerminalInput?
 
     var body: some View {
         Section {
@@ -46,6 +47,10 @@ struct ProjectOutputSection: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: 280, alignment: .top)
+                if let terminalInput {
+                    InstallPromptInput(input: terminalInput)
+                        .id(ObjectIdentifier(terminalInput))
+                }
                 if let cleanupError = state?.cleanupError {
                     Label(cleanupError, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
@@ -65,6 +70,70 @@ struct ProjectOutputSection: View {
                 .accessibilityLabel("Clear output")
             }
         }
+    }
+}
+
+/// Input belongs to one install, never to the next operation in this view.
+private struct InstallPromptInput: View {
+    let input: ProvisioningTerminalInput
+    @State private var answer = ""
+    @State private var pending = Data()
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            HStack {
+                SecureField("Reply to an install prompt", text: $answer)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(submit)
+                Button("Send", action: submit)
+                    .help("Send your reply and press Return, or send an empty reply to accept the default.")
+                arrow("up", key: "A")
+                arrow("down", key: "B")
+                arrow("left", key: "D")
+                arrow("right", key: "C")
+                Button("Space") { send(" ") }
+                Button("EOF") { send("\u{04}") }
+                    .help("Send Control-D to the install process.")
+            }
+            .buttonStyle(.bordered)
+            .disabled(!pending.isEmpty)
+            if failed {
+                Text("Couldn’t send the full reply. Check Output before trying again.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .task(id: pending.isEmpty) {
+            guard !pending.isEmpty else { return }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !pending.isEmpty, !Task.isCancelled {
+                let count = input.send(pending)
+                pending = Data(pending.dropFirst(count))
+                if pending.isEmpty { return }
+                guard ContinuousClock.now < deadline else {
+                    failed = true
+                    pending = Data()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+        }
+    }
+
+    private func arrow(_ direction: String, key: String) -> some View {
+        Button { send("\u{1b}[" + key) } label: { Image(systemName: "arrow." + direction) }
+            .accessibilityLabel("Send " + direction + " arrow")
+    }
+
+    private func submit() {
+        send(answer + "\r")
+        answer = ""
+    }
+
+    private func send(_ reply: String) {
+        guard pending.isEmpty else { return }
+        failed = false
+        pending = Data(reply.utf8)
     }
 }
 

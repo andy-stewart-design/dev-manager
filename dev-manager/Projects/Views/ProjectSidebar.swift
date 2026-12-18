@@ -33,7 +33,7 @@ private struct ProjectRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            if project.guidedScript != nil {
+            if project.isGuided {
                 RunStatusLabel(phase: phase, colorOverride: .white)
                     .labelStyle(.iconOnly)
             } else {

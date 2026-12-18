@@ -182,7 +182,7 @@ struct ContentView: View {
 
     private var selectedReview: InstallReview? {
         guard let id = selectedProjectID,
-              store.projects.contains(where: { $0.id == id && $0.guidedScript != nil }),
+              store.projects.contains(where: { $0.id == id && $0.isGuided }),
               let state = workflow.states[id], state.phase == .approval,
               let approvalID = state.approvalID, let summary = state.summary else { return nil }
         return InstallReview(projectID: id, approvalID: approvalID, versions: summary.versions,
@@ -191,7 +191,7 @@ struct ContentView: View {
 
     private var selectedDependencyReview: DependencyReview? {
         guard let id = selectedProjectID,
-              store.projects.contains(where: { $0.id == id && $0.guidedScript != nil }),
+              store.projects.contains(where: { $0.id == id && $0.isGuided }),
               let state = workflow.dependencyStates[id], state.phase == .approval,
               let disclosure = state.disclosure else { return nil }
         return DependencyReview(projectID: id, disclosure: disclosure)
