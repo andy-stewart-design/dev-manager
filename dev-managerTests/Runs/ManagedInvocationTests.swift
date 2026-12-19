@@ -143,6 +143,11 @@ struct ManagedInvocationTests {
         let result = await invocation.run(timeout: 8, target: target)
         #expect(!result.succeeded && !result.cleanupUnconfirmed)
         #expect(result.stdout.isEmpty && result.stderr.contains("changed before launch"))
+        #expect(throws: WorkspaceLeaseError.changed) {
+            let unexpected = try ProcessLauncher.spawn(invocation, target: target)
+            _ = ProcessLauncher.stop(identity: .init(processID: unexpected.processID, processGroupID: unexpected.processGroupID,
+                                                      startTime: unexpected.startTime))
+        }
     }
 
     @Test func deadlineStopsAndReapsOwnedProcess() async throws {

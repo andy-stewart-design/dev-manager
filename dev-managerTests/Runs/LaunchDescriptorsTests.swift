@@ -31,6 +31,34 @@ struct LaunchDescriptorsTests {
         #expect(released == [STDERR_FILENO])
     }
 
+    @Test(arguments: [true, false])
+    func outputReadersTransferOnlyAfterSuccessfulHandoff(accepted: Bool) throws {
+        enum HandoffError: Error { case rejected }
+        var released: [Int32] = []
+        // Record releases without recycling numbers during the test.
+        let descriptors = LaunchDescriptors(pipeFailure: ProcessLauncherError.pipeFailed,
+                                            release: { released.append($0) })
+        var readers: Set<Int32> = []
+        var sources: Set<Int32> = []
+        defer { for fd in Set(released).union(readers).union(sources) { close(fd) } }
+
+        do {
+            try descriptors.withOutputPipes(nullFailure: ProcessLauncherError.pipeFailed) { pipes in
+                readers = [pipes.stdout.read, pipes.stderr.read]
+                sources = [pipes.stdin, pipes.stdout.write, pipes.stderr.write]
+                #expect(sources.union(readers).count == 5)
+                #expect(sources.union(readers).allSatisfy { $0 > STDERR_FILENO })
+                if !accepted { throw HandoffError.rejected }
+            }
+            #expect(accepted)
+        } catch HandoffError.rejected {
+            #expect(!accepted)
+        }
+        let closed = released.filter { $0 > STDERR_FILENO }
+        #expect(Set(closed) == (accepted ? sources : sources.union(readers)))
+        #expect(closed.count == Set(closed).count)
+    }
+
     @Test func failureLeavesSingleDescriptorOwnedByCaller() {
         var released: [Int32] = []
         let descriptors = LaunchDescriptors(pipeFailure: ProcessLauncherError.pipeFailed,
