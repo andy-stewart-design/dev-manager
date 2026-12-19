@@ -342,10 +342,15 @@ struct ManagedStoreOperationTests {
             .init(succeeded: true, stdout: release.version, stderr: "", terminationStatus: 0, timedOut: false)
         })
         let owner = Owner(mise: mise, tools: fixture.store())
-        let dependencies = ProvisioningModelDependencies(adminEligibility: { .notAdministrator }, inspect: {
-            .init(developerTools: .init(id: .developerTools, state: .missing("missing")), developerToolsExecutableURL: nil,
-                  homebrew: .init(id: .homebrew, state: .missing("missing")))
-        })
+        let dependencies = ProvisioningModelDependencies(
+            inspection: .init(
+                adminEligibility: { .notAdministrator },
+                all: {
+                    .init(developerTools: .init(id: .developerTools, state: .missing("missing")), developerToolsExecutableURL: nil,
+                          homebrew: .init(id: .homebrew, state: .missing("missing")))
+                }
+            )
+        )
         let model = ProvisioningModel(dependencies: dependencies, managedStore: owner)
         let section = ProjectToolsSection(store: try #require(model.managedStore))
         await model.refreshAdminEligibilityOnOpen()

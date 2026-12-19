@@ -12,30 +12,34 @@ struct ProvisioningGitHubCLITests {
         let installCalls = GitHubCLICallCounter()
         let homebrew = ProvisioningCheck(id: .homebrew, state: .ready("Homebrew"))
         let dependencies = ProvisioningModelDependencies(
-            adminEligibility: { .administrator },
-            inspect: {
-                ProvisioningInspection(
-                    developerTools: ProvisioningCheck(id: .developerTools, state: .ready("Apple")),
-                    developerToolsExecutableURL: nil,
-                    homebrew: homebrew,
-                    githubCLI: ProvisioningCheck(id: .githubCLI, state: .missing("gh is not installed"))
-                )
-            },
-            inspectTarget: { id in
-                let call = await targetCalls.next()
-                let state: ProvisioningCheck.State = call == 0 ? .missing("gh is not installed") : .ready("gh version 2.83.1")
-                let check = ProvisioningCheck(id: id, state: state)
-                return ProvisioningTargetedInspection(
-                    checks: [check],
-                    githubCLI: check,
-                    githubCLIContext: state.isReady ? ProvisioningGitHubCLIContext(executableURL: URL(fileURLWithPath: "/opt/homebrew/bin/gh"), version: "2.83.1") : nil
-                )
-            },
-            installGitHubCLI: {
-                _ = await installCalls.next()
-                return ProvisioningProcessResult(succeeded: true, stdout: "", stderr: "", terminationStatus: 0, timedOut: false)
-            },
-            recordInstallation: { _, _ in .failed("test recorder intentionally disabled") }
+            inspection: .init(
+                adminEligibility: { .administrator },
+                all: {
+                    ProvisioningInspection(
+                        developerTools: ProvisioningCheck(id: .developerTools, state: .ready("Apple")),
+                        developerToolsExecutableURL: nil,
+                        homebrew: homebrew,
+                        githubCLI: ProvisioningCheck(id: .githubCLI, state: .missing("gh is not installed"))
+                    )
+                },
+                target: { id in
+                    let call = await targetCalls.next()
+                    let state: ProvisioningCheck.State = call == 0 ? .missing("gh is not installed") : .ready("gh version 2.83.1")
+                    let check = ProvisioningCheck(id: id, state: state)
+                    return ProvisioningTargetedInspection(
+                        checks: [check],
+                        githubCLI: check,
+                        githubCLIContext: state.isReady ? ProvisioningGitHubCLIContext(executableURL: URL(fileURLWithPath: "/opt/homebrew/bin/gh"), version: "2.83.1") : nil
+                    )
+                }
+            ),
+            installers: .init(
+                installGitHubCLI: {
+                    _ = await installCalls.next()
+                    return ProvisioningProcessResult(succeeded: true, stdout: "", stderr: "", terminationStatus: 0, timedOut: false)
+                },
+                recordInstallation: { _, _ in .failed("test recorder intentionally disabled") }
+            )
         )
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()

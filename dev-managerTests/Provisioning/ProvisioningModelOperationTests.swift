@@ -11,8 +11,10 @@ struct ProvisioningModelOperationTests {
     func refreshAdminEligibilityOnReopen() async {
         let eligibility = AsyncGate<ProvisioningAdminEligibility>()
         let model = ProvisioningModel(dependencies: .init(
-            adminEligibility: { await eligibility.wait() },
-            inspect: { inspection() }
+            inspection: .init(
+                adminEligibility: { await eligibility.wait() },
+                all: { inspection() }
+            )
         ))
 
         let first = Task { await model.refreshAdminEligibilityOnOpen() }
@@ -39,9 +41,11 @@ struct ProvisioningModelOperationTests {
         let targetGate = AsyncGate<ProvisioningTargetedInspection>()
         let target = ProvisioningCheck.ID.homebrew
         let dependencies = ProvisioningModelDependencies(
-            adminEligibility: { .administrator },
-            inspect: { await fullGate.wait() },
-            inspectTarget: { _ in await targetGate.wait() }
+            inspection: .init(
+                adminEligibility: { .administrator },
+                all: { await fullGate.wait() },
+                target: { _ in await targetGate.wait() }
+            )
         )
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()
@@ -78,14 +82,18 @@ struct ProvisioningModelOperationTests {
         let installGate = AsyncGate<ProvisioningProcessResult>()
         let recorder = InstallationRecorderBox()
         let dependencies = ProvisioningModelDependencies(
-            adminEligibility: { .administrator },
-            inspect: { await fullGate.wait() },
-            inspectTarget: { _ in
-                // The test releases preflight and postflight separately.
-                await preflightGate.wait()
-            },
-            installGitHubCLI: { await installGate.wait() },
-            recordInstallation: { label, result in recorder.record(label, result) }
+            inspection: .init(
+                adminEligibility: { .administrator },
+                all: { await fullGate.wait() },
+                target: { _ in
+                    // The test releases preflight and postflight separately.
+                    await preflightGate.wait()
+                }
+            ),
+            installers: .init(
+                installGitHubCLI: { await installGate.wait() },
+                recordInstallation: { label, result in recorder.record(label, result) }
+            )
         )
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()
@@ -140,18 +148,22 @@ struct ProvisioningModelOperationTests {
         let calls = CallCounter()
         let installCalls = CallCounter()
         let dependencies = ProvisioningModelDependencies(
-            adminEligibility: { .administrator },
-            inspect: {
-                switch await calls.next() {
-                case 0: return await inspectionProbe.wait()
-                default: return await inspectionProbe.wait()
+            inspection: .init(
+                adminEligibility: { .administrator },
+                all: {
+                    switch await calls.next() {
+                    case 0: return await inspectionProbe.wait()
+                    default: return await inspectionProbe.wait()
+                    }
+                },
+                target: { _ in await targetProbe.wait() }
+            ),
+            installers: .init(
+                installGitHubCLI: {
+                    _ = await installCalls.next()
+                    return successfulProcess()
                 }
-            },
-            inspectTarget: { _ in await targetProbe.wait() },
-            installGitHubCLI: {
-                _ = await installCalls.next()
-                return successfulProcess()
-            }
+            )
         )
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()
@@ -197,9 +209,11 @@ struct ProvisioningModelOperationTests {
         let targetProbe = InspectionProbe<ProvisioningTargetedInspection>()
         let target = ProvisioningCheck.ID.githubCLI
         let dependencies = ProvisioningModelDependencies(
-            adminEligibility: { .administrator },
-            inspect: { await fullProbe.wait() },
-            inspectTarget: { _ in await targetProbe.wait() }
+            inspection: .init(
+                adminEligibility: { .administrator },
+                all: { await fullProbe.wait() },
+                target: { _ in await targetProbe.wait() }
+            )
         )
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()
@@ -239,14 +253,18 @@ struct ProvisioningModelOperationTests {
         let installCalls = CallCounter()
         let recorder = InstallationRecorderBox()
         let dependencies = ProvisioningModelDependencies(
-            adminEligibility: { .administrator },
-            inspect: { await fullGate.wait() },
-            inspectTarget: { _ in await preflightGate.wait() },
-            installGitHubCLI: {
-                _ = await installCalls.next()
-                return await installGate.wait()
-            },
-            recordInstallation: { label, result in recorder.record(label, result) }
+            inspection: .init(
+                adminEligibility: { .administrator },
+                all: { await fullGate.wait() },
+                target: { _ in await preflightGate.wait() }
+            ),
+            installers: .init(
+                installGitHubCLI: {
+                    _ = await installCalls.next()
+                    return await installGate.wait()
+                },
+                recordInstallation: { label, result in recorder.record(label, result) }
+            )
         )
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()
@@ -281,7 +299,9 @@ struct ProvisioningModelOperationTests {
     @Test("consent contributes to busy state and releasing it permits work")
     func consentBusyRelease() async {
         let gate = AsyncGate<ProvisioningInspection>()
-        let model = ProvisioningModel(dependencies: ProvisioningModelDependencies(inspect: { await gate.wait() }))
+        let model = ProvisioningModel(dependencies: ProvisioningModelDependencies(
+            inspection: .init(all: { await gate.wait() })
+        ))
         model.isShowingToolConsent = true
         #expect(model.isBusy)
         model.isShowingToolConsent = false
@@ -299,12 +319,16 @@ struct ProvisioningModelOperationTests {
         let targetGate = AsyncGate<ProvisioningTargetedInspection>()
         let callbackBox = CallbackBox()
         let dependencies = ProvisioningModelDependencies(
-            adminEligibility: { .administrator },
-            inspect: { await fullGate.wait() },
-            inspectTarget: { _ in await targetGate.wait() },
-            requestCommandLineTools: { completion in
-                Task { await callbackBox.set(completion) }
-            }
+            inspection: .init(
+                adminEligibility: { .administrator },
+                all: { await fullGate.wait() },
+                target: { _ in await targetGate.wait() }
+            ),
+            installers: .init(
+                requestCommandLineTools: { completion in
+                    Task { await callbackBox.set(completion) }
+                }
+            )
         )
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()
@@ -339,20 +363,58 @@ struct ProvisioningModelOperationTests {
         await newerInspection.value
     }
 
+    @Test("cancelled Homebrew download stays busy until it returns and cannot open Installer")
+    func cancelledHomebrewDownloadRetainsOwnership() async {
+        let download = AsyncGate<URL>()
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(
+                adminEligibility: { .administrator },
+                all: { inspection(homebrewState: .missing("Homebrew missing")) },
+                target: { id in .init(checks: [.init(id: id, state: .missing("still missing"))]) }
+            ),
+            installers: .init(
+                downloadHomebrew: { _ in await download.wait() },
+                openHomebrewPackage: { _ in Issue.record("Opened a cancelled download"); return false }
+            )
+        ))
+        await model.refreshAdminEligibilityOnOpen()
+        await model.checkAgain()
+        let task = Task { await model.installTool(.homebrew) }
+        await download.waitUntilStarted()
+        let owner = model.operationState
+        task.cancel()
+        await Task.yield()
+        await model.checkAgain()
+        #expect(model.operationState == owner)
+        #expect(model.isBusy && model.isDownloadingHomebrew)
+
+        await download.resolve(URL(fileURLWithPath: "/tmp/Homebrew.pkg"))
+        await task.value
+        #expect(!model.isBusy)
+        #expect(model.messagePresentation == nil)
+        let action = model.rowAction(for: .homebrew)
+        #expect(action.label == "Check installation")
+        #expect(action.reason?.contains("download was cancelled") == true)
+    }
+
     @Test("Homebrew handoff requires a fresh check before reporting Ready")
     func homebrewHandoffNeedsRecheck() async {
         let package = URL(fileURLWithPath: "/tmp/Homebrew.pkg")
         let inspections = CallCounter()
         let model = ProvisioningModel(dependencies: .init(
-            adminEligibility: { .administrator },
-            inspect: { inspection(homebrewState: .missing("Homebrew missing")) },
-            inspectTarget: { id in
-                #expect(id == .homebrew)
-                let state: ProvisioningCheck.State = await inspections.next() == 0 ? .missing("still missing") : .ready("Homebrew verified")
-                return .init(checks: [.init(id: id, state: state)])
-            },
-            downloadHomebrew: { onDownloadReady in await onDownloadReady(); return package },
-            openHomebrewPackage: { url in #expect(url == package); return true }
+            inspection: .init(
+                adminEligibility: { .administrator },
+                all: { inspection(homebrewState: .missing("Homebrew missing")) },
+                target: { id in
+                    #expect(id == .homebrew)
+                    let state: ProvisioningCheck.State = await inspections.next() == 0 ? .missing("still missing") : .ready("Homebrew verified")
+                    return .init(checks: [.init(id: id, state: state)])
+                }
+            ),
+            installers: .init(
+                downloadHomebrew: { onDownloadReady in await onDownloadReady(); return package },
+                openHomebrewPackage: { url in #expect(url == package); return true }
+            )
         ))
         await model.refreshAdminEligibilityOnOpen()
         await model.checkAgain()
@@ -374,13 +436,17 @@ struct ProvisioningModelOperationTests {
         let preflightProbe = InspectionProbe<ProvisioningTargetedInspection>()
         let installCalls = CallCounter()
         let dependencies = ProvisioningModelDependencies(
-            adminEligibility: { .administrator },
-            inspect: { await fullProbe.wait() },
-            inspectTarget: { _ in await preflightProbe.wait() },
-            installGitHubCLI: {
-                _ = await installCalls.next()
-                return successfulProcess()
-            }
+            inspection: .init(
+                adminEligibility: { .administrator },
+                all: { await fullProbe.wait() },
+                target: { _ in await preflightProbe.wait() }
+            ),
+            installers: .init(
+                installGitHubCLI: {
+                    _ = await installCalls.next()
+                    return successfulProcess()
+                }
+            )
         )
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()
@@ -409,14 +475,18 @@ struct ProvisioningModelOperationTests {
         let installStarted = AsyncSignal()
         let recorder = InstallationRecorderBox()
         let dependencies = ProvisioningModelDependencies(
-            adminEligibility: { .administrator },
-            inspect: { await fullProbe.wait() },
-            inspectTarget: { _ in await targetProbe.wait() },
-            installGitHubCLI: {
-                await installStarted.signal()
-                return successfulProcess()
-            },
-            recordInstallation: { label, result in recorder.record(label, result) }
+            inspection: .init(
+                adminEligibility: { .administrator },
+                all: { await fullProbe.wait() },
+                target: { _ in await targetProbe.wait() }
+            ),
+            installers: .init(
+                installGitHubCLI: {
+                    await installStarted.signal()
+                    return successfulProcess()
+                },
+                recordInstallation: { label, result in recorder.record(label, result) }
+            )
         )
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()
@@ -454,11 +524,15 @@ struct ProvisioningModelOperationTests {
         let installGate = AsyncGate<ProvisioningProcessResult>()
         let recorder = InstallationRecorderBox()
         let dependencies = ProvisioningModelDependencies(
-            adminEligibility: { .administrator },
-            inspect: { await fullGate.wait() },
-            inspectTarget: { _ in await targetGate.wait() },
-            installGitHubCLI: { await installGate.wait() },
-            recordInstallation: { label, result in recorder.record(label, result) }
+            inspection: .init(
+                adminEligibility: { .administrator },
+                all: { await fullGate.wait() },
+                target: { _ in await targetGate.wait() }
+            ),
+            installers: .init(
+                installGitHubCLI: { await installGate.wait() },
+                recordInstallation: { label, result in recorder.record(label, result) }
+            )
         )
         let model = ProvisioningModel(dependencies: dependencies)
         await model.refreshAdminEligibilityOnOpen()

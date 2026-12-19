@@ -47,14 +47,37 @@ struct GitHubAuthModelTests {
             githubCLIContext: cliReady ? .init(executableURL: URL(fileURLWithPath: "/tmp/gh"), version: "2.200.0") : nil)
     }
 
+    @Test("injecting only tool inspection does not activate live GitHub authentication")
+    func inspectionOnlyUsesInactiveAuth() async throws {
+        let fixture = fullInspection()
+        let model = ProvisioningModel(dependencies: .init(inspection: .init(all: { fixture })))
+        await model.checkAgain()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while (model.isCheckingGitHubAuth || model.isCheckingGitHubAuthSummary), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.githubCLIContext == fixture.githubCLIContext)
+        #expect(model.gitHubAuthStatus?.outcome == .unverified(reason: .unknownState))
+        #expect(model.gitHubAuthSummary == .unsupported)
+    }
+
     @Test("selected authentication is ready while summary is pending, and Homebrew refresh does not requery")
     func summaryIsIndependent() async {
         let gate = SummaryGate()
         let fixture = fullInspection()
         let selected = GitHubAuthStatus(host: "github.com", outcome: .authenticated(login: "alice", source: .stored), environmentCredential: nil)
-        let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, _ in selected }, inspectGitHubAuthSummary: { _ in await gate.wait() }, inspect: { fixture }, inspectTarget: { id in
-            ProvisioningTargetedInspection(checks: [.init(id: id, state: .ready("ready"))])
-        }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(
+                all: { fixture },
+                target: { id in
+                    ProvisioningTargetedInspection(checks: [.init(id: id, state: .ready("ready"))])
+                }
+            ),
+            gitHubAuth: .init(
+                status: { _, _ in selected },
+                summary: { _ in await gate.wait() }
+            )
+        ))
         await model.checkAgain()
         await gate.waitUntilStarted()
         #expect(model.gitHubAuthStatus == selected && !model.isCheckingGitHubAuth && !model.isBusy)
@@ -71,9 +94,18 @@ struct GitHubAuthModelTests {
     func missingContextClearsSummary() async {
         let gate = SummaryGate()
         let fixture = fullInspection()
-        let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, host in .init(host: host, outcome: .notSignedIn, environmentCredential: nil) }, inspectGitHubAuthSummary: { _ in await gate.wait() }, inspect: { fixture }, inspectTarget: { _ in
-            ProvisioningTargetedInspection(checks: [.init(id: .githubCLI, state: .missing("missing"))])
-        }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(
+                all: { fixture },
+                target: { _ in
+                    ProvisioningTargetedInspection(checks: [.init(id: .githubCLI, state: .missing("missing"))])
+                }
+            ),
+            gitHubAuth: .init(
+                status: { _, host in .init(host: host, outcome: .notSignedIn, environmentCredential: nil) },
+                summary: { _ in await gate.wait() }
+            )
+        ))
         await model.checkAgain()
         await gate.waitUntilStarted()
         await model.checkTool(.githubCLI)
@@ -86,9 +118,15 @@ struct GitHubAuthModelTests {
     func localInspectionIsIndependent() async {
         let gate = AuthGate()
         let fixture = fullInspection()
-        let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, _ in await gate.wait() }, inspect: { fixture }, inspectTarget: { id in
-            ProvisioningTargetedInspection(checks: [ProvisioningCheck(id: id, state: .ready("ready"))])
-        }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(
+                all: { fixture },
+                target: { id in
+                    ProvisioningTargetedInspection(checks: [ProvisioningCheck(id: id, state: .ready("ready"))])
+                }
+            ),
+            gitHubAuth: .init(status: { _, _ in await gate.wait() })
+        ))
         await model.checkAgain()
         await gate.waitUntilStarted()
         #expect(model.hasCompletedCheck && model.hasLoadedInitialInspection)
@@ -104,9 +142,15 @@ struct GitHubAuthModelTests {
     func missingContextClearsStatus() async {
         let gate = AuthGate()
         let fixture = fullInspection()
-        let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, _ in await gate.wait() }, inspect: { fixture }, inspectTarget: { _ in
-            ProvisioningTargetedInspection(checks: [.init(id: .githubCLI, state: .missing("missing"))])
-        }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(
+                all: { fixture },
+                target: { _ in
+                    ProvisioningTargetedInspection(checks: [.init(id: .githubCLI, state: .missing("missing"))])
+                }
+            ),
+            gitHubAuth: .init(status: { _, _ in await gate.wait() })
+        ))
         await model.checkAgain()
         await gate.waitUntilStarted()
         await model.checkTool(.githubCLI)
@@ -118,14 +162,22 @@ struct GitHubAuthModelTests {
     }
     @Test func manualRefreshRediscoversEvenWithoutReadyCLI() async {
         let fixture = fullInspection(ready: false)
-        let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, host in
-            .init(host: host, outcome: .notSignedIn, environmentCredential: nil)
-        }, inspect: { fixture }, inspectTarget: { id in
-            #expect(id == .githubCLI)
-            let check = ProvisioningCheck(id: id, state: .ready("Recovered gh"))
-            return .init(checks: [check], githubCLI: check,
-                         githubCLIContext: .init(executableURL: URL(fileURLWithPath: "/recovered/gh"), version: "2.200.0"))
-        }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(
+                all: { fixture },
+                target: { id in
+                    #expect(id == .githubCLI)
+                    let check = ProvisioningCheck(id: id, state: .ready("Recovered gh"))
+                    return .init(checks: [check], githubCLI: check,
+                                 githubCLIContext: .init(executableURL: URL(fileURLWithPath: "/recovered/gh"), version: "2.200.0"))
+                }
+            ),
+            gitHubAuth: .init(
+                status: { _, host in
+                    .init(host: host, outcome: .notSignedIn, environmentCredential: nil)
+                }
+            )
+        ))
         await model.checkAgain()
         #expect(model.canRefreshGitHubAuth)
         #expect(model.githubCLIContext == nil)
@@ -140,7 +192,10 @@ struct GitHubAuthModelTests {
         let second = AuthGate()
         let counter = AuthSequence(first: first, second: second)
         let fixture = fullInspection()
-        let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, _ in await counter.wait() }, inspect: { fixture }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(all: { fixture }),
+            gitHubAuth: .init(status: { _, _ in await counter.wait() })
+        ))
         await model.checkAgain()
         await first.waitUntilStarted()
         model.refreshGitHubAuthStatus()
@@ -160,11 +215,19 @@ struct GitHubAuthModelTests {
         let first = AuthGate(), second = AuthGate()
         let fixture = fullInspection()
         let contextB = ProvisioningGitHubCLIContext(executableURL: URL(fileURLWithPath: "/tmp/gh-b"), version: "2.103.0")
-        let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { context, _ in
-            await (context == contextB ? second : first).wait()
-        }, inspect: { fixture }, inspectTarget: { _ in
-            ProvisioningTargetedInspection(checks: [.init(id: .githubCLI, state: .ready("ready"))], githubCLI: .init(id: .githubCLI, state: .ready("ready")), githubCLIContext: contextB)
-        }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(
+                all: { fixture },
+                target: { _ in
+                    ProvisioningTargetedInspection(checks: [.init(id: .githubCLI, state: .ready("ready"))], githubCLI: .init(id: .githubCLI, state: .ready("ready")), githubCLIContext: contextB)
+                }
+            ),
+            gitHubAuth: .init(
+                status: { context, _ in
+                    await (context == contextB ? second : first).wait()
+                }
+            )
+        ))
         await model.checkAgain()
         await first.waitUntilStarted()
         await model.checkTool(.githubCLI)
@@ -186,12 +249,17 @@ struct GitHubAuthModelTests {
         let calls = InstallationCalls()
         let fixture = fullInspection()
         let result = ProvisioningProcessResult(succeeded: false, stdout: "", stderr: "", terminationStatus: 1, timedOut: false)
-        let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, _ in await gate.wait() }, inspect: { fixture },
-            requestCommandLineTools: { _ in calls.increment() },
-            downloadHomebrew: { _ in calls.increment(); return URL(fileURLWithPath: "/tmp/unused") },
-            openHomebrewPackage: { _ in calls.increment(); return false },
-            installGitHubCLI: { calls.increment(); return result },
-            recordInstallation: { _, _ in calls.increment(); return .failed("unexpected") }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(all: { fixture }),
+            installers: .init(
+                requestCommandLineTools: { _ in calls.increment() },
+                downloadHomebrew: { _ in calls.increment(); return URL(fileURLWithPath: "/tmp/unused") },
+                openHomebrewPackage: { _ in calls.increment(); return false },
+                installGitHubCLI: { calls.increment(); return result },
+                recordInstallation: { _, _ in calls.increment(); return .failed("unexpected") }
+            ),
+            gitHubAuth: .init(status: { _, _ in await gate.wait() })
+        ))
         await model.checkAgain()
         await gate.waitUntilStarted()
         await gate.resolve(.init(host: "github.com", outcome: outcome, environmentCredential: nil))
@@ -207,7 +275,10 @@ struct GitHubAuthModelTests {
     func outcomesAreIndependent(outcome: GitHubAuthStatus.Outcome) async {
         let gate = AuthGate()
         let fixture = fullInspection()
-        let model = ProvisioningModel(dependencies: .init(inspectGitHubAuth: { _, _ in await gate.wait() }, inspect: { fixture }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(all: { fixture }),
+            gitHubAuth: .init(status: { _, _ in await gate.wait() })
+        ))
         await model.checkAgain()
         await gate.waitUntilStarted()
         let brew = model.checks.first(where: { $0.id == .homebrew })?.state
