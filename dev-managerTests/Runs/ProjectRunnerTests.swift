@@ -270,6 +270,68 @@ func guidedWorkspaceRunsBlockAliasesAndPeersUntilCleanup() async throws {
     #expect(await runner.stopAll())
 }
 
+@Test("exit observation leaves the child and its status for cleanup")
+@MainActor
+func observationDoesNotReap() async throws {
+    let root = try makeRunnerTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let process = try spawnFixture(makeProject(in: root, scriptBody: "exit 23"))
+    let owned = identity(of: process)
+    do {
+        try await ProcessLauncher.waitForExitObservation(processID: process.processID)
+    } catch {
+        _ = ProcessLauncher.stop(identity: owned)
+        throw error
+    }
+    var info = siginfo_t()
+    #expect(waitid(P_PID, id_t(process.processID), &info, WEXITED | WNOHANG | WNOWAIT) == 0)
+    #expect(info.si_pid == process.processID)
+    #expect(ProcessLauncher.stop(identity: owned).exit?.exitCode == 23)
+    await #expect(throws: ProcessLauncherError.self) {
+        try await ProcessLauncher.waitForExitObservation(processID: process.processID)
+    }
+}
+
+@Test("cancelling observation neither stops nor reaps the running child")
+@MainActor
+func cancelExitObservation() async throws {
+    let root = try makeRunnerTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let process = try spawnFixture(makeProject(in: root, scriptBody: "exec /bin/sleep 5"))
+    let owned = identity(of: process)
+    defer { _ = ProcessLauncher.stop(identity: owned) }
+
+    let observer = Task { try await ProcessLauncher.waitForExitObservation(processID: process.processID) }
+    await Task.yield()
+    observer.cancel()
+    await #expect(throws: CancellationError.self) { try await observer.value }
+    // Inspect the leader itself, not the group membership excluding it.
+    var info = siginfo_t()
+    #expect(waitid(P_PID, id_t(process.processID), &info, WEXITED | WNOHANG | WNOWAIT) == 0)
+    #expect(info.si_pid == 0)
+}
+
+@Test("stopAll joins cleanup for several active observers")
+@MainActor
+func stopMultipleLiveRuns() async throws {
+    let root = try makeRunnerTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let runner = makeRunner(journal: RunJournal(url: root.appendingPathComponent("runs.json")))
+    await runner.recoverStaleRuns()
+    let projects = try (0..<4).map { _ in
+        try makeProject(in: root, scriptBody: "echo ready > ready; exec /bin/sleep 15")
+    }
+    for project in projects {
+        #expect(runner.start(try verifiedRunFixture(project)) != nil)
+    }
+    for project in projects {
+        try await waitForFile(project.folderURL.appendingPathComponent("ready"))
+    }
+    #expect(runner.activeProjectIDs.count == projects.count)
+    #expect(await runner.stopAll())
+    #expect(runner.activeProjectIDs.isEmpty)
+}
+
 @Test("stop owns ordinary children without touching a separate run")
 @MainActor
 func stopOwnsChildrenAndIsolatesRuns() async throws {

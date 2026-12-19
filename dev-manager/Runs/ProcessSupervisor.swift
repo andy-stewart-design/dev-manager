@@ -45,6 +45,7 @@ final class ProcessSupervisor {
         var readers: [OutputReader] = []
         var outputInbox: OutputInbox?
         var launchTask: Task<Void, Never>?
+        var exitObserver: Task<Void, Never>?
         var cleanupTask: Task<StopResult, Never>?
         var stopRequested = false
 
@@ -202,12 +203,14 @@ final class ProcessSupervisor {
         run.readers = [stdoutReader, stderrReader]
         publish(run)
 
-        Task.detached(priority: .utility) { [weak self] in
-            switch ProcessLauncher.waitForExitObservation(processID: process.processID) {
-            case .success:
-                await self?.launcherExited(projectID: project.id, runID: runID, error: nil)
-            case let .failure(error):
-                await self?.launcherExited(projectID: project.id, runID: runID, error: error)
+        run.exitObserver = Task(priority: .utility) { [weak self] in
+            do {
+                try await ProcessLauncher.waitForExitObservation(processID: identity.processID)
+                self?.launcherExited(projectID: project.id, runID: runID, error: nil)
+            } catch is CancellationError {
+                // Explicit Stop took over observation and cleanup.
+            } catch {
+                self?.launcherExited(projectID: project.id, runID: runID, error: error)
             }
         }
 
@@ -243,8 +246,7 @@ final class ProcessSupervisor {
         publish(run)
     }
 
-    /// Starts/join one cleanup operation per owned run. The blocking OS calls are
-    /// explicitly detached; the main actor only coordinates state and completion.
+    /// Start or join one cleanup operation per owned run.
     func stopAll() async -> Bool {
         let runs = Array(activeRuns.values)
         for run in runs { requestStop(run, forQuit: true) }
@@ -286,10 +288,16 @@ final class ProcessSupervisor {
         if let task = run.cleanupTask { return task }
         guard let identity = run.identity else { return nil }
         let (projectID, runID) = (run.projectID, run.runID)
+        run.exitObserver?.cancel()
+        run.exitObserver = nil
         let task = Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .userInitiated) {
-                ProcessLauncher.stop(identity: identity)
-            }.value
+            // Signal escalation and reaping can block. Don't occupy a Swift
+            // concurrency worker, and always join cleanup even if Quit is cancelled.
+            let result = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(returning: ProcessLauncher.stop(identity: identity))
+                }
+            }
             self?.apply(stopResult: result, projectID: projectID, runID: runID)
             return result
         }
@@ -317,10 +325,10 @@ final class ProcessSupervisor {
 
     private func launcherExited(projectID: UUID, runID: UUID, error: Error?) {
         guard let run = activeRuns[projectID], run.runID == runID else { return }
+        // Stop may already have taken ownership while this callback was queued.
+        guard run.exitObserver != nil else { return }
+        run.exitObserver = nil
         run.siteDiscovery?.cancel()
-        // The cleanup result is authoritative, including if its reap wins the
-        // race with this exit observer or a failed attempt needs a retry.
-        guard !run.cleanupCompleted, run.cleanupError == nil else { return }
         if let error {
             run.phase = .failed
             run.message = "The launcher exit could not be observed safely: \(error.localizedDescription)"

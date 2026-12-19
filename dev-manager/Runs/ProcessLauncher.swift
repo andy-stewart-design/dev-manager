@@ -46,29 +46,28 @@ enum ProcessLauncherError: LocalizedError, Sendable {
 }
 
 enum ProcessLauncher {
-    private nonisolated static let minimumDescriptor = Int32(3)
-
     nonisolated static func spawn(_ invocation: StructuredInvocation,
                                   target: WorkspaceScope.Directory.Identity? = nil) throws -> SpawnedProcess {
         guard invocation.isValid else { throw ProcessLauncherError.spawnFailed("invalid structured invocation") }
         let folder = invocation.folder
         let executable = invocation.executable
         var transferReaders = false
-        let stdout = try makePipe()
+        let descriptors = LaunchDescriptors(pipeFailure: ProcessLauncherError.pipeFailed)
+        let stdout = try descriptors.makePipe()
         defer { close(stdout.write); if !transferReaders { close(stdout.read) } }
-        let stderr = try makePipe()
+        let stderr = try descriptors.makePipe()
         defer { close(stderr.write); if !transferReaders { close(stderr.read) } }
-        let openedStdin = open("/dev/null", O_RDONLY | O_CLOEXEC)
-        guard openedStdin >= 0 else { throw ProcessLauncherError.pipeFailed("/dev/null: \(String(cString: strerror(errno)))") }
-        let stdin = try normalizeDescriptor(openedStdin)
+        var stdin = open("/dev/null", O_RDONLY | O_CLOEXEC)
+        guard stdin >= 0 else { throw ProcessLauncherError.pipeFailed("/dev/null: \(String(cString: strerror(errno)))") }
         defer { close(stdin) }
+        try descriptors.protect(&stdin)
 
         var folderFD: Int32 = -1
         defer { if folderFD >= 0 { close(folderFD) } }
         if let target {
-            let openedFolder = open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-            guard openedFolder >= 0 else { throw WorkspaceLeaseError.changed }
-            folderFD = try normalizeDescriptor(openedFolder)
+            folderFD = open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard folderFD >= 0 else { throw WorkspaceLeaseError.changed }
+            try descriptors.protect(&folderFD)
             var info = stat()
             guard fstat(folderFD, &info) == 0,
                   info.st_dev == target.device, info.st_ino == target.inode else { throw WorkspaceLeaseError.changed }
@@ -162,16 +161,12 @@ enum ProcessLauncher {
         )
     }
 
-    nonisolated static func waitForExitObservation(processID: Int32) -> Result<Void, Error> {
-        var info = siginfo_t()
-        while true {
-            let result = waitid(P_PID, id_t(processID), &info, WEXITED | WNOHANG | WNOWAIT)
-            if result == 0, info.si_pid != 0 { return .success(()) }
-            if result < 0 {
-                if errno == EINTR { continue }
-                return .failure(ProcessLauncherError.ownershipObservationFailed("waitid failed: \(String(cString: strerror(errno)))"))
-            }
-            usleep(50_000)
+    // Only cleanup may reap the leader. Suspend between nonblocking checks so
+    // long-lived dev servers don't tie up Swift concurrency workers.
+    @concurrent
+    nonisolated static func waitForExitObservation(processID: Int32) async throws {
+        while try !observedExit(processID: processID) {
+            try await Task.sleep(for: .milliseconds(50))
         }
     }
 
@@ -197,36 +192,6 @@ enum ProcessLauncher {
         hasNonZombieMembers(groupID: groupID, leaderID: groupID)
     }
 
-    private nonisolated static func makePipe() throws -> (read: Int32, write: Int32) {
-        var fds = [Int32](repeating: -1, count: 2)
-        guard pipe(&fds) == 0 else {
-            throw ProcessLauncherError.pipeFailed(String(cString: strerror(errno)))
-        }
-        var normalizedRead: Int32 = -1
-        var normalizedWrite: Int32 = -1
-        do {
-            normalizedRead = try normalizeDescriptor(fds[0])
-            normalizedWrite = try normalizeDescriptor(fds[1])
-            return (normalizedRead, normalizedWrite)
-        } catch {
-            if fds[0] >= 0 { close(fds[0]) }
-            if fds[1] >= 0 { close(fds[1]) }
-            if normalizedRead >= 0 && normalizedRead != fds[0] { close(normalizedRead) }
-            if normalizedWrite >= 0 && normalizedWrite != fds[1] && normalizedWrite != normalizedRead { close(normalizedWrite) }
-            throw error
-        }
-    }
-
-    private nonisolated static func normalizeDescriptor(_ fd: Int32) throws -> Int32 {
-        if fd >= minimumDescriptor { return fd }
-        let replacement = fcntl(fd, F_DUPFD_CLOEXEC, minimumDescriptor)
-        close(fd)
-        guard replacement >= 0 else {
-            throw ProcessLauncherError.pipeFailed("could not protect file descriptor: \(String(cString: strerror(errno)))")
-        }
-        return replacement
-    }
-
     private nonisolated static func terminateAndReapCreatedChild(_ processID: Int32) -> Bool {
         _ = kill(processID, SIGKILL)
         var status: Int32 = 0
@@ -238,12 +203,17 @@ enum ProcessLauncher {
     }
 
     private nonisolated static func hasObservedExit(processID: Int32) -> Bool {
-        var info = siginfo_t()
+        (try? observedExit(processID: processID)) == true
+    }
+
+    private nonisolated static func observedExit(processID: Int32) throws -> Bool {
         while true {
+            var info = siginfo_t()
             let result = waitid(P_PID, id_t(processID), &info, WEXITED | WNOHANG | WNOWAIT)
             if result == 0 { return info.si_pid != 0 }
-            if errno == EINTR { continue }
-            return false
+            let code = errno
+            if code == EINTR { continue }
+            throw ProcessLauncherError.ownershipObservationFailed("waitid failed: \(String(cString: strerror(code)))")
         }
     }
 
@@ -305,11 +275,11 @@ enum ProcessLauncher {
     }
 
     private nonisolated static func waitUntilGone(groupID: Int32, leaderID: Int32, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = ContinuousClock.now + .seconds(timeout)
         repeat {
             if !hasNonZombieMembers(groupID: groupID, leaderID: leaderID) { return true }
             usleep(50_000)
-        } while Date() < deadline
+        } while ContinuousClock.now < deadline
         return !hasNonZombieMembers(groupID: groupID, leaderID: leaderID)
     }
 }

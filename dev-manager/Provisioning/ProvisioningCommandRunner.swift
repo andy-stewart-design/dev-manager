@@ -392,26 +392,28 @@ nonisolated enum ProvisioningCommandRunner {
         target: WorkspaceScope.Directory.Identity?,
         terminal: Bool
     ) throws -> ProvisioningSpawn {
+        let launchFDs = LaunchDescriptors(pipeFailure: ProvisioningProcessError.pipeFailed)
         var descriptors: [Int32] = []
         defer { descriptors.forEach { close($0) } }
         let stdin: Int32, stdout: Int32, stderr: Int32
         let stdoutRead: Int32, stderrRead: Int32?
         if terminal {
-            let (master, slave) = try makeTerminal()
+            let (master, slave) = try makeTerminal(launchFDs)
             descriptors += [master, slave]
             (stdin, stdout, stderr) = (slave, slave, slave)
             (stdoutRead, stderrRead) = (master, nil)
         } else {
-            let stdoutPipe = try makePipe()
+            let stdoutPipe = try launchFDs.makePipe()
             descriptors += [stdoutPipe.read, stdoutPipe.write]
-            let stderrPipe = try makePipe()
+            let stderrPipe = try launchFDs.makePipe()
             descriptors += [stderrPipe.read, stderrPipe.write]
-            let null = open("/dev/null", O_RDONLY | O_CLOEXEC)
+            var null = open("/dev/null", O_RDONLY | O_CLOEXEC)
             guard null >= 0 else {
                 throw ProvisioningProcessError.spawnFailed("/dev/null: \(String(cString: strerror(errno)))")
             }
-            do { stdin = try normalizeDescriptor(null) }
+            do { try launchFDs.protect(&null) }
             catch { close(null); throw error }
+            stdin = null
             descriptors.append(stdin)
             (stdout, stderr) = (stdoutPipe.write, stderrPipe.write)
             (stdoutRead, stderrRead) = (stdoutPipe.read, stderrPipe.read)
@@ -455,10 +457,9 @@ nonisolated enum ProvisioningCommandRunner {
         defer { if folderFD >= 0 { close(folderFD) } }
         if let target {
             guard let workingDirectory else { throw WorkspaceLeaseError.changed }
-            let opened = open(workingDirectory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-            guard opened >= 0 else { throw WorkspaceLeaseError.changed }
-            do { folderFD = try normalizeDescriptor(opened) }
-            catch { close(opened); throw error }
+            folderFD = open(workingDirectory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard folderFD >= 0 else { throw WorkspaceLeaseError.changed }
+            try launchFDs.protect(&folderFD)
             var info = stat()
             guard fstat(folderFD, &info) == 0, info.st_dev == target.device, info.st_ino == target.inode else {
                 throw WorkspaceLeaseError.changed
@@ -493,15 +494,14 @@ nonisolated enum ProvisioningCommandRunner {
         return ProvisioningSpawn(processID: processID, stdout: stdoutRead, stderr: stderrRead)
     }
 
-    private nonisolated static func makeTerminal() throws -> (Int32, Int32) {
+    private nonisolated static func makeTerminal(_ launchFDs: LaunchDescriptors) throws -> (Int32, Int32) {
         var master: Int32 = -1, slave: Int32 = -1
         var size = winsize(ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0)
         guard openpty(&master, &slave, nil, nil, &size) == 0 else {
             throw ProvisioningProcessError.spawnFailed("could not open terminal: \(String(cString: strerror(errno)))")
         }
+        (master, slave) = try launchFDs.takePair(master, slave)
         do {
-            master = try normalizeDescriptor(master)
-            slave = try normalizeDescriptor(slave)
             var settings = termios()
             guard fcntl(master, F_SETFD, FD_CLOEXEC) == 0,
                   fcntl(slave, F_SETFD, FD_CLOEXEC) == 0,
@@ -519,32 +519,6 @@ nonisolated enum ProvisioningCommandRunner {
             close(master); close(slave)
             throw error
         }
-    }
-
-    private nonisolated static func makePipe() throws -> (read: Int32, write: Int32) {
-        var fds = [Int32](repeating: -1, count: 2)
-        guard pipe(&fds) == 0 else {
-            throw ProvisioningProcessError.pipeFailed(String(cString: strerror(errno)))
-        }
-        do {
-            fds[0] = try normalizeDescriptor(fds[0])
-            fds[1] = try normalizeDescriptor(fds[1])
-            return (fds[0], fds[1])
-        } catch {
-            if fds[0] >= 0 { close(fds[0]) }
-            if fds[1] >= 0 { close(fds[1]) }
-            throw error
-        }
-    }
-
-    private nonisolated static func normalizeDescriptor(_ descriptor: Int32) throws -> Int32 {
-        guard descriptor < 3 else { return descriptor }
-        let replacement = fcntl(descriptor, F_DUPFD_CLOEXEC, 3)
-        guard replacement >= 0 else {
-            throw ProvisioningProcessError.pipeFailed("could not protect file descriptor: \(String(cString: strerror(errno)))")
-        }
-        close(descriptor)
-        return replacement
     }
 
     private nonisolated static func setNonBlocking(_ descriptor: Int32) -> Bool {
