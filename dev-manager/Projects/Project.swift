@@ -27,7 +27,8 @@ struct Project: Identifiable, Codable, Equatable, Sendable {
         return lastComponent.isEmpty ? folderPath : lastComponent
     }
 
-    var validationError: ProjectValidationError? {
+    @concurrent
+    func folderError() async -> ProjectValidationError? {
         do {
             try Self.validate(folderURL: folderURL)
             return nil
@@ -38,7 +39,7 @@ struct Project: Identifiable, Codable, Equatable, Sendable {
         }
     }
 
-    static func validate(folderURL: URL) throws {
+    nonisolated static func validate(folderURL: URL) throws {
         guard folderURL.isFileURL, !folderURL.path.contains("\0") else {
             throw ProjectValidationError.directoryUnavailable(folderURL.path)
         }

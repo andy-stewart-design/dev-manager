@@ -32,11 +32,10 @@ final class ProjectStore: ObservableObject {
     }
 
     /// Register the optional Start script and both tool choices in a single write, before setup.
-    func addProject(folderURL: URL, guidedScript: String?, selection: GuidedVersions) throws -> Project {
+    func addProject(inspection: ProjectInspection, guidedScript: String?, selection: GuidedVersions) throws -> Project {
         guard !isReadOnly else { throw ProjectStoreError.readOnly }
-        try Project.validate(folderURL: folderURL)
-        let folder = folderURL.standardizedFileURL
-        let metadata = ProjectMetadataReader.inspect(folder)
+        let metadata = inspection.metadata
+        let folder = metadata.registeredFolder
         guard metadata.recognized, guidedScript.map(metadata.scripts.contains) ?? true else {
             throw ProjectStoreError.invalidFormat
         }

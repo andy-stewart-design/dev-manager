@@ -17,6 +17,24 @@ func verifiedRunFixture(_ project: Project, node: URL = URL(fileURLWithPath: "/b
 @MainActor
 @Suite(.serialized)
 struct GuidedRunTests {
+    @Test func startReservesThenRechecksScriptBeforeToolPreparation() async throws {
+        let (folder, project) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let runner = ProjectRunner(journal: RunJournal(url: folder.appendingPathComponent("runs.json")), prepareGuided: { _ in
+            Issue.record("Stale script reached tool preparation")
+            throw ManagedStoreError.stale
+        })
+        await runner.recoverStaleRuns()
+        let verified = try verifiedRunFixture(project)
+        _ = try #require(runner.start(verified))
+        #expect(!runner.canRemove(projectID: project.id))
+        try Data(#"{"scripts":{"dev":"echo replaced"}}"#.utf8).write(to: folder.appendingPathComponent("package.json"))
+        try await until { runner.activeProjectIDs.isEmpty }
+        #expect(runner.state(for: project.id)?.phase == .failed)
+        #expect(runner.output.buffer(for: project.id).isEmpty)
+        #expect(runner.canRemove(projectID: project.id))
+    }
+
     @Test func streamsLiteralInvocationFromRegisteredFolderAndQuits() async throws {
         let (folder, project) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }

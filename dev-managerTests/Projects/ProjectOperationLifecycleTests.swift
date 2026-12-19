@@ -84,7 +84,7 @@ struct ProjectOperationLifecycleTests {
         let draft = try await h.workflow.previewSettings(projectID: project.id)
         #expect(draft.scripts == ["serve"])
         #expect(h.projects.currentProjectForLaunch(project.id) == project)
-        try h.workflow.saveSettings(draft, script: "serve")
+        try await h.workflow.saveSettings(draft, script: "serve")
         h.workflow.refresh(projectID: project.id)
         _ = try await h.untilReady(project.id)
         #expect(h.workflow.canStart(projectID: project.id))
@@ -331,6 +331,7 @@ struct ProjectOperationLifecycleTests {
         let stale = try await review(project, in: h)
         try Data().write(to: project.folderURL.appendingPathComponent(".npmrc"))
         h.workflow.confirmDependencyInstall(projectID: project.id, approvalID: stale.id)
+        try await until { if case .notStarted = h.workflow.dependencyStates[project.id] { true } else { false } }
         _ = try await h.untilReady(project.id)
         #expect(launches.count == 1)
         #expect(reopen().lastDependencyInstall(projectID: project.id) == record)
@@ -468,6 +469,11 @@ struct ProjectOperationLifecycleTests {
         try Data(#"{"scripts":{"dev":"touch marker"},"workspaces":["apps/**"]}"#.utf8)
             .write(to: project.folderURL.appendingPathComponent("package.json"))
         h.workflow.confirmDependencyInstall(projectID: project.id, approvalID: stale.id)
+        // The one-shot approval reserves the workspace before yielding for the
+        // fingerprint scan. Stale inputs must clear it without dispatching.
+        #expect(entries(in: h.journal)?.count == 1)
+        try await until { if case .notStarted = h.workflow.dependencyStates[project.id] { true } else { false } }
+        #expect(launches == 0)
         #expect(entries(in: h.journal)?.isEmpty == true)
         _ = try await h.untilReady(project.id)
         let current = try await review(project, in: h)

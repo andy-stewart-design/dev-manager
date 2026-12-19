@@ -134,7 +134,7 @@ final class DependencyInstallCoordinator: ObservableObject {
         do {
             try Task.checkCancellation()
             let result = try await backend.execute(approved: review, checkClaim: { projectID, scope in
-                try self.workspaces.check(projectID: projectID, scope: scope, owner: owner)
+                try await self.workspaces.check(projectID: projectID, scope: scope, owner: owner)
             }, onDispatch: {
                 dispatched = true
                 buffer.begin("[INSTALL] \(review.command.outputCommand)", operationID: owner)

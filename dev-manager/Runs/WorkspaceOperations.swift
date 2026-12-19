@@ -75,12 +75,13 @@ final class WorkspaceOperations: ObservableObject {
         }
     }
 
-    func check(projectID: UUID, scope: WorkspaceScope, owner: UUID) throws {
+    func check(projectID: UUID, scope: WorkspaceScope, owner: UUID) async throws {
+        try await leases.check(scope, owner: owner)
+        try Task.checkCancellation()
         guard permitsWork(projectID), let claim = active[projectID], claim.owner == owner else {
             throw WorkspaceLeaseError.conflict
         }
         guard claim.scope == scope else { throw WorkspaceLeaseError.changed }
-        try leases.check(scope, owner: owner)
     }
 
     private func release(_ id: UUID, owner: UUID) {

@@ -11,7 +11,7 @@ struct ProjectDetailView: View {
     let reviewGitInitialization: (GitRepositoryReview) -> Void
 
     private var canRun: Bool {
-        workflow.canStart(projectID: project.id) && project.validationError == nil
+        workflow.canStart(projectID: project.id)
     }
 
     private var toolsVerified: Bool { workflow.states[project.id]?.readyProject != nil }

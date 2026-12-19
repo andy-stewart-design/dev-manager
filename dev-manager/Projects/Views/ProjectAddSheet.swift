@@ -8,6 +8,7 @@ struct ProjectAddSheet: View {
     let onAdd: (Project) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var draft: ProjectWorkflow.Draft?
+    @State private var saving = false
     @State private var script: String?
     @State private var errorMessage: String?
 
@@ -32,11 +33,14 @@ struct ProjectAddSheet: View {
             Spacer()
             Button(errorMessage == nil && folderError == nil ? "Cancel" : "Close") { dismiss() }
                 .keyboardShortcut(.cancelAction)
-            Button("Add & Set Up", action: save)
+            Button("Add & Set Up") { saving = true }
                 .keyboardShortcut(.defaultAction)
                 .disabled(!canAdd)
         }
         .frame(width: 560, height: 490)
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
+        .task(id: saving) { if saving { await save() } }
         .task {
             guard let folder, draft == nil, errorMessage == nil else { return }
             do {
@@ -50,13 +54,14 @@ struct ProjectAddSheet: View {
         }
     }
 
-    private func save() {
+    private func save() async {
+        defer { saving = false }
         guard canAdd, let draft else { return }
         do {
-            let project = try workflow.save(draft, guidedScript: script)
+            let project = try await workflow.save(draft, guidedScript: script)
             onAdd(project)
         } catch {
-            errorMessage = error.localizedDescription
+            if !Task.isCancelled { errorMessage = error.localizedDescription }
         }
     }
 }

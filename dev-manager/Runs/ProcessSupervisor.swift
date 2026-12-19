@@ -82,7 +82,7 @@ final class ProcessSupervisor {
         let scope = snapshot.inspection.scope
         let executables: [ExecutableStamp]
         do {
-            try revalidate(snapshot)
+            try checkRegistration(project)
             executables = try ExecutableStamp.capture(verified.pairing)
             try workspaces.claimRun(projectID: project.id, scope: scope, owner: runID)
         } catch {
@@ -95,19 +95,21 @@ final class ProcessSupervisor {
         activeRuns[project.id] = run
         publish(run)
 
-        let prepareGuided = self.prepareGuided
         run.launchTask = Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
             var prepared: PreparedScript?
             do {
                 try Task.checkCancellation()
                 guard let prepareGuided else {
                     throw ProjectMetadata.Diagnostic(level: .attention, message: "The app-managed tool store is unavailable. No installation was attempted.")
                 }
+                try await revalidate(snapshot, runID: runID)
                 let invocation = try await prepareGuided(verified)
                 prepared = invocation // Retain ownership of the launch directory if commit fails.
-                try self?.commitLaunch(verified, executables: executables, runID: runID, prepared: invocation)
+                try await revalidate(snapshot, runID: runID)
+                try commitLaunch(verified, executables: executables, runID: runID, prepared: invocation)
             } catch {
-                self?.launchCompleted(process: nil, prepared: prepared, project: project, runID: runID, error: error)
+                launchCompleted(process: nil, prepared: prepared, project: project, runID: runID, error: error)
                 if !Task.isCancelled, !(error is CancellationError),
                    error is ManagedToolchain.Attention || error is ManagedStoreError || (error as? WorkspaceLeaseError) == .changed {
                     onInvalidated()
@@ -128,8 +130,6 @@ final class ProcessSupervisor {
         guard let run = activeRuns[project.id], run.runID == runID, !run.stopRequested else {
             throw CancellationError()
         }
-        try revalidate(snapshot)
-        try workspaces.check(projectID: project.id, scope: scope, owner: runID)
         guard prepared.invocation.folder.path == project.folderURL.path,
               let target = scope.target.ancestry.last else { throw WorkspaceLeaseError.changed }
         guard try ExecutableStamp.capture(verified.pairing) == executables else { throw ManagedStoreError.stale }
@@ -139,10 +139,15 @@ final class ProcessSupervisor {
         launchCompleted(process: process, prepared: prepared, project: project, runID: runID, error: nil)
     }
 
-    private func revalidate(_ snapshot: ProjectSnapshot) throws {
-        let project = snapshot.project
-        let current: Project? = if let currentProject { currentProject(project.id) } else { project }
-        try snapshot.validateStart(current: current)
+    private func revalidate(_ snapshot: ProjectSnapshot, runID: UUID) async throws {
+        try await workspaces.check(projectID: snapshot.project.id, scope: snapshot.inspection.scope, owner: runID)
+        try await snapshot.checkStart()
+        try Task.checkCancellation()
+        try checkRegistration(snapshot.project)
+    }
+
+    private func checkRegistration(_ project: Project) throws {
+        if let currentProject, currentProject(project.id) != project { throw ManagedStoreError.stale }
     }
 
     private func launchCompleted(process: SpawnedProcess?, prepared: PreparedScript?, project: Project, runID: UUID, error: Error?) {

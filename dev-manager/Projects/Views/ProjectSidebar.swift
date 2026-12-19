@@ -30,6 +30,8 @@ struct ProjectSidebar: View {
 private struct ProjectRow: View {
     let project: Project
     let phase: RunPhase?
+    @State private var validationError: ProjectValidationError?
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         HStack(spacing: 8) {
@@ -50,7 +52,7 @@ private struct ProjectRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
-            if let validationError = project.validationError {
+            if let validationError {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption2)
                     .foregroundStyle(.orange)
@@ -59,5 +61,9 @@ private struct ProjectRow: View {
             }
         }
         .padding(.vertical, 2)
+        .task(id: scenePhase) {
+            let error = await project.folderError()
+            if !Task.isCancelled { validationError = error }
+        }
     }
 }

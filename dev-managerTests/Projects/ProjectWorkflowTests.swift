@@ -22,8 +22,8 @@ struct ProjectWorkflowTests {
         #expect(h.projects.projects.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: h.projects.settingsURL.path))
         #expect(await h.fixture.calls.isEmpty)
-        #expect(throws: ManagedStoreError.stale) { try h.workflow.save(draft, guidedScript: "start") }
-        let project = try h.workflow.save(draft, guidedScript: "dev")
+        await #expect(throws: ManagedStoreError.stale) { try await h.workflow.save(draft, guidedScript: "start") }
+        let project = try await h.workflow.save(draft, guidedScript: "dev")
         #expect(ProjectStore(settingsURL: h.projects.settingsURL).projects == [project])
         #expect(project.guidedScript == "dev")
         #expect(project.guidedVersions == draft.selection)
@@ -41,7 +41,7 @@ struct ProjectWorkflowTests {
         let draft = try await h.workflow.previewAdd(folder: folder)
         #expect(draft.canRegister)
         #expect(draft.suggestedScript == nil)
-        let project = try h.workflow.save(draft, guidedScript: nil)
+        let project = try await h.workflow.save(draft, guidedScript: nil)
         #expect(project.isGuided)
         #expect(project.guidedScript == nil)
         #expect(await h.installs().isEmpty)
@@ -68,10 +68,10 @@ struct ProjectWorkflowTests {
 
         try Data(#"{"scripts":{"dev":"false"}}"#.utf8).write(to: manifest)
         let withScript = try await h.workflow.previewSettings(projectID: project.id)
-        try h.workflow.saveSettings(withScript, script: "dev")
+        try await h.workflow.saveSettings(withScript, script: "dev")
         #expect(h.projects.currentProjectForLaunch(project.id)?.guidedScript == "dev")
         let withoutScript = try await h.workflow.previewSettings(projectID: project.id)
-        try h.workflow.saveSettings(withoutScript, script: nil)
+        try await h.workflow.saveSettings(withoutScript, script: nil)
         #expect(h.projects.currentProjectForLaunch(project.id)?.guidedScript == nil)
     }
 
@@ -90,7 +90,7 @@ struct ProjectWorkflowTests {
         try Data(#"{"scripts":{"dev":"false","start":"false"}}"#.utf8)
             .write(to: initial.folderURL.appendingPathComponent("package.json"))
         let settings = try await h.workflow.previewSettings(projectID: initial.id)
-        try h.workflow.saveSettings(settings, script: "start")
+        try await h.workflow.saveSettings(settings, script: "start")
         #expect(h.projects.currentProjectForLaunch(initial.id)?.guidedScript == "start")
         guard case .unchecked = h.workflow.states[initial.id] else { Issue.record("Expected .unchecked"); return }
         #expect(await h.fixture.calls.isEmpty)
@@ -165,7 +165,7 @@ struct ProjectWorkflowTests {
         let draft = try await h.workflow.previewAdd(folder: folder)
         let workspace = try #require(draft.inspection.metadata.repository?.folder)
         #expect(URL(fileURLWithPath: workspace).resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().path)
-        let project = try h.workflow.save(draft, guidedScript: "dev")
+        let project = try await h.workflow.save(draft, guidedScript: "dev")
         h.workflow.refresh(projectID: project.id)
         _ = try await h.until(project.id) { if case .missing = $0 { true } else { false } }
 
@@ -201,10 +201,10 @@ struct ProjectWorkflowTests {
         let folder = try h.folder("unsupported", extra: #","packageManager":"yarn@4.0.0""#)
         var draft = try await h.workflow.previewAdd(folder: folder)
         #expect(draft.selection == nil)
-        #expect(throws: ManagedStoreError.stale) { try h.workflow.save(draft, guidedScript: "dev") }
+        await #expect(throws: ManagedStoreError.stale) { try await h.workflow.save(draft, guidedScript: "dev") }
         draft.managerTool = .npm
         draft.managerVersion = "bundled"
-        let project = try h.workflow.save(draft, guidedScript: "dev")
+        let project = try await h.workflow.save(draft, guidedScript: "dev")
         #expect(project.guidedVersions?.manager == .bundledNpm)
     }
 
@@ -220,10 +220,10 @@ struct ProjectWorkflowTests {
         #expect(!draft.scripts.contains("dev"))
         if !draft.inspection.metadata.recognized {
             #expect(!draft.canRegister)
-            #expect(throws: ManagedStoreError.stale) { try h.workflow.save(draft, guidedScript: nil) }
+            await #expect(throws: ManagedStoreError.stale) { try await h.workflow.save(draft, guidedScript: nil) }
             #expect(throws: ProjectStoreError.invalidFormat) { try h.projects.addProject(folderURL: folder, guidedScript: nil, selection: testVersions()) }
         }
-        #expect(throws: ManagedStoreError.stale) { try h.workflow.save(draft, guidedScript: "dev") }
+        await #expect(throws: ManagedStoreError.stale) { try await h.workflow.save(draft, guidedScript: "dev") }
         #expect(throws: ProjectStoreError.invalidFormat) { try h.projects.addProject(folderURL: folder, guidedScript: "dev", selection: testVersions()) }
         #expect(h.projects.projects.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: h.projects.settingsURL.path))
@@ -257,7 +257,7 @@ struct ProjectWorkflowTests {
         try workflow.removeProject(old)
         #expect(try Data(contentsOf: manifestURL) == manifest)
         let draft = try await workflow.previewAdd(folder: folder)
-        let project = try workflow.save(draft, guidedScript: "dev")
+        let project = try await workflow.save(draft, guidedScript: "dev")
         #expect(project.id != id && project.folderPath == folder.standardizedFileURL.path)
         guard case .unchecked = workflow.states[project.id] else { Issue.record("Expected .unchecked"); return }
         #expect(await h.fixture.calls.isEmpty)
@@ -270,10 +270,10 @@ struct ProjectWorkflowTests {
         let stale = try await h.workflow.previewAdd(folder: folder)
         try FileManager.default.moveItem(at: folder, to: h.fixture.base.appendingPathComponent("original"))
         _ = try h.folder("target")
-        #expect(throws: ManagedStoreError.stale) { try h.workflow.save(stale, guidedScript: "dev") }
+        await #expect(throws: ManagedStoreError.stale) { try await h.workflow.save(stale, guidedScript: "dev") }
         #expect(h.projects.projects.isEmpty)
         let current = try await h.workflow.previewAdd(folder: folder)
-        let project = try h.workflow.save(current, guidedScript: "dev")
+        let project = try await h.workflow.save(current, guidedScript: "dev")
         h.workflow.requestSetup(projectID: project.id)
         _ = try await h.until(project.id) { if case .developmentSetup = $0 { true } else { false } }
         #expect(await h.fixture.calls.isEmpty)
@@ -317,7 +317,7 @@ struct ProjectWorkflowTests {
         let folder = try h.folder("pnpm", selector: "24", extra: ",\"engines\":{\"pnpm\":\"^11\"}")
         try Data().write(to: folder.appendingPathComponent("pnpm-lock.yaml"))
         let draft = try await h.workflow.previewAdd(folder: folder)
-        let project = try h.workflow.save(draft, guidedScript: "dev")
+        let project = try await h.workflow.save(draft, guidedScript: "dev")
         h.workflow.refresh(projectID: project.id)
         _ = try await h.until(project.id) { if case .deferred = $0 { true } else { false } }
         #expect(await h.fixture.cliCalls.isEmpty)
@@ -339,7 +339,7 @@ struct ProjectWorkflowTests {
         defer { h.fixture.remove() }
         await h.fixture.setLatest("24.10.0")
         let folder = try h.folder("lts", selector: nil)
-        let project = try h.workflow.save(await h.workflow.previewAdd(folder: folder), guidedScript: "dev")
+        let project = try await h.workflow.save(await h.workflow.previewAdd(folder: folder), guidedScript: "dev")
         #expect(h.workflow.start(projectID: project.id) == nil)
         #expect(h.runner.state(for: project.id) == nil)
         #expect(await h.fixture.calls.isEmpty)
@@ -362,7 +362,7 @@ struct ProjectWorkflowTests {
         draft.nodeVersion = "24.2.0"
         draft.managerTool = .npm
         draft.managerVersion = "11.9.0"
-        let project = try h.workflow.save(draft, guidedScript: "dev")
+        let project = try await h.workflow.save(draft, guidedScript: "dev")
         #expect(project.guidedVersions?.manager == .exact(npm))
         let reopened = ProjectStore(settingsURL: h.projects.settingsURL)
         #expect(reopened.projects == [project])
@@ -371,8 +371,8 @@ struct ProjectWorkflowTests {
         #expect(settings.selection == project.guidedVersions)
         #expect(settings.suggestions.node?.value == "26")
         settings.managerVersion = "bundled"
-        try h.workflow.saveSettings(settings, script: "dev")
-        #expect(throws: ManagedStoreError.stale) { try h.workflow.saveSettings(settings, script: "dev") }
+        try await h.workflow.saveSettings(settings, script: "dev")
+        await #expect(throws: ManagedStoreError.stale) { try await h.workflow.saveSettings(settings, script: "dev") }
         #expect(await h.fixture.calls.isEmpty)
         let approval = try await h.review(project)
         h.workflow.confirmSetup(projectID: project.id, approvalID: approval)
@@ -391,7 +391,7 @@ struct ProjectWorkflowTests {
         let draft = try await h.workflow.previewAdd(folder: folder)
         #expect(draft.inventory.installedVersions(for: .node) == [node])
         #expect(draft.selection?.nodeChoice == .lts)
-        let project = try h.workflow.save(draft, guidedScript: "dev")
+        let project = try await h.workflow.save(draft, guidedScript: "dev")
         let declined = try await h.review(project)
         #expect(h.workflow.states[project.id]?.summary?.missing.isEmpty == true)
         h.workflow.declineSetup(projectID: project.id, approvalID: declined)
@@ -414,8 +414,38 @@ struct ProjectWorkflowTests {
         #expect(h.projects.currentProjectForLaunch(project.id) == project)
         var draft = try await h.workflow.previewSettings(projectID: project.id)
         draft.nodeVersion = node.version
-        try h.workflow.saveSettings(draft, script: "dev")
+        try await h.workflow.saveSettings(draft, script: "dev")
         #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions?.node == node)
+        #expect(await h.installs().isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func setupOwnsConfirmationScanUntilCancellationOrExternalEditSettles(cancel: Bool) async throws {
+        let h = try await Harness()
+        defer { h.fixture.remove() }
+        let project = try await h.add("pending-confirmation", selector: nil)
+        let approval = try await h.review(project)
+        h.workflow.confirmSetup(projectID: project.id, approvalID: approval)
+        #expect(h.workflow.ownedProjectIDs.contains(project.id))
+        #expect(!h.workflow.canChangeProject(projectID: project.id))
+        #expect(h.projects.currentProjectForLaunch(project.id) == project)
+
+        // Do this on the same main-actor turn, before the confirmation task can commit.
+        if cancel {
+            h.workflow.beginTermination()
+            #expect(h.workflow.ownedProjectIDs.contains(project.id))
+            #expect(await h.workflow.cancelAndWait())
+            guard case .cancelled = h.workflow.states[project.id] else {
+                Issue.record("Cancelled confirmation published a result"); return
+            }
+        } else {
+            let external = Data("external edit".utf8)
+            try external.write(to: h.projects.settingsURL)
+            _ = try await h.until(project.id) { if case .attention = $0 { true } else { false } }
+            #expect(try Data(contentsOf: h.projects.settingsURL) == external)
+        }
+        #expect(!h.workflow.ownedProjectIDs.contains(project.id))
+        #expect(h.projects.projects == [project])
         #expect(await h.installs().isEmpty)
     }
 
@@ -558,7 +588,7 @@ struct ProjectWorkflowTests {
         var settings = try await h.workflow.previewSettings(projectID: project.id)
         settings.nodeVersion = "22.24.0"
         settings.managerVersion = "bundled"
-        try h.workflow.saveSettings(settings, script: "dev")
+        try await h.workflow.saveSettings(settings, script: "dev")
         let corrected = try await h.review(project)
         #expect(corrected != approval)
         #expect(h.workflow.states[project.id]?.summary?.missing.map(\.name) == ["node@22.24.0"])
@@ -665,7 +695,7 @@ struct ProjectWorkflowTests {
         var draft = try await h.workflow.previewAdd(folder: folder)
         draft.nodeVersion = node.version
         draft.managerVersion = "11.3.0"
-        let project = try h.workflow.save(draft, guidedScript: "dev")
+        let project = try await h.workflow.save(draft, guidedScript: "dev")
         h.workflow.refresh(projectID: project.id)
         let shown = try await h.untilReady(project.id)
         let pairing = shown.pairing
@@ -742,7 +772,7 @@ struct ProjectWorkflowTests {
 
         func add(_ name: String, selector: String? = "24.2.0", extra: String = "") async throws -> Project {
             let draft = try await workflow.previewAdd(folder: folder(name, selector: selector, extra: extra))
-            return try workflow.save(draft, guidedScript: "dev")
+            return try await workflow.save(draft, guidedScript: "dev")
         }
 
         func review(_ project: Project) async throws -> UUID {

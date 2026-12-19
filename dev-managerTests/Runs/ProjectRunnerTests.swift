@@ -25,7 +25,7 @@ func dependencyClaimSurvivesSameBootAndOnlyVerifiedRebootRetiresIt() async throw
         let runner = ProjectRunner(journal: journal)
         await runner.recoverStaleRuns()
         try runner.workspaces.claimDependencyInstall(projectID: project.id, scope: scope, owner: owner)
-        try runner.workspaces.check(projectID: project.id, scope: scope, owner: owner)
+        try await runner.workspaces.check(projectID: project.id, scope: scope, owner: owner)
         runner.workspaces.releaseSetup(projectID: project.id, owner: owner)
         #expect(!runner.workspaces.finishDependencyInstall(projectID: project.id, owner: UUID(), cleanupConfirmed: true))
         #expect(!runner.canRemove(projectID: project.id))
