@@ -58,53 +58,10 @@ final class ProjectWorkflow: ObservableObject {
         }
     }
 
-    struct Summary {
-        let versions: GuidedVersions
-        let observations: [Tools.Pin: Tools.Observation]
-        /// A current offline effective-version check, never merely cached resolution readiness.
-        let verified: VerifiedProject?
-        var pairing: Tools.Selection? { verified?.pairing }
-        var missing: Set<Tools.Pin> { Set(observations.filter { $0.value == .missing }.keys) }
-    }
-
-    enum Phase: Equatable {
-        case unchecked, inspecting, discovering, developmentSetup, deferred, approval, missing, ready
-        case waiting, working, reinspecting, attention(String), failed(String), cancelled, unresolved(String)
-    }
-
-    struct State {
-        let phase: Phase
-        let summary: Summary?
-        /// UI must echo the ID of the review it actually displayed, not confirm the latest review implicitly.
-        let approvalID: UUID?
-        var readyProject: VerifiedProject? { phase == .ready ? summary?.verified : nil }
-    }
-
-    struct DependencyDisclosure {
-        let id: UUID
-        let command: Tools.DependencyInstallCommand
-        let folder: URL
-        let scope: WorkspaceScope
-    }
-
-    enum DependencyPhase: Equatable {
-        case reviewing, approval, pending, working, cancelling
-        case succeeded(String), failed(String), cancelled, unresolved(String)
-    }
-
-    struct DependencyState {
-        let phase: DependencyPhase
-        let disclosure: DependencyDisclosure?
-        /// The confirmed scope while owned or after dispatch.
-        let scope: WorkspaceScope?
-        var terminalInput: ProvisioningTerminalInput? = nil
-    }
-
     @Published private(set) var dependencyStates: [UUID: DependencyState] = [:]
     private let dependencyInstall: DependencyInstall?
     private var dependencyHistory: DependencyInstallHistory
     private var dependencyReviews: [UUID: DependencyInstall.Review] = [:]
-
 
     private final class Verification { var pairing: Tools.Selection? }
 
@@ -211,7 +168,7 @@ final class ProjectWorkflow: ObservableObject {
         unopenedGuidedProjects.remove(project.id)
         reviews[project.id] = nil
         resetDependencyState(project.id)
-        publishCleared(project.id)
+        states[project.id] = nil
     }
 
     private func checkProjectEdit(_ id: UUID) throws {
@@ -229,7 +186,7 @@ final class ProjectWorkflow: ObservableObject {
         guard !Task.isCancelled, !stopping, projects.currentProjectForLaunch(id)?.isGuided == true,
               unopenedGuidedProjects.remove(id) != nil,
               tasks[id] == nil, jobs[id] == nil, reviews[id] == nil, dependencyStates[id] == nil,
-              !workspaces.hasDependencyOwnership(projectID: id), states[id]?.phase == .unchecked else { return }
+              !workspaces.hasDependencyOwnership(projectID: id), case .unchecked = states[id] else { return }
         refresh(projectID: id)
         await tasks[id]?.value
     }
@@ -242,7 +199,7 @@ final class ProjectWorkflow: ObservableObject {
     }
 
     private func seed(_ id: UUID, _ selection: GuidedVersions) {
-        publish(id, .unchecked, Summary(versions: selection, observations: [:], verified: nil))
+        states[id] = .unchecked(Summary(versions: selection, observations: [:]))
     }
 
     func warmInstalledVersions() {
@@ -288,7 +245,7 @@ final class ProjectWorkflow: ObservableObject {
             jobs[projectID] = Job(id: id, lease: lease, review: review)
             storeChanged(store.states)
         } catch {
-            publish(projectID, .attention(error.localizedDescription))
+            states[projectID] = .attention(error.localizedDescription)
         }
     }
 
@@ -331,20 +288,20 @@ final class ProjectWorkflow: ObservableObject {
                 let disclosure = DependencyDisclosure(id: UUID(), command: review.command, folder: review.folder,
                                                       scope: review.scope)
                 dependencyReviews[id] = review
-                dependencyStates[id] = .init(phase: .approval, disclosure: disclosure, scope: nil)
+                dependencyStates[id] = .approval(disclosure)
             } catch {
                 let cancelled = Task.isCancelled || error is CancellationError
-                dependencyStates[id] = .init(phase: cancelled ? .cancelled : .failed(error.localizedDescription),
-                                             disclosure: nil, scope: nil)
+                dependencyStates[id] = cancelled ? .cancelledBeforeStart : .notStarted(error.localizedDescription)
                 refreshAfter = !cancelled
             }
         }
-        dependencyStates[id] = .init(phase: .reviewing, disclosure: nil, scope: nil)
+        dependencyStates[id] = .reviewing
     }
 
     func declineDependencyInstall(projectID id: UUID, approvalID: UUID) {
-        guard dependencyStates[id]?.disclosure?.id == approvalID, dependencyReviews.removeValue(forKey: id) != nil else { return }
-        dependencyStates[id] = .init(phase: .cancelled, disclosure: nil, scope: nil)
+        guard case .approval(let disclosure) = dependencyStates[id], disclosure.id == approvalID,
+              dependencyReviews.removeValue(forKey: id) != nil else { return }
+        dependencyStates[id] = .cancelledBeforeStart
     }
 
     /// Own the mutation through completion, even if the presenting view goes away.
@@ -399,14 +356,14 @@ final class ProjectWorkflow: ObservableObject {
     /// The displayed token is single-use. Acquire durable ownership before yielding.
     func confirmDependencyInstall(projectID id: UUID, approvalID: UUID) {
         guard !stopping, tasks[id] == nil, jobs[id] == nil, let backend = dependencyInstall,
-              let disclosure = dependencyStates[id]?.disclosure, disclosure.id == approvalID,
+              case .approval(let disclosure) = dependencyStates[id], disclosure.id == approvalID,
               let review = dependencyReviews.removeValue(forKey: id) else { return }
         let owner = UUID()
         do {
             try backend.validateApproval(review)
             try workspaces.claimDependencyInstall(projectID: id, scope: review.scope, owner: owner)
         } catch {
-            dependencyStates[id] = .init(phase: .failed(error.localizedDescription), disclosure: disclosure, scope: nil)
+            dependencyStates[id] = .notStarted(error.localizedDescription)
             if (error as? ManagedStoreError) == .stale { refresh(projectID: id) }
             return
         }
@@ -425,12 +382,8 @@ final class ProjectWorkflow: ObservableObject {
             output.publish()
         }
         tasks[id] = Task {
-            var phase: DependencyPhase
-            var cleanupConfirmed = true
-            var unresolvedDetail: String?
+            var state: DependencyState
             var dispatched = false
-            var completedResult: DependencyInstallHistory.Record.Result?
-            let noRollback = " Changes may remain; nothing was rolled back."
             do {
                 try Task.checkCancellation()
                 let result = try await backend.execute(approved: review, checkClaim: { projectID, scope in
@@ -438,48 +391,47 @@ final class ProjectWorkflow: ObservableObject {
                 }, onDispatch: {
                     dispatched = true
                     output.begin("[INSTALL] \(disclosure.command.outputCommand)", operationID: owner)
-                    dependencyStates[id] = .init(phase: .working, disclosure: disclosure, scope: review.scope,
-                                                 terminalInput: review.terminalInput)
+                    dependencyStates[id] = .installing(review.terminalInput)
                 }, onOutput: { stream, data in
                     inbox.enqueue(stream: stream == .stdout ? .stdout : .stderr, data: data, eof: false)
                 })
-                cleanupConfirmed = !result.requiresRetainedClaim
-                if !cleanupConfirmed { unresolvedDetail = result.message }
-                if result.process.didStart {
-                    completedResult = result.cancelled ? .cancelled : result.succeeded ? .succeeded : .failed
-                }
-                if result.cancelled { phase = .cancelled }
-                else { phase = result.succeeded ? .succeeded(result.message) : .failed(result.message + noRollback) }
+                state = .finished(result)
             } catch {
-                cleanupConfirmed = (error as? ManagedStoreError) != .cleanupUnconfirmed
-                if !cleanupConfirmed { unresolvedDetail = error.localizedDescription }
-                phase = Task.isCancelled || error is CancellationError ? .cancelled : .failed(error.localizedDescription)
+                if (error as? ManagedStoreError) == .cleanupUnconfirmed {
+                    state = .unresolved(error.localizedDescription, scope: review.scope)
+                } else if Task.isCancelled || error is CancellationError {
+                    state = .cancelledBeforeStart
+                } else {
+                    state = .notStarted(error.localizedDescription)
+                }
             }
-            // Complete the display before releasing the lease to another operation.
+            // Finish displaying output before releasing the lease. Dispatch alone
+            // doesn't establish that the command started or belongs in history.
             if dispatched { inbox.finish() }
-            let cleared = workspaces.finishDependencyInstall(projectID: id, owner: owner, cleanupConfirmed: cleanupConfirmed)
-            if cleared, let completedResult { dependencyHistory.record(completedResult, for: id) }
-            if !cleared {
-                let message = unresolvedDetail ?? "Dependency installation ownership could not be cleared from the operation journal."
-                phase = .unresolved(message + (dispatched ? noRollback : ""))
+            let cleared = workspaces.finishDependencyInstall(projectID: id, owner: owner,
+                                                              cleanupConfirmed: !state.requiresRetainedClaim)
+            if cleared {
+                if let result = state.completedResult { dependencyHistory.record(result, for: id) }
+            } else if !state.requiresRetainedClaim {
+                state = .unresolved("Dependency installation ownership could not be cleared from the operation journal.",
+                                    scope: review.scope)
             }
-            // Nothing about this result establishes current tools or dependencies.
-            publish(id, .unchecked)
+            states[id] = .unchecked(nil)
             tasks[id] = nil
-            dependencyStates[id] = .init(phase: phase, disclosure: disclosure, scope: dispatched || !cleared ? review.scope : nil)
+            dependencyStates[id] = state
             if cleared { inspectProject(id, setupRequested: false) }
         }
-        dependencyStates[id] = .init(phase: .pending, disclosure: disclosure, scope: review.scope)
+        dependencyStates[id] = .preparing
     }
 
     func cancelDependencyInstall(projectID id: UUID) {
         guard let state = dependencyStates[id] else { return }
-        switch state.phase {
-        case .approval:
-            if let token = state.disclosure?.id { declineDependencyInstall(projectID: id, approvalID: token) }
-        case .reviewing, .pending, .working:
+        switch state {
+        case .approval(let disclosure):
+            declineDependencyInstall(projectID: id, approvalID: disclosure.id)
+        case .reviewing, .preparing, .installing:
             tasks[id]?.cancel()
-            dependencyStates[id] = .init(phase: .cancelling, disclosure: state.disclosure, scope: state.scope)
+            dependencyStates[id] = .cancelling
         default: break
         }
     }
@@ -495,18 +447,14 @@ final class ProjectWorkflow: ObservableObject {
         dependencyStates[id] = nil
     }
 
-    private func publishCleared(_ id: UUID) {
-        states[id] = nil
-    }
-
     /// Dismissing a sheet must not affect a replacement review or an approved install.
     func declineSetup(projectID: UUID, approvalID: UUID) {
         guard let review = reviews[projectID], review.id == approvalID else { return }
         reviews[projectID] = nil
         let saved = review.binding.project.guidedVersions.map {
-            Summary(versions: $0, observations: [:], verified: nil)
+            Summary(versions: $0, observations: [:])
         }
-        publish(projectID, .cancelled, saved)
+        states[projectID] = .cancelled(saved)
     }
 
     func cancel(projectID: UUID) {
@@ -518,8 +466,8 @@ final class ProjectWorkflow: ObservableObject {
         }
         if let task = tasks[projectID] {
             task.cancel()
-        } else if jobs[projectID] == nil, states[projectID]?.phase == .approval {
-            publish(projectID, .cancelled, states[projectID]?.summary)
+        } else if case .approval(_, let summary) = states[projectID] {
+            states[projectID] = .cancelled(summary)
         }
     }
 
@@ -557,43 +505,41 @@ final class ProjectWorkflow: ObservableObject {
         try expected.validate(current: projects.currentProjectForLaunch(expected.project.id))
     }
 
-    private func publish(_ id: UUID, _ phase: Phase, _ summary: Summary? = nil, approvalID: UUID? = nil) {
-        states[id] = State(phase: phase, summary: summary, approvalID: approvalID)
-    }
-
     private func inspectProject(_ id: UUID, setupRequested: Bool) {
         guard !stopping, tasks[id] == nil, jobs[id] == nil,
               projects.projects.contains(where: { $0.id == id && $0.isGuided }) else { return }
         if setupRequested, reviews[id] != nil || dependencyReviews[id] != nil || workspaces.hasDependencyOwnership(projectID: id) { return }
-        if let token = dependencyStates[id]?.disclosure?.id { declineDependencyInstall(projectID: id, approvalID: token) }
+        if case .approval(let disclosure) = dependencyStates[id] {
+            declineDependencyInstall(projectID: id, approvalID: disclosure.id)
+        }
         reviews[id] = nil
         tasks[id] = Task {
             defer { tasks[id] = nil }
             do {
                 let initial = try binding(id)
                 guard let saved = initial.project.guidedVersions else { throw ManagedStoreError.stale }
-                let advisory = Summary(versions: saved, observations: [:], verified: nil)
+                let advisory = Summary(versions: saved, observations: [:])
                 let pending = saved.node == nil || saved.manager == nil
                 if pending && !setupRequested {
-                    publish(id, .deferred, advisory)
+                    states[id] = .deferred(advisory)
                     return
                 }
                 guard let store else {
-                    publish(id, .attention(storeIssue ?? "The private tool store is unavailable."), advisory)
+                    states[id] = .attention(storeIssue ?? "The private tool store is unavailable.", advisory)
                     return
                 }
-                publish(id, .inspecting, advisory)
+                states[id] = .inspecting(advisory)
                 switch try await store.inspectProjectProvider() {
                 case .ready: break
                 case .missing, .needsRepair:
                     try validate(initial)
                     try Task.checkCancellation()
-                    publish(id, .developmentSetup, advisory)
+                    states[id] = .developmentSetup(advisory)
                     return
                 case .failed(let detail): throw ProjectWorkflowError.attention(detail)
                 case .unresolved(let detail):
                     try validate(initial)
-                    publish(id, .unresolved(detail), advisory)
+                    states[id] = .unresolved(detail, advisory)
                     return
                 case .downloading, .verifying, .cancelled:
                     throw ProjectWorkflowError.attention("Check the private provider in Development Setup, then retry.")
@@ -602,12 +548,12 @@ final class ProjectWorkflow: ObservableObject {
                 try Task.checkCancellation()
                 var versions = saved
                 if pending {
-                    publish(id, .discovering, advisory)
+                    states[id] = .discovering(advisory)
                     versions = try await store.withProjectInspection { try await $0.resolveForSetup(saved) }
                     try Task.checkCancellation()
                     try validate(initial)
                 }
-                let proposed = Summary(versions: versions, observations: [:], verified: nil)
+                let proposed = Summary(versions: versions, observations: [:])
                 guard let node = versions.node, let manager = versions.manager else { throw ManagedStoreError.invalid }
                 let inputs = Store.Inputs(target: id.uuidString, revision: UUID().uuidString,
                                           requests: requests(node, manager))
@@ -624,12 +570,12 @@ final class ProjectWorkflow: ObservableObject {
                     approval = nil
                     observations = try await store.withProjectInspection { try await $0.review(inputs.requests) }
                 }
-                let observed = Summary(versions: versions, observations: observations, verified: nil)
+                let observed = Summary(versions: versions, observations: observations)
                 try validate(initial)
                 try Task.checkCancellation()
-                publish(id, .inspecting, observed)
+                states[id] = .inspecting(observed)
                 if observations[node] == .unverified || (observations.values.contains(.unverified) && observed.missing.isEmpty) {
-                    publish(id, .attention("Dev Manager could not verify the selected tools. Check the versions in Project Settings. Setup will not replace installed tools."), observed)
+                    states[id] = .attention("Dev Manager could not verify the selected tools. Check the versions in Project Settings. Setup will not replace installed tools.", observed)
                 } else if observed.missing.isEmpty && !pending {
                     let lease = setupRequested ? UUID() : nil
                     if let lease { try workspaces.claimSetup(projectID: id, scope: initial.inspection.scope, owner: lease) }
@@ -643,15 +589,16 @@ final class ProjectWorkflow: ObservableObject {
                 } else if let approval {
                     let review = Review(id: UUID(), binding: initial, summary: observed, approval: approval, verification: verification)
                     reviews[id] = review
-                    publish(id, .approval, observed, approvalID: review.id)
+                    states[id] = .approval(id: review.id, summary: observed)
                 } else {
-                    publish(id, .missing, observed)
+                    states[id] = .missing(observed)
                 }
             } catch {
-                publish(id, phase(for: error), (error as? ManagedStoreError) == .stale ? nil : states[id]?.summary)
+                let summary = (error as? ManagedStoreError) == .stale ? nil : states[id]?.summary
+                states[id] = inspectionFailure(error, summary: summary)
             }
         }
-        publish(id, .inspecting)
+        states[id] = .inspecting(nil)
     }
 
     private func requests(_ node: Tools.Pin, _ manager: Tools.Manager) -> [Store.Request] {
@@ -677,7 +624,7 @@ final class ProjectWorkflow: ObservableObject {
                                  verification: Verification) -> Store.CompletionCheck {
         { [weak self] in
             guard let self, let store = self.store, let job = self.jobs[initial.project.id] else { throw ManagedStoreError.stale }
-            self.publish(initial.project.id, .reinspecting, job.review.summary)
+            self.states[initial.project.id] = .reinspecting(job.review.summary)
             verification.pairing = try await self.verify(proposed, store: store)
         }
     }
@@ -690,21 +637,21 @@ final class ProjectWorkflow: ObservableObject {
     private func publishReady(_ observed: Summary, pairing: Tools.Selection, input: ProjectSnapshot) throws {
         let current = try input.validate(current: projects.currentProjectForLaunch(input.project.id))
         let verified = try VerifiedProject(snapshot: current, pairing: pairing)
-        publish(input.project.id, .ready, Summary(versions: observed.versions,
-                                                  observations: observed.observations, verified: verified))
+        states[input.project.id] = .ready(observed, verified)
     }
 
     private func storeChanged(_ snapshot: [UUID: Store.State]) {
         for (id, job) in jobs where tasks[id] == nil && !retainedUncertain.contains(id) {
             guard let state = snapshot[job.id] else { continue }
             switch state {
-            case .waiting: publish(id, .waiting, job.review.summary)
+            case .waiting: states[id] = .waiting(job.review.summary)
             case .working:
-                if states[id]?.phase != .reinspecting { publish(id, .working, job.review.summary) }
+                if case .reinspecting = states[id] { continue }
+                states[id] = .working(job.review.summary)
             case .unresolved(let detail):
                 if store?.unconfirmedToolJob == job.id { retainedUncertain.insert(id) }
                 else { release(job, projectID: id) }
-                publish(id, .unresolved(detail), job.review.summary)
+                states[id] = .unresolved(detail, job.review.summary)
             case .ready, .failed, .cancelled:
                 finish(job, projectID: id, result: state)
             }
@@ -716,37 +663,37 @@ final class ProjectWorkflow: ObservableObject {
         let original = job.review.summary
         func currentSummary(_ observations: [Tools.Pin: Tools.Observation]) -> Summary? {
             guard (try? validate(job.review.binding)) != nil else { return nil }
-            return Summary(versions: original.versions, observations: observations, verified: nil)
+            return Summary(versions: original.versions, observations: observations)
         }
         switch result {
         case .ready:
             guard let pairing = job.review.verification.pairing else {
-                publish(id, .failed(ManagedStoreError.stale.localizedDescription))
+                states[id] = .failed(ManagedStoreError.stale.localizedDescription)
                 return
             }
             let pins = pairing.bundledNpm ? [pairing.node] : [pairing.node, pairing.manager]
             let verified = Summary(versions: original.versions,
-                                   observations: Dictionary(uniqueKeysWithValues: pins.map { ($0, .verified) }), verified: nil)
+                                   observations: Dictionary(uniqueKeysWithValues: pins.map { ($0, .verified) }))
             do {
                 try workspaces.check(projectID: id, scope: job.review.binding.inspection.scope, owner: job.lease)
                 try publishReady(verified, pairing: pairing, input: job.review.binding)
             } catch {
-                publish(id, error is CancellationError ? .cancelled : .failed(error.localizedDescription))
+                states[id] = error is CancellationError ? .cancelled(nil) : .failed(error.localizedDescription)
             }
         case .failed(let detail, let observed):
-            publish(id, .failed(detail), currentSummary(observed))
+            states[id] = .failed(detail, currentSummary(observed))
         case .cancelled(let observed):
-            publish(id, .cancelled, currentSummary(observed))
+            states[id] = .cancelled(currentSummary(observed))
         default: break
         }
     }
 
-    private func phase(for error: Error) -> Phase {
+    private func inspectionFailure(_ error: Error, summary: Summary?) -> State {
         if let storeError = error as? ManagedStoreError, storeError == .unresolved || storeError == .cleanupUnconfirmed {
-            return .unresolved(error.localizedDescription)
+            return .unresolved(error.localizedDescription, summary)
         }
-        if error is CancellationError || Task.isCancelled { return .cancelled }
-        return .attention(error.localizedDescription)
+        if error is CancellationError || Task.isCancelled { return .cancelled(summary) }
+        return .attention(error.localizedDescription, summary)
     }
 
     private func release(_ job: Job, projectID: UUID) {

@@ -3,9 +3,7 @@ import Foundation
 /// Best-effort dashboard history, separate from project settings and operation ownership.
 struct DependencyInstallHistory {
     struct Record: Codable, Equatable {
-        enum Result: String, Codable { case succeeded, failed, cancelled }
-
-        let result: Result
+        let result: DependencyInstall.Result
         let finishedAt: Date
     }
 
@@ -26,7 +24,7 @@ struct DependencyInstallHistory {
 
     subscript(projectID: UUID) -> Record? { records[projectID.uuidString] }
 
-    mutating func record(_ result: Record.Result, for projectID: UUID) {
+    mutating func record(_ result: DependencyInstall.Result, for projectID: UUID) {
         records[projectID.uuidString] = Record(result: result, finishedAt: Date())
         save()
     }

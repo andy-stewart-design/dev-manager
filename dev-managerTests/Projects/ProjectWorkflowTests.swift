@@ -6,7 +6,7 @@ import Testing
 @Suite(.timeLimit(.minutes(1)))
 struct ProjectWorkflowTests {
     typealias ToolFixture = ManagedToolchainTests.Fixture
-    typealias Phase = ProjectWorkflow.Phase
+
     private let node = ManagedToolchain.Pin(tool: .node, version: "24.2.0")!
     private let npm = ManagedToolchain.Pin(tool: .npm, version: "11.9.0")!
 
@@ -49,19 +49,20 @@ struct ProjectWorkflowTests {
         let setupApproval = try await h.review(project)
         #expect(await h.installs().isEmpty)
         h.workflow.confirmSetup(projectID: project.id, approvalID: setupApproval)
-        let ready = try await h.until(project.id, .ready)
-        #expect(ready.readyProject?.scriptAvailable == false)
+        let ready = try await h.untilReady(project.id)
+        #expect(ready.scriptAvailable == false)
         #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions?.node == node)
         #expect(h.workflow.start(projectID: project.id) == nil)
 
         #expect(h.workflow.canReviewDependencies(projectID: project.id))
         h.workflow.requestDependencyReview(projectID: project.id)
         let deadline = ContinuousClock.now + .seconds(4)
-        while h.workflow.dependencyStates[project.id]?.phase == .reviewing, ContinuousClock.now < deadline {
+        while case .reviewing = h.workflow.dependencyStates[project.id], ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(h.workflow.dependencyStates[project.id]?.phase == .approval)
-        let disclosure = try #require(h.workflow.dependencyStates[project.id]?.disclosure)
+        guard case .approval(let disclosure) = h.workflow.dependencyStates[project.id] else {
+            Issue.record("Expected dependency approval"); return
+        }
         h.workflow.declineDependencyInstall(projectID: project.id, approvalID: disclosure.id)
         #expect(h.runner.activeProjectIDs.isEmpty)
 
@@ -78,20 +79,20 @@ struct ProjectWorkflowTests {
         let h = try await Harness()
         defer { h.fixture.remove() }
         let initial = try await h.add("project")
-        #expect(h.workflow.states[initial.id]?.phase == .unchecked)
-        #expect(h.workflow.states[initial.id]?.summary?.pairing == nil)
+        guard case .unchecked = h.workflow.states[initial.id] else { Issue.record("Expected .unchecked"); return }
+        #expect(h.workflow.states[initial.id]?.readyProject == nil)
 
         let reopened = ProjectWorkflow(projects: h.projects, runner: h.runner, store: nil)
         await reopened.seedIfNeeded(projectID: initial.id)
         #expect(reopened.states[initial.id]?.summary?.versions == initial.guidedVersions)
-        #expect(reopened.states[initial.id]?.phase == .unchecked)
+        guard case .unchecked = reopened.states[initial.id] else { Issue.record("Expected .unchecked"); return }
 
         try Data(#"{"scripts":{"dev":"false","start":"false"}}"#.utf8)
             .write(to: initial.folderURL.appendingPathComponent("package.json"))
         let settings = try await h.workflow.previewSettings(projectID: initial.id)
         try h.workflow.saveSettings(settings, script: "start")
         #expect(h.projects.currentProjectForLaunch(initial.id)?.guidedScript == "start")
-        #expect(h.workflow.states[initial.id]?.phase == .unchecked)
+        guard case .unchecked = h.workflow.states[initial.id] else { Issue.record("Expected .unchecked"); return }
         #expect(await h.fixture.calls.isEmpty)
     }
 
@@ -111,8 +112,8 @@ struct ProjectWorkflowTests {
         let reopened = ProjectWorkflow(projects: projects, runner: h.runner, store: h.store)
         reopened.warmInstalledVersions()
         await reopened.openSelectedProject(projectID: selected.id)
-        #expect(reopened.states[selected.id]?.phase == .ready)
-        #expect(reopened.states[selected.id]?.summary?.pairing?.node == node)
+        guard case .ready = reopened.states[selected.id] else { Issue.record("Expected .ready"); return }
+        #expect(reopened.states[selected.id]?.readyProject?.pairing.node == node)
         #expect(reopened.states[other.id] == nil)
         #expect(reopened.lastDependencyInstall(projectID: selected.id) == nil)
         #expect(reopened.dependencyStates.isEmpty)
@@ -126,8 +127,8 @@ struct ProjectWorkflowTests {
         try await h.fixture.removeInstalled(node)
         let nextSession = ProjectWorkflow(projects: projects, runner: h.runner, store: h.store)
         await nextSession.openSelectedProject(projectID: selected.id)
-        #expect(nextSession.states[selected.id]?.phase == .missing)
-        #expect(nextSession.states[selected.id]?.summary?.pairing == nil)
+        guard case .missing = nextSession.states[selected.id] else { Issue.record("Expected .missing"); return }
+        #expect(nextSession.states[selected.id]?.readyProject == nil)
         #expect(projects.currentProjectForLaunch(selected.id) == selected)
         #expect(await h.installs().isEmpty)
         #expect(await h.fixture.cliCalls.dropFirst().allSatisfy { !["latest", "ls-remote", "install"].contains($0[0]) })
@@ -139,7 +140,7 @@ struct ProjectWorkflowTests {
         let project = try await h.add("quit")
         let oldApproval = try await h.review(project)
         let quit = await prepareForApplicationTermination(loginCoordinator: nil, workflow: h.workflow) {
-            #expect(h.workflow.states[project.id]?.phase == .cancelled)
+            guard case .cancelled = h.workflow.states[project.id] else { Issue.record("Expected .cancelled"); return false }
             #expect(!h.workflow.canChangeProject(projectID: project.id))
             h.workflow.requestSetup(projectID: project.id)
             h.workflow.confirmSetup(projectID: project.id, approvalID: oldApproval)
@@ -166,7 +167,7 @@ struct ProjectWorkflowTests {
         #expect(URL(fileURLWithPath: workspace).resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().path)
         let project = try h.workflow.save(draft, guidedScript: "dev")
         h.workflow.refresh(projectID: project.id)
-        _ = try await h.until(project.id, .missing)
+        _ = try await h.until(project.id) { if case .missing = $0 { true } else { false } }
 
         #expect(h.workflow.start(projectID: project.id) == nil)
         #expect(h.runner.state(for: project.id) == nil)
@@ -174,8 +175,8 @@ struct ProjectWorkflowTests {
 
         let approval = try await h.review(project)
         h.workflow.confirmSetup(projectID: project.id, approvalID: approval)
-        let ready = try await h.until(project.id, .ready)
-        let node = try #require(ready.summary?.pairing?.nodeExecutable)
+        let ready = try await h.untilReady(project.id)
+        let node = ready.pairing.nodeExecutable
         // Fixture preflights return fake version output. A local stub lets the real
         // runner prove cwd and argument handoff without launching any real tool.
         try Data("""
@@ -258,7 +259,7 @@ struct ProjectWorkflowTests {
         let draft = try await workflow.previewAdd(folder: folder)
         let project = try workflow.save(draft, guidedScript: "dev")
         #expect(project.id != id && project.folderPath == folder.standardizedFileURL.path)
-        #expect(workflow.states[project.id]?.phase == .unchecked)
+        guard case .unchecked = workflow.states[project.id] else { Issue.record("Expected .unchecked"); return }
         #expect(await h.fixture.calls.isEmpty)
     }
 
@@ -274,7 +275,7 @@ struct ProjectWorkflowTests {
         let current = try await h.workflow.previewAdd(folder: folder)
         let project = try h.workflow.save(current, guidedScript: "dev")
         h.workflow.requestSetup(projectID: project.id)
-        _ = try await h.until(project.id, .developmentSetup)
+        _ = try await h.until(project.id) { if case .developmentSetup = $0 { true } else { false } }
         #expect(await h.fixture.calls.isEmpty)
     }
 
@@ -284,29 +285,28 @@ struct ProjectWorkflowTests {
         await h.fixture.setLatest("24.10.0")
         let project = try await h.add("first", selector: "24")
         h.workflow.refresh(projectID: project.id)
-        _ = try await h.until(project.id, .deferred)
+        _ = try await h.until(project.id) { if case .deferred = $0 { true } else { false } }
         #expect(await h.fixture.cliCalls.allSatisfy { $0[0] != "ls-remote" && $0[0] != "latest" })
         h.workflow.requestSetup(projectID: project.id)
         h.workflow.requestSetup(projectID: project.id)
-        let review = try await h.until(project.id, .approval)
-        let id = try #require(review.approvalID)
-        let selected = try #require(review.summary?.versions.node)
+        let (id, summary) = try await h.untilApproval(project.id)
+        let selected = try #require(summary.versions.node)
         #expect(selected.version == "24.10.0")
-        #expect(review.summary?.missing == [selected])
+        #expect(summary.missing == [selected])
         #expect(await h.fixture.cliCalls.filter { $0[0] == "latest" }.count == 1)
         #expect(await h.installs().isEmpty)
         h.workflow.confirmSetup(projectID: project.id, approvalID: UUID())
-        #expect(h.workflow.states[project.id]?.phase == .approval)
+        #expect(try await h.untilApproval(project.id).id == id)
         h.workflow.confirmSetup(projectID: project.id, approvalID: id)
         h.workflow.confirmSetup(projectID: project.id, approvalID: id)
-        let ready = try await h.until(project.id, .ready)
-        #expect(ready.summary?.pairing?.manager.version == "11.0.2")
-        #expect(ready.summary?.pairing?.bundledNpm == true)
+        let ready = try await h.untilReady(project.id)
+        #expect(ready.pairing.manager.version == "11.0.2")
+        #expect(ready.pairing.bundledNpm == true)
         #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions?.node == selected)
         let second = try await h.add("second", selector: selected.version)
         h.workflow.requestSetup(projectID: second.id)
-        let reuse = try await h.until(second.id, .ready)
-        #expect(reuse.approvalID == nil)
+        let reuse = try await h.untilReady(second.id)
+        #expect(reuse.pairing.node == selected)
         #expect(await h.installs() == ["core:node@24.10.0"])
     }
 
@@ -319,7 +319,7 @@ struct ProjectWorkflowTests {
         let draft = try await h.workflow.previewAdd(folder: folder)
         let project = try h.workflow.save(draft, guidedScript: "dev")
         h.workflow.refresh(projectID: project.id)
-        _ = try await h.until(project.id, .deferred)
+        _ = try await h.until(project.id) { if case .deferred = $0 { true } else { false } }
         #expect(await h.fixture.cliCalls.isEmpty)
         let review = try await h.review(project)
         let summary = try #require(h.workflow.states[project.id]?.summary)
@@ -328,7 +328,7 @@ struct ProjectWorkflowTests {
         #expect(await h.installs().isEmpty)
         #expect(h.projects.currentProjectForLaunch(project.id) == project)
         h.workflow.confirmSetup(projectID: project.id, approvalID: review)
-        _ = try await h.until(project.id, .ready)
+        _ = try await h.untilReady(project.id)
         let saved = h.projects.currentProjectForLaunch(project.id)?.guidedVersions
         #expect(saved?.node?.version == "24.10.0")
         #expect(saved?.managerChoice.value == "12.1.0")
@@ -349,7 +349,7 @@ struct ProjectWorkflowTests {
         #expect(selected.version == "24.10.0")
         #expect(h.projects.currentProjectForLaunch(project.id) == project)
         h.workflow.confirmSetup(projectID: project.id, approvalID: review)
-        _ = try await h.until(project.id, .ready)
+        _ = try await h.untilReady(project.id)
         #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions?.node == selected)
     }
 
@@ -376,9 +376,9 @@ struct ProjectWorkflowTests {
         #expect(await h.fixture.calls.isEmpty)
         let approval = try await h.review(project)
         h.workflow.confirmSetup(projectID: project.id, approvalID: approval)
-        let ready = try await h.until(project.id, .ready)
-        #expect(ready.summary?.pairing?.node == node)
-        #expect(ready.summary?.pairing?.bundledNpm == true)
+        let ready = try await h.untilReady(project.id)
+        #expect(ready.pairing.node == node)
+        #expect(ready.pairing.bundledNpm == true)
     }
 
     @Test func alreadyInstalledReleaseStillRequiresConfirmation() async throws {
@@ -399,7 +399,7 @@ struct ProjectWorkflowTests {
         #expect(h.projects.currentProjectForLaunch(project.id) == project)
         let approval = try await h.review(project)
         h.workflow.confirmSetup(projectID: project.id, approvalID: approval)
-        _ = try await h.until(project.id, .ready)
+        _ = try await h.untilReady(project.id)
         #expect(h.projects.currentProjectForLaunch(project.id)?.guidedVersions?.node == node)
         #expect(await h.installs().isEmpty)
     }
@@ -428,7 +428,7 @@ struct ProjectWorkflowTests {
         h.workflow.confirmSetup(projectID: project.id, approvalID: approval)
         #expect(h.projects.projects == [project])
         #expect(await h.installs().isEmpty)
-        #expect(h.workflow.states[project.id]?.approvalID == nil)
+        guard case .attention = h.workflow.states[project.id] else { Issue.record("Expected failed save to end approval"); return }
     }
 
     @Test func twoQueuedApprovalsReuseSameExactPinBeforeReadinessIsCredited() async throws {
@@ -444,10 +444,10 @@ struct ProjectWorkflowTests {
         h.workflow.confirmSetup(projectID: first.id, approvalID: firstReview)
         try await gate.wait()
         h.workflow.confirmSetup(projectID: second.id, approvalID: secondReview)
-        _ = try await h.until(second.id, .waiting)
+        _ = try await h.until(second.id) { if case .waiting = $0 { true } else { false } }
         gate.open()
-        _ = try await h.until(first.id, .ready)
-        _ = try await h.until(second.id, .ready)
+        _ = try await h.untilReady(first.id)
+        _ = try await h.untilReady(second.id)
         #expect(await h.installs() == ["core:node@24.2.0"])
     }
 
@@ -460,19 +460,19 @@ struct ProjectWorkflowTests {
         let firstReview = try await h.review(first)
         let dismissed = try await h.review(second)
         h.workflow.declineSetup(projectID: second.id, approvalID: dismissed)
-        #expect(h.workflow.states[second.id]?.phase == .cancelled)
+        guard case .cancelled = h.workflow.states[second.id] else { Issue.record("Expected .cancelled"); return }
         let replacement = try await h.review(second)
         #expect(replacement != dismissed)
         h.workflow.declineSetup(projectID: second.id, approvalID: dismissed)
-        #expect(h.workflow.states[second.id]?.approvalID == replacement)
+        #expect(try await h.untilApproval(second.id).id == replacement)
         #expect(await h.installs().isEmpty)
         h.workflow.confirmSetup(projectID: first.id, approvalID: firstReview)
         try await gate.wait()
         h.workflow.confirmSetup(projectID: second.id, approvalID: replacement)
-        _ = try await h.until(second.id, .waiting)
+        _ = try await h.until(second.id) { if case .waiting = $0 { true } else { false } }
         h.workflow.declineSetup(projectID: second.id, approvalID: replacement)
         gate.open()
-        _ = try await h.until(second.id, .ready)
+        _ = try await h.untilReady(second.id)
     }
 
     @Test func hintOnlyEditDoesNotChangeDisplayedApproval() async throws {
@@ -482,8 +482,8 @@ struct ProjectWorkflowTests {
         let id = try await h.review(project)
         try Data("24.3.0\n".utf8).write(to: project.folderURL.appendingPathComponent(".node-version"))
         h.workflow.confirmSetup(projectID: project.id, approvalID: id)
-        let ready = try await h.until(project.id, .ready)
-        #expect(ready.readyProject?.pairing.node == node)
+        let ready = try await h.untilReady(project.id)
+        #expect(ready.pairing.node == node)
         #expect(await h.installs() == ["core:node@24.2.0"])
     }
 
@@ -496,8 +496,8 @@ struct ProjectWorkflowTests {
         try await h.fixture.addInstalled(localNode)
         let local = try await h.add("local", selector: localNode.version)
         h.workflow.refresh(projectID: local.id)
-        let ready = try await h.until(local.id, .ready)
-        let pairing = try #require(ready.summary?.pairing)
+        let ready = try await h.untilReady(local.id)
+        let pairing = ready.pairing
         try Data("#!/bin/sh\nprintf guided-local > marker\n".utf8).write(to: pairing.nodeExecutable)
         let first = try await h.add("first")
         let second = try await h.add("second", selector: "24.3.0")
@@ -511,14 +511,14 @@ struct ProjectWorkflowTests {
         try await gate.wait()
         h.workflow.confirmSetup(projectID: second.id, approvalID: secondReview)
         h.workflow.confirmSetup(projectID: third.id, approvalID: thirdReview)
-        _ = try await h.until(second.id, .waiting)
-        _ = try await h.until(third.id, .waiting)
+        _ = try await h.until(second.id) { if case .waiting = $0 { true } else { false } }
+        _ = try await h.until(third.id) { if case .waiting = $0 { true } else { false } }
         #expect(!h.runner.canRemove(projectID: second.id))
         #expect(!h.workflow.canChangeProject(projectID: second.id))
         #expect(throws: (any Error).self) { try h.workflow.removeProject(second) }
         #expect(h.workflow.start(projectID: second.id) == nil)
         h.workflow.cancel(projectID: second.id)
-        _ = try await h.until(second.id, .cancelled)
+        _ = try await h.until(second.id) { if case .cancelled = $0 { true } else { false } }
         #expect(h.runner.canRemove(projectID: second.id))
         #expect(h.workflow.canChangeProject(projectID: second.id))
         _ = try #require(h.workflow.start(projectID: local.id))
@@ -529,9 +529,12 @@ struct ProjectWorkflowTests {
         try FileManager.default.moveItem(at: third.folderURL, to: h.fixture.base.appendingPathComponent("previous-third"))
         _ = try h.folder("third", selector: "24.4.0")
         gate.open()
-        let stale = Phase.failed(ManagedStoreError.stale.localizedDescription)
-        _ = try await h.until(first.id, stale)
-        _ = try await h.until(third.id, stale)
+        for project in [first, third] {
+            _ = try await h.until(project.id) {
+                guard case .failed(let reason, _) = $0 else { return false }
+                return reason == ManagedStoreError.stale.localizedDescription
+            }
+        }
         #expect(await h.installs() == ["core:node@24.2.0"])
         #expect(h.workflow.ownedProjectIDs.isEmpty)
     }
@@ -547,7 +550,7 @@ struct ProjectWorkflowTests {
         let approval = try await h.review(project)
         h.workflow.confirmSetup(projectID: project.id, approvalID: approval)
         let failed = try await h.until(project.id) { if case .failed = $0 { true } else { false } }
-        guard case .failed(let detail) = failed.phase else { return }
+        guard case .failed(let detail, _) = failed else { return }
         #expect(detail.contains("npm 22.24.0"))
         #expect(detail.contains("404") && detail.contains("Bundled with Node"))
         #expect(!detail.contains("private-url"))
@@ -561,9 +564,9 @@ struct ProjectWorkflowTests {
         #expect(h.workflow.states[project.id]?.summary?.missing.map(\.name) == ["node@22.24.0"])
         #expect(await h.installs() == ["core:node@26.15.0", "aqua:npm/cli@22.24.0"])
         h.workflow.confirmSetup(projectID: project.id, approvalID: corrected)
-        let ready = try await h.until(project.id, .ready)
-        #expect(ready.readyProject?.pairing.node.version == "22.24.0")
-        #expect(ready.readyProject?.pairing.bundledNpm == true)
+        let ready = try await h.untilReady(project.id)
+        #expect(ready.pairing.node.version == "22.24.0")
+        #expect(ready.pairing.bundledNpm == true)
     }
 
     @Test func partialFailureNeedsFreshReviewAndStandaloneNpmNeverFallsBack() async throws {
@@ -586,14 +589,14 @@ struct ProjectWorkflowTests {
         #expect(failed.summary?.missing == [npm])
         #expect(ProjectStore(settingsURL: h.projects.settingsURL).projects.first?.guidedVersions?.node == node)
         await h.fixture.remoteUnavailable()
-        #expect(failed.summary?.pairing == nil)
+        #expect(failed.readyProject == nil)
         let retry = try await h.review(project)
         #expect(retry != id)
         #expect(h.workflow.states[project.id]?.summary?.missing == [npm])
         h.workflow.confirmSetup(projectID: project.id, approvalID: retry)
-        let ready = try await h.until(project.id, .ready)
-        #expect(ready.summary?.pairing?.manager == npm)
-        #expect(ready.summary?.pairing?.bundledNpm == false)
+        let ready = try await h.untilReady(project.id)
+        #expect(ready.pairing.manager == npm)
+        #expect(ready.pairing.bundledNpm == false)
         #expect(await h.installs() == ["core:node@24.2.0", "aqua:npm/cli@11.9.0", "aqua:npm/cli@11.9.0"])
     }
 
@@ -604,8 +607,8 @@ struct ProjectWorkflowTests {
         let id = try await h.review(project)
         #expect(h.workflow.states[project.id]?.summary?.missing == [node])
         h.workflow.confirmSetup(projectID: project.id, approvalID: id)
-        let ready = try await h.until(project.id, .ready)
-        #expect(ready.summary?.pairing?.bundledNpm == true)
+        let ready = try await h.untilReady(project.id)
+        #expect(ready.pairing.bundledNpm == true)
         #expect(await h.installs() == ["core:node@24.2.0"])
     }
 
@@ -616,7 +619,10 @@ struct ProjectWorkflowTests {
         let id = try await h.review(project)
         await h.fixture.interruptNextInstall()
         h.workflow.confirmSetup(projectID: project.id, approvalID: id)
-        _ = try await h.until(project.id, .unresolved(ManagedStoreError.cleanupUnconfirmed.localizedDescription))
+        _ = try await h.until(project.id) {
+            guard case .unresolved(let reason, _) = $0 else { return false }
+            return reason == ManagedStoreError.cleanupUnconfirmed.localizedDescription
+        }
         #expect(!h.runner.canRemove(projectID: project.id))
         #expect(!(await h.workflow.cancelAndWait()))
         #expect(h.workflow.ownedProjectIDs == [project.id])
@@ -635,7 +641,10 @@ struct ProjectWorkflowTests {
         await h.fixture.interruptNextLookup()
         let project = try await h.add("discovery", selector: "24")
         h.workflow.requestSetup(projectID: project.id)
-        _ = try await h.until(project.id, .unresolved(ManagedStoreError.unresolved.localizedDescription))
+        _ = try await h.until(project.id) {
+            guard case .unresolved(let reason, _) = $0 else { return false }
+            return reason == ManagedStoreError.unresolved.localizedDescription
+        }
         #expect(await h.fixture.cliCalls.contains { $0[0] == "which" } == priorBoot)
         #expect(await h.fixture.cliCalls.allSatisfy { $0[0] != "ls-remote" })
         #expect(await h.installs() == ["core:node@24.2.0"])
@@ -650,7 +659,7 @@ struct ProjectWorkflowTests {
         let seed = try await h.add("seed", extra: #", "packageManager":"pnpm@11.3.0""#)
         let approval = try await h.review(seed)
         h.workflow.confirmSetup(projectID: seed.id, approvalID: approval)
-        _ = try await h.until(seed.id, .ready)
+        _ = try await h.untilReady(seed.id)
         let folder = try h.folder("defaults", selector: nil)
         try Data().write(to: folder.appendingPathComponent("pnpm-lock.yaml"))
         var draft = try await h.workflow.previewAdd(folder: folder)
@@ -658,15 +667,15 @@ struct ProjectWorkflowTests {
         draft.managerVersion = "11.3.0"
         let project = try h.workflow.save(draft, guidedScript: "dev")
         h.workflow.refresh(projectID: project.id)
-        let shown = try await h.until(project.id, .ready)
-        let pairing = try #require(shown.summary?.pairing)
+        let shown = try await h.untilReady(project.id)
+        let pairing = shown.pairing
         #expect(pairing.node == node)
         #expect(pairing.manager.version == "11.3.0")
 
         let newer = try await h.add("newer", selector: "24.10.0", extra: #", "packageManager":"pnpm@11.9.0""#)
         let newApproval = try await h.review(newer)
         h.workflow.confirmSetup(projectID: newer.id, approvalID: newApproval)
-        _ = try await h.until(newer.id, .ready)
+        _ = try await h.untilReady(newer.id)
 
         try Data("#!/bin/sh\nprintf 'retained-pnpm\\n'\n".utf8).write(to: pairing.managerEntry)
 
@@ -674,8 +683,8 @@ struct ProjectWorkflowTests {
             if refresh {
                 _ = try await h.tools.refreshInstalledVersions()
                 h.workflow.refresh(projectID: project.id)
-                let checked = try await h.until(project.id, .ready)
-                #expect(checked.summary?.pairing == pairing)
+                let checked = try await h.untilReady(project.id)
+                #expect(checked.pairing == pairing)
             }
             let before = await h.fixture.calls.count
             _ = try #require(h.workflow.start(projectID: project.id))
@@ -738,21 +747,27 @@ struct ProjectWorkflowTests {
 
         func review(_ project: Project) async throws -> UUID {
             workflow.requestSetup(projectID: project.id)
-            let state = try await until(project.id, .approval)
-            return try #require(state.approvalID)
+            return try await untilApproval(project.id).id
         }
 
-        func until(_ id: UUID, _ phase: Phase) async throws -> ProjectWorkflow.State {
-            try await until(id) { $0 == phase }
+        func untilApproval(_ id: UUID) async throws -> (id: UUID, summary: ProjectWorkflow.Summary) {
+            let state = try await until(id) { if case .approval = $0 { true } else { false } }
+            guard case .approval(let token, let summary) = state else { throw ManagedStoreError.stale }
+            return (token, summary)
         }
 
-        func until(_ id: UUID, _ predicate: (Phase) -> Bool) async throws -> ProjectWorkflow.State {
+        func untilReady(_ id: UUID) async throws -> VerifiedProject {
+            let state = try await until(id) { $0.readyProject != nil }
+            return try #require(state.readyProject)
+        }
+
+        func until(_ id: UUID, _ predicate: (ProjectWorkflow.State) -> Bool) async throws -> ProjectWorkflow.State {
             let deadline = ContinuousClock.now + .seconds(4)
             while ContinuousClock.now < deadline {
-                if let state = workflow.states[id], predicate(state.phase) { return state }
+                if let state = workflow.states[id], predicate(state) { return state }
                 try await Task.sleep(for: .milliseconds(10))
             }
-            Issue.record("Workflow did not settle as expected: \(String(describing: workflow.states[id]?.phase))")
+            Issue.record("Workflow did not settle as expected: \(String(describing: workflow.states[id]))")
             throw CancellationError()
         }
 

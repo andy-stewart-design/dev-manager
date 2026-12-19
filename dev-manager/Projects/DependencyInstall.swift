@@ -26,6 +26,9 @@ final class DependencyInstall {
         }
     }
 
+    /// A history entry describes a command that ran, not an attempt to launch one.
+    enum Result: String, Codable { case succeeded, failed, cancelled }
+
     struct Outcome {
         let process: ProvisioningProcessResult
         let cancelled: Bool
