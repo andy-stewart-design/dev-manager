@@ -28,7 +28,7 @@ struct ContentView: View {
 
     private struct DependencyReview: Equatable {
         let projectID: UUID
-        let disclosure: ProjectWorkflow.DependencyDisclosure
+        let disclosure: DependencyInstallCoordinator.Disclosure
 
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.projectID == rhs.projectID && lhs.disclosure.id == rhs.disclosure.id

@@ -42,48 +42,4 @@ extension ProjectWorkflow {
             return project
         }
     }
-
-    struct DependencyDisclosure {
-        let id: UUID
-        let command: Tools.DependencyInstallCommand
-        let folder: URL
-        let scope: WorkspaceScope
-    }
-
-    enum DependencyState {
-        case reviewing
-        case approval(DependencyDisclosure)
-        case preparing
-        case installing(ProvisioningTerminalInput)
-        case cancelling
-        case cancelledBeforeStart
-        case notStarted(String)
-        case completed(DependencyInstall.Result, message: String)
-        case unresolved(String, scope: WorkspaceScope)
-
-        static func finished(_ outcome: DependencyInstall.Outcome) -> Self {
-            if outcome.requiresRetainedClaim { return .unresolved(outcome.message, scope: outcome.scope) }
-            guard outcome.process.didStart else {
-                return outcome.cancelled ? .cancelledBeforeStart : .notStarted(outcome.message)
-            }
-            if outcome.cancelled { return .completed(.cancelled, message: outcome.message) }
-            return .completed(outcome.succeeded ? .succeeded : .failed, message: outcome.message)
-        }
-
-        var requiresRetainedClaim: Bool {
-            if case .unresolved = self { return true }
-            return false
-        }
-
-        var terminalInput: ProvisioningTerminalInput? {
-            guard case .installing(let input) = self else { return nil }
-            return input
-        }
-
-        /// Only a process that actually started and finished cleanup belongs in history.
-        var completedResult: DependencyInstall.Result? {
-            guard case .completed(let result, _) = self else { return nil }
-            return result
-        }
-    }
 }

@@ -6,7 +6,7 @@ struct DependencyInstallRow: View {
     let history: DependencyInstallHistory.Record?
     @ObservedObject var workflow: ProjectWorkflow
 
-    private var state: ProjectWorkflow.DependencyState? { workflow.dependencyStates[projectID] }
+    private var state: DependencyInstallCoordinator.State? { workflow.dependencyStates[projectID] }
     private var canCancel: Bool {
         switch state {
         case .reviewing, .preparing, .installing: true
@@ -64,7 +64,7 @@ struct DependencyInstallRow: View {
     }
 }
 
-extension ProjectWorkflow.DependencyState {
+extension DependencyInstallCoordinator.State {
     var presentation: (status: String, detail: String?) {
         let noRollback = "Changes may remain; nothing was rolled back."
         return switch self {
@@ -85,7 +85,7 @@ extension ProjectWorkflow.DependencyState {
 
 struct DependencyInstallReviewView: View {
     let projectName: String
-    let disclosure: ProjectWorkflow.DependencyDisclosure
+    let disclosure: DependencyInstallCoordinator.Disclosure
     let canConfirm: Bool
     let onCancel: () -> Void
     let onConfirm: () -> Void

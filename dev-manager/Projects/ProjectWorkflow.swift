@@ -58,10 +58,8 @@ final class ProjectWorkflow: ObservableObject {
         }
     }
 
-    @Published private(set) var dependencyStates: [UUID: DependencyState] = [:]
-    private let dependencyInstall: DependencyInstall?
-    private var dependencyHistory: DependencyInstallHistory
-    private var dependencyReviews: [UUID: DependencyInstall.Review] = [:]
+    private let installs: DependencyInstallCoordinator
+    var dependencyStates: [UUID: DependencyInstallCoordinator.State] { installs.states }
 
     private final class Verification { var pairing: Tools.Selection? }
 
@@ -92,17 +90,20 @@ final class ProjectWorkflow: ObservableObject {
     private var unopenedGuidedProjects: Set<UUID>
     private var inventoryWarm: Task<Void, Never>?
     private var stopping = false
-    private var subscription: AnyCancellable?
+    private var subscriptions: Set<AnyCancellable> = []
 
     init(projects: ProjectStore, runner: ProjectRunner, store: Store?, storeIssue: String? = nil, dependencyInstall: DependencyInstall? = nil) {
         self.projects = projects
         unopenedGuidedProjects = Set(projects.projects.filter(\.isGuided).map(\.id))
-        dependencyHistory = DependencyInstallHistory(settingsURL: projects.settingsURL)
         self.runner = runner
         self.store = store
         self.storeIssue = storeIssue
-        self.dependencyInstall = dependencyInstall ?? store.map { DependencyInstall(projects: projects, store: $0) }
-        subscription = store?.$states.sink { [weak self] snapshot in self?.storeChanged(snapshot) }
+        installs = DependencyInstallCoordinator(
+            backend: dependencyInstall ?? store.map { DependencyInstall(projects: projects, store: $0) },
+            workspaces: runner.workspaces, output: runner.output, settingsURL: projects.settingsURL
+        )
+        installs.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &subscriptions)
+        store?.$states.sink { [weak self] snapshot in self?.storeChanged(snapshot) }.store(in: &subscriptions)
     }
 
     /// Only join an app-owned refresh already in progress. Preview never dispatches one.
@@ -149,7 +150,7 @@ final class ProjectWorkflow: ObservableObject {
         }
         if let script { try draft.inspection.validateScript(script, against: current.inspection) }
         try projects.saveSelection(selection, script: script, for: id)
-        resetDependencyState(id)
+        installs.reset(projectID: id)
         reviews[id] = nil
         seed(id, selection)
     }
@@ -163,11 +164,10 @@ final class ProjectWorkflow: ObservableObject {
         guard runner.canRemove(projectID: project.id) else { throw ProjectRunnerError.projectBusy }
         guard projects.currentProjectForLaunch(project.id) == project else { throw ManagedStoreError.stale }
         try projects.removeProject(id: project.id)
-        dependencyHistory.remove(project.id)
+        installs.removeProject(project.id)
         runner.output.remove(projectID: project.id)
         unopenedGuidedProjects.remove(project.id)
         reviews[project.id] = nil
-        resetDependencyState(project.id)
         states[project.id] = nil
     }
 
@@ -250,7 +250,7 @@ final class ProjectWorkflow: ObservableObject {
     }
 
     private func canUseTools(_ id: UUID) -> Bool {
-        !stopping && tasks[id] == nil && jobs[id] == nil && reviews[id] == nil && dependencyReviews[id] == nil
+        !stopping && tasks[id] == nil && jobs[id] == nil && reviews[id] == nil && !installs.hasApproval(for: id)
             && states[id]?.readyProject != nil && runner.canStart(projectID: id)
     }
 
@@ -270,38 +270,45 @@ final class ProjectWorkflow: ObservableObject {
 
     /// Eligibility is advisory; review and confirmation recheck the actual inputs.
     func canReviewDependencies(projectID id: UUID) -> Bool {
-        dependencyInstall != nil && canUseTools(id) && states[id]?.readyProject?.snapshot.inspection.metadata.recognized == true
+        guard canUseTools(id), let verified = states[id]?.readyProject else { return false }
+        return installs.canReview(verified)
     }
 
     func requestDependencyReview(projectID id: UUID) {
-        guard canReviewDependencies(projectID: id), let backend = dependencyInstall,
-              let verified = states[id]?.readyProject else { return }
-        tasks[id] = Task {
-            var refreshAfter = false
-            defer {
-                tasks[id] = nil
-                if refreshAfter { refresh(projectID: id) }
-            }
-            do {
-                let review = try await backend.review(verified)
-                try Task.checkCancellation()
-                let disclosure = DependencyDisclosure(id: UUID(), command: review.command, folder: review.folder,
-                                                      scope: review.scope)
-                dependencyReviews[id] = review
-                dependencyStates[id] = .approval(disclosure)
-            } catch {
-                let cancelled = Task.isCancelled || error is CancellationError
-                dependencyStates[id] = cancelled ? .cancelledBeforeStart : .notStarted(error.localizedDescription)
-                refreshAfter = !cancelled
-            }
-        }
-        dependencyStates[id] = .reviewing
+        guard canReviewDependencies(projectID: id), let verified = states[id]?.readyProject else { return }
+        tasks[id] = installs.requestReview(verified) { [weak self] in self?.installFinished(id, $0) }
     }
 
     func declineDependencyInstall(projectID id: UUID, approvalID: UUID) {
-        guard case .approval(let disclosure) = dependencyStates[id], disclosure.id == approvalID,
-              dependencyReviews.removeValue(forKey: id) != nil else { return }
-        dependencyStates[id] = .cancelledBeforeStart
+        installs.decline(projectID: id, approvalID: approvalID)
+    }
+
+    func confirmDependencyInstall(projectID id: UUID, approvalID: UUID) {
+        guard !stopping, tasks[id] == nil, jobs[id] == nil else { return }
+        if let task = installs.confirm(projectID: id, approvalID: approvalID, completion: { [weak self] in
+            self?.installFinished(id, $0)
+        }) {
+            tasks[id] = task
+        }
+    }
+
+    private func installFinished(_ id: UUID, _ followUp: DependencyInstallCoordinator.FollowUp) {
+        tasks[id] = nil
+        switch followUp {
+        case .none: break
+        case .invalidateTools: states[id] = .unchecked(nil)
+        case .refreshTools:
+            states[id] = .unchecked(nil)
+            refresh(projectID: id)
+        }
+    }
+
+    func cancelDependencyInstall(projectID id: UUID) {
+        installs.cancel(projectID: id, task: tasks[id])
+    }
+
+    func lastDependencyInstall(projectID id: UUID) -> DependencyInstallHistory.Record? {
+        installs.lastInstall(projectID: id)
     }
 
     /// Own the mutation through completion, even if the presenting view goes away.
@@ -353,100 +360,6 @@ final class ProjectWorkflow: ObservableObject {
         }
     }
 
-    /// The displayed token is single-use. Acquire durable ownership before yielding.
-    func confirmDependencyInstall(projectID id: UUID, approvalID: UUID) {
-        guard !stopping, tasks[id] == nil, jobs[id] == nil, let backend = dependencyInstall,
-              case .approval(let disclosure) = dependencyStates[id], disclosure.id == approvalID,
-              let review = dependencyReviews.removeValue(forKey: id) else { return }
-        let owner = UUID()
-        do {
-            try backend.validateApproval(review)
-            try workspaces.claimDependencyInstall(projectID: id, scope: review.scope, owner: owner)
-        } catch {
-            dependencyStates[id] = .notStarted(error.localizedDescription)
-            if (error as? ManagedStoreError) == .stale { refresh(projectID: id) }
-            return
-        }
-        let output = runner.output.buffer(for: id)
-        let accumulator = RunOutputAccumulator()
-        var terminalText = TerminalText()
-        let inbox = OutputInbox { stream, data, eof, droppedBytes in
-            if droppedBytes > 0 {
-                terminalText = TerminalText()
-                output.append(runID: owner, stream: stream,
-                              text: "[Dev Manager dropped \(droppedBytes) bytes of pending output to keep controls responsive.]\n")
-            }
-            let text = terminalText.consume(data)
-            if !text.isEmpty { accumulator.consume(data: text, stream: stream, runID: owner, logBuffer: output) }
-            if eof { accumulator.finish(stream: stream, runID: owner, logBuffer: output) }
-            output.publish()
-        }
-        tasks[id] = Task {
-            var state: DependencyState
-            var dispatched = false
-            do {
-                try Task.checkCancellation()
-                let result = try await backend.execute(approved: review, checkClaim: { projectID, scope in
-                    try self.workspaces.check(projectID: projectID, scope: scope, owner: owner)
-                }, onDispatch: {
-                    dispatched = true
-                    output.begin("[INSTALL] \(disclosure.command.outputCommand)", operationID: owner)
-                    dependencyStates[id] = .installing(review.terminalInput)
-                }, onOutput: { stream, data in
-                    inbox.enqueue(stream: stream == .stdout ? .stdout : .stderr, data: data, eof: false)
-                })
-                state = .finished(result)
-            } catch {
-                if (error as? ManagedStoreError) == .cleanupUnconfirmed {
-                    state = .unresolved(error.localizedDescription, scope: review.scope)
-                } else if Task.isCancelled || error is CancellationError {
-                    state = .cancelledBeforeStart
-                } else {
-                    state = .notStarted(error.localizedDescription)
-                }
-            }
-            // Finish displaying output before releasing the lease. Dispatch alone
-            // doesn't establish that the command started or belongs in history.
-            if dispatched { inbox.finish() }
-            let cleared = workspaces.finishDependencyInstall(projectID: id, owner: owner,
-                                                              cleanupConfirmed: !state.requiresRetainedClaim)
-            if cleared {
-                if let result = state.completedResult { dependencyHistory.record(result, for: id) }
-            } else if !state.requiresRetainedClaim {
-                state = .unresolved("Dependency installation ownership could not be cleared from the operation journal.",
-                                    scope: review.scope)
-            }
-            states[id] = .unchecked(nil)
-            tasks[id] = nil
-            dependencyStates[id] = state
-            if cleared { inspectProject(id, setupRequested: false) }
-        }
-        dependencyStates[id] = .preparing
-    }
-
-    func cancelDependencyInstall(projectID id: UUID) {
-        guard let state = dependencyStates[id] else { return }
-        switch state {
-        case .approval(let disclosure):
-            declineDependencyInstall(projectID: id, approvalID: disclosure.id)
-        case .reviewing, .preparing, .installing:
-            tasks[id]?.cancel()
-            dependencyStates[id] = .cancelling
-        default: break
-        }
-    }
-
-    /// Historical display only. It never supplies live state, output, or approval.
-    func lastDependencyInstall(projectID id: UUID) -> DependencyInstallHistory.Record? {
-        guard dependencyStates[id] == nil, !workspaces.isRecovering, !workspaces.hasDependencyOwnership(projectID: id) else { return nil }
-        return dependencyHistory[id]
-    }
-
-    private func resetDependencyState(_ id: UUID) {
-        dependencyReviews[id] = nil
-        dependencyStates[id] = nil
-    }
-
     /// Dismissing a sheet must not affect a replacement review or an approved install.
     func declineSetup(projectID: UUID, approvalID: UUID) {
         guard let review = reviews[projectID], review.id == approvalID else { return }
@@ -478,7 +391,8 @@ final class ProjectWorkflow: ObservableObject {
         stopping = true
         inventoryWarm?.cancel()
         store?.beginTermination()
-        for id in Set(tasks.keys).union(jobs.keys).union(reviews.keys).union(dependencyReviews.keys) { cancel(projectID: id) }
+        installs.declineAllApprovals()
+        for id in Set(tasks.keys).union(jobs.keys).union(reviews.keys) { cancel(projectID: id) }
     }
 
     /// Settles both this workflow and the shared store at app quit. False retains uncertain ownership.
@@ -508,9 +422,9 @@ final class ProjectWorkflow: ObservableObject {
     private func inspectProject(_ id: UUID, setupRequested: Bool) {
         guard !stopping, tasks[id] == nil, jobs[id] == nil,
               projects.projects.contains(where: { $0.id == id && $0.isGuided }) else { return }
-        if setupRequested, reviews[id] != nil || dependencyReviews[id] != nil || workspaces.hasDependencyOwnership(projectID: id) { return }
+        if setupRequested, reviews[id] != nil || installs.hasApproval(for: id) || workspaces.hasDependencyOwnership(projectID: id) { return }
         if case .approval(let disclosure) = dependencyStates[id] {
-            declineDependencyInstall(projectID: id, approvalID: disclosure.id)
+            installs.decline(projectID: id, approvalID: disclosure.id)
         }
         reviews[id] = nil
         tasks[id] = Task {

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Testing
 @testable import dev_manager
@@ -137,11 +138,80 @@ struct ProjectOperationLifecycleTests {
         let scope = try WorkspaceScope(folder: folder, reservationRoot: folder.path, exclusive: false)
         let process = ProvisioningProcessResult(succeeded: false, stdout: "", stderr: "fixture error",
                                                 terminationStatus: didStart ? 1 : -1, timedOut: false, didStart: didStart)
-        let state = ProjectWorkflow.DependencyState.finished(.init(process: process, cancelled: false,
+        let state = DependencyInstallCoordinator.State.finished(.init(process: process, cancelled: false,
                                                                    inputsChanged: false, scope: scope))
         #expect(state.completedResult == (didStart ? .failed : nil))
         #expect(state.presentation.status == (didStart ? "Last install failed" : "Install not started"))
         #expect(state.presentation.detail?.contains("rolled back") == didStart)
+    }
+
+    @Test func suspendedReviewKeepsTheProjectBusyUntilQuitJoinsIt() async throws {
+        let gate = Gate()
+        let h = try await Harness(dependencyBackend: { projects, store in
+            DependencyInstall(projects: projects, select: { node, manager in
+                let selection = try await store.withProjectInspection {
+                    try await $0.preflight(node: node, manager: manager)
+                }
+                await gate.pause()
+                return selection
+            }, prepare: { _, _ in
+                Issue.record("A cancelled review must not prepare an install")
+                throw CancellationError()
+            })
+        })
+        defer { gate.open(); h.fixture.remove() }
+        _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm))
+        try await h.fixture.addInstalled(node)
+        let project = try await h.add("suspended-review")
+        let verified = try await ready(project, in: h)
+        h.workflow.requestDependencyReview(projectID: project.id)
+        try await gate.wait()
+        #expect(!h.workflow.canChangeProject(projectID: project.id))
+        #expect(!h.workflow.canReviewDependencies(projectID: project.id))
+        #expect(h.workflow.start(projectID: project.id) == nil)
+        h.workflow.requestSetup(projectID: project.id)
+        #expect(h.workflow.states[project.id]?.readyProject === verified)
+
+        h.workflow.beginTermination()
+        guard case .cancelling = h.workflow.dependencyStates[project.id] else {
+            Issue.record("Review must stay active while cancellation settles"); return
+        }
+        // Release the review only after Quit has yielded the main actor.
+        Task { gate.open() }
+        #expect(await h.workflow.cancelAndWait())
+        guard case .cancelledBeforeStart = h.workflow.dependencyStates[project.id] else {
+            Issue.record("A late review must not publish an approval after Quit"); return
+        }
+        h.workflow.resume()
+        #expect(h.workflow.canReviewDependencies(projectID: project.id))
+    }
+
+    @Test func workflowPublishesDependencyChangesAndRefreshDeclinesOnlyPendingApproval() async throws {
+        let h = try await Harness()
+        defer { h.fixture.remove() }
+        _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm))
+        try await h.fixture.addInstalled(node)
+        let project = try await h.add("review-observation")
+        _ = try await ready(project, in: h)
+        var changes = 0
+        let subscription = h.workflow.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+
+        let approval = try await review(project, in: h)
+        #expect(changes >= 2) // Reviewing and approval, without changing tool state.
+        #expect(!h.workflow.canStart(projectID: project.id))
+        h.workflow.refresh(projectID: project.id)
+        _ = try await h.untilReady(project.id)
+        guard case .cancelledBeforeStart = h.workflow.dependencyStates[project.id] else {
+            Issue.record("Refresh should dismiss the pending approval"); return
+        }
+        let next = try await review(project, in: h)
+        h.workflow.declineDependencyInstall(projectID: project.id, approvalID: approval.id)
+        #expect(!h.workflow.canStart(projectID: project.id))
+        let beforeDecline = changes
+        h.workflow.declineDependencyInstall(projectID: project.id, approvalID: next.id)
+        #expect(changes > beforeDecline)
+        #expect(h.workflow.canStart(projectID: project.id))
     }
 
     @Test func installCanAnswerAnUnterminatedPromptOnlyWhileRunning() async throws {
@@ -484,7 +554,7 @@ struct ProjectOperationLifecycleTests {
         return try await h.untilReady(project.id)
     }
 
-    private func review(_ project: Project, in h: Harness) async throws -> ProjectWorkflow.DependencyDisclosure {
+    private func review(_ project: Project, in h: Harness) async throws -> DependencyInstallCoordinator.Disclosure {
         h.workflow.requestDependencyReview(projectID: project.id)
         try await until { if case .approval = h.workflow.dependencyStates[project.id] { true } else { false } }
         guard case .approval(let disclosure) = h.workflow.dependencyStates[project.id] else { throw ManagedStoreError.stale }

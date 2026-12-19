@@ -304,6 +304,41 @@ struct DependencyInstallTests {
         #expect(outcome.message.contains("cancelled"))
     }
 
+    @Test func coordinatorOwnsApprovalOutputAndHistoryWithoutProjectWorkflow() async throws {
+        let fixture = try Fixture(tool: .npm, body: "echo installed")
+        defer { fixture.remove() }
+        let id = fixture.project.id
+        let workspaces = WorkspaceOperations(journal: RunJournal(url: fixture.root.appendingPathComponent("runs.json")))
+        await workspaces.recover()
+        let output = ProjectOutputHistory()
+        let installs = DependencyInstallCoordinator(backend: fixture.backend(), workspaces: workspaces,
+                                                    output: output, settingsURL: fixture.projects.settingsURL)
+        let review = try #require(installs.requestReview(fixture.verified()) { action in
+            #expect(action == .none)
+        })
+        await review.value
+        guard case .approval(let approval) = installs.states[id] else {
+            Issue.record("Missing install approval"); return
+        }
+        #expect(!workspaces.hasDependencyOwnership(projectID: id))
+        #expect(fixture.launches.isEmpty)
+        let install = try #require(installs.confirm(projectID: id, approvalID: approval.id) { action in
+            #expect(action == .refreshTools)
+            #expect(!workspaces.hasDependencyOwnership(projectID: id))
+        })
+        #expect(workspaces.hasDependencyOwnership(projectID: id))
+        #expect(installs.confirm(projectID: id, approvalID: approval.id) { _ in Issue.record("Replayed approval") } == nil)
+        await install.value
+        #expect(fixture.launches.count == 1)
+        #expect(output.buffer(for: id).entries.contains { $0.text == "installed\n" })
+        #expect(installs.states[id]?.completedResult == .succeeded)
+        #expect(installs.lastInstall(projectID: id) == nil)
+        installs.reset(projectID: id)
+        #expect(installs.lastInstall(projectID: id)?.result == .succeeded)
+        installs.removeProject(id)
+        #expect(installs.lastInstall(projectID: id) == nil)
+    }
+
     @MainActor
     private final class Fixture {
         let root: URL
