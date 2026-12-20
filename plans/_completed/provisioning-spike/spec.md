@@ -37,7 +37,7 @@ Non-goals:
 
 These are static code observations, not VM validation:
 
-- [ProcessLauncher.swift](../../dev-manager/Runs/ProcessLauncher.swift) runs commands through a login/interactive Zsh shell but supplies no interactive stdin. Its existing process runner is not a terminal for installer prompts.
+- [ProcessLauncher.swift](../../dev-manager/Execution/ProcessLauncher.swift) runs commands through a login/interactive Zsh shell but supplies no interactive stdin. Its existing process runner is not a terminal for installer prompts.
 - [ShellEnvironment.swift](../../dev-manager/Runs/ShellEnvironment.swift) includes Homebrew locations in its baseline PATH and permits shell initialization files to augment the environment. This does not establish that fnm-managed Node works without shell configuration.
 - [ProcessSupervisor.swift](../../dev-manager/Runs/ProcessSupervisor.swift) treats its wrapper handshake as process startup; [SiteDiscovery.swift](../../dev-manager/Discovery/SiteDiscovery.swift) separately probes for responding websites. The spike must distinguish process startup from an HTTP-ready fixture.
 - [ContentView.swift](../../dev-manager/App/ContentView.swift) accepts the existing store and runner. There is no provisioning UI or state model.

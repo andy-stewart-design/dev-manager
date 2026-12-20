@@ -54,6 +54,18 @@ When available, browser-based sign-in can be started from the provisioning UI fo
 
 The deployment target is macOS 15.0; numeric Version and Build are configured in the app target’s General settings.
 
+### Source layout
+
+The app is one target. Tests in `dev-managerTests/` mirror the feature folders in `dev-manager/`.
+
+- **App** wires up windows and handles launch and quit.
+- **Projects** manages registration, project settings, tool selection and dependency installs.
+- **Runs** supervises servers, tracks workspace ownership and recovers interrupted runs.
+- **Execution** launches processes, handles command input and output, and reads the project shell environment.
+- **Toolchains** manages private mise, tool versions and the environment for the selected tools.
+- **Provisioning** handles machine setup, installer handoffs and GitHub sign-in.
+- **Discovery** finds local sites served by running projects.
+
 ## Distribution
 
 1. In the app target’s **General** settings, set numeric **Version** and **Build** values (for example, `0.1.0` and `1`). Keep the minimum macOS version at 15 and confirm the **AppIcon** asset is selected. Do not put an alpha suffix in Apple’s numeric version; use it only in the ZIP filename.
