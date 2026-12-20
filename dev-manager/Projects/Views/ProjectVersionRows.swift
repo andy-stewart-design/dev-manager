@@ -9,12 +9,17 @@ struct ProjectVersionRows: View {
     @FocusState private var focusedTool: ManagedToolchain.Tool?
 
     var body: some View {
-        if draft.scripts.isEmpty && draft.inspection.metadata.recognized {
-            note("No usable scripts in the selected package.json.")
-        } else if !draft.scripts.isEmpty {
-            Picker("Primary script", selection: $script) {
-                if script == nil { Text("Choose a script").tag(nil as String?) }
-                ForEach(draft.scripts, id: \.self) { Text($0).tag(Optional($0)) }
+        if draft.inspection.metadata.recognized || draft.original != nil {
+            if !draft.scripts.isEmpty {
+                Picker("Start script", selection: $script) {
+                    Text("None").tag(nil as String?)
+                    ForEach(draft.scripts, id: \.self) { Text($0).tag(Optional($0)) }
+                }
+            }
+            if draft.scripts.isEmpty && draft.inspection.metadata.recognized {
+                note("No Start scripts are available in this folder. You can still set up tools and install dependencies.")
+            } else if !draft.scripts.isEmpty && script == nil {
+                note("A script is only required for Start, not for setup or dependency installation.")
             }
 
             version(.node, value: $draft.nodeVersion, custom: $customNode)

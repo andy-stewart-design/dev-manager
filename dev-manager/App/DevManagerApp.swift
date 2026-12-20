@@ -1,8 +1,40 @@
 import SwiftUI
 
+/// Hosted tests launch this executable too. Choose the app before SwiftUI
+/// constructs any production stores, recovery tasks or termination delegate.
 @main
-struct dev_managerApp: App {
-    @StateObject private var projectStore: ProjectStore
+enum AppLaunch {
+    case application
+    case testHost
+
+    static let current = Self(environment: ProcessInfo.processInfo.environment)
+
+    init(environment: [String: String]) {
+        // The shared scheme marks Test explicitly. XCTest also supplies its
+        // configuration when running a test bundle outside that scheme.
+        if environment["DEV_MANAGER_TEST_HOST"] == "1" || environment["XCTestConfigurationFilePath"] != nil {
+            self = .testHost
+        } else {
+            self = .application
+        }
+    }
+
+    static func main() {
+        switch current {
+        case .application: DevManagerApp.main()
+        case .testHost: TestHostApp.main()
+        }
+    }
+}
+
+private struct TestHostApp: App {
+    var body: some Scene {
+        Settings { EmptyView() }
+    }
+}
+
+private struct DevManagerApp: App {
+    @State private var projectStore: ProjectStore
     @StateObject private var projectRunner: ProjectRunner
     @StateObject private var workflow: ProjectWorkflow
     @StateObject private var loginCoordinator = GitHubLoginCoordinator()
@@ -14,7 +46,7 @@ struct dev_managerApp: App {
 
     init() {
         let projects = ProjectStore()
-        _projectStore = StateObject(wrappedValue: projects)
+        _projectStore = State(initialValue: projects)
         do {
             managedStore = try ManagedStoreOperations.production()
             managedStoreIssue = nil

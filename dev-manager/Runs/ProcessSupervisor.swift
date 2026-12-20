@@ -45,6 +45,7 @@ final class ProcessSupervisor {
         var readers: [OutputReader] = []
         var outputInbox: OutputInbox?
         var launchTask: Task<Void, Never>?
+        var exitObserver: Task<Void, Never>?
         var cleanupTask: Task<StopResult, Never>?
         var stopRequested = false
 
@@ -81,7 +82,7 @@ final class ProcessSupervisor {
         let scope = snapshot.inspection.scope
         let executables: [ExecutableStamp]
         do {
-            try revalidate(snapshot)
+            try checkRegistration(project)
             executables = try ExecutableStamp.capture(verified.pairing)
             try workspaces.claimRun(projectID: project.id, scope: scope, owner: runID)
         } catch {
@@ -94,19 +95,21 @@ final class ProcessSupervisor {
         activeRuns[project.id] = run
         publish(run)
 
-        let prepareGuided = self.prepareGuided
         run.launchTask = Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
             var prepared: PreparedScript?
             do {
                 try Task.checkCancellation()
                 guard let prepareGuided else {
                     throw ProjectMetadata.Diagnostic(level: .attention, message: "The app-managed tool store is unavailable. No installation was attempted.")
                 }
+                try await revalidate(snapshot, runID: runID)
                 let invocation = try await prepareGuided(verified)
                 prepared = invocation // Retain ownership of the launch directory if commit fails.
-                try self?.commitLaunch(verified, executables: executables, runID: runID, prepared: invocation)
+                try await revalidate(snapshot, runID: runID)
+                try commitLaunch(verified, executables: executables, runID: runID, prepared: invocation)
             } catch {
-                self?.launchCompleted(process: nil, prepared: prepared, project: project, runID: runID, error: error)
+                launchCompleted(process: nil, prepared: prepared, project: project, runID: runID, error: error)
                 if !Task.isCancelled, !(error is CancellationError),
                    error is ManagedToolchain.Attention || error is ManagedStoreError || (error as? WorkspaceLeaseError) == .changed {
                     onInvalidated()
@@ -127,8 +130,6 @@ final class ProcessSupervisor {
         guard let run = activeRuns[project.id], run.runID == runID, !run.stopRequested else {
             throw CancellationError()
         }
-        try revalidate(snapshot)
-        try workspaces.check(projectID: project.id, scope: scope, owner: runID)
         guard prepared.invocation.folder.path == project.folderURL.path,
               let target = scope.target.ancestry.last else { throw WorkspaceLeaseError.changed }
         guard try ExecutableStamp.capture(verified.pairing) == executables else { throw ManagedStoreError.stale }
@@ -138,10 +139,15 @@ final class ProcessSupervisor {
         launchCompleted(process: process, prepared: prepared, project: project, runID: runID, error: nil)
     }
 
-    private func revalidate(_ snapshot: ProjectSnapshot) throws {
-        let project = snapshot.project
-        let current: Project? = if let currentProject { currentProject(project.id) } else { project }
-        try snapshot.validateStart(current: current)
+    private func revalidate(_ snapshot: ProjectSnapshot, runID: UUID) async throws {
+        try await workspaces.check(projectID: snapshot.project.id, scope: snapshot.inspection.scope, owner: runID)
+        try await snapshot.checkStart()
+        try Task.checkCancellation()
+        try checkRegistration(snapshot.project)
+    }
+
+    private func checkRegistration(_ project: Project) throws {
+        if let currentProject, currentProject(project.id) != project { throw ManagedStoreError.stale }
     }
 
     private func launchCompleted(process: SpawnedProcess?, prepared: PreparedScript?, project: Project, runID: UUID, error: Error?) {
@@ -202,12 +208,14 @@ final class ProcessSupervisor {
         run.readers = [stdoutReader, stderrReader]
         publish(run)
 
-        Task.detached(priority: .utility) { [weak self] in
-            switch ProcessLauncher.waitForExitObservation(processID: process.processID) {
-            case .success:
-                await self?.launcherExited(projectID: project.id, runID: runID, error: nil)
-            case let .failure(error):
-                await self?.launcherExited(projectID: project.id, runID: runID, error: error)
+        run.exitObserver = Task(priority: .utility) { [weak self] in
+            do {
+                try await ProcessLauncher.waitForExitObservation(processID: identity.processID)
+                self?.launcherExited(projectID: project.id, runID: runID, error: nil)
+            } catch is CancellationError {
+                // Explicit Stop took over observation and cleanup.
+            } catch {
+                self?.launcherExited(projectID: project.id, runID: runID, error: error)
             }
         }
 
@@ -243,8 +251,7 @@ final class ProcessSupervisor {
         publish(run)
     }
 
-    /// Starts/join one cleanup operation per owned run. The blocking OS calls are
-    /// explicitly detached; the main actor only coordinates state and completion.
+    /// Start or join one cleanup operation per owned run.
     func stopAll() async -> Bool {
         let runs = Array(activeRuns.values)
         for run in runs { requestStop(run, forQuit: true) }
@@ -286,10 +293,16 @@ final class ProcessSupervisor {
         if let task = run.cleanupTask { return task }
         guard let identity = run.identity else { return nil }
         let (projectID, runID) = (run.projectID, run.runID)
+        run.exitObserver?.cancel()
+        run.exitObserver = nil
         let task = Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .userInitiated) {
-                ProcessLauncher.stop(identity: identity)
-            }.value
+            // Signal escalation and reaping can block. Don't occupy a Swift
+            // concurrency worker, and always join cleanup even if Quit is cancelled.
+            let result = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(returning: ProcessLauncher.stop(identity: identity))
+                }
+            }
             self?.apply(stopResult: result, projectID: projectID, runID: runID)
             return result
         }
@@ -317,10 +330,10 @@ final class ProcessSupervisor {
 
     private func launcherExited(projectID: UUID, runID: UUID, error: Error?) {
         guard let run = activeRuns[projectID], run.runID == runID else { return }
+        // Stop may already have taken ownership while this callback was queued.
+        guard run.exitObserver != nil else { return }
+        run.exitObserver = nil
         run.siteDiscovery?.cancel()
-        // The cleanup result is authoritative, including if its reap wins the
-        // race with this exit observer or a failed attempt needs a retry.
-        guard !run.cleanupCompleted, run.cleanupError == nil else { return }
         if let error {
             run.phase = .failed
             run.message = "The launcher exit could not be observed safely: \(error.localizedDescription)"

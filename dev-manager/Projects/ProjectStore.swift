@@ -1,15 +1,16 @@
-import Combine
 import Darwin
 import Foundation
+import Observation
 
 @MainActor
-final class ProjectStore: ObservableObject {
+@Observable
+final class ProjectStore {
     static let schemaVersion = 4
-    private var loadedBytes: Data?
+    @ObservationIgnored private var loadedBytes: Data?
     private static let settingsByteLimit = 1024 * 1024
 
-    @Published private(set) var projects: [Project] = []
-    @Published private(set) var errorMessage: String?
+    private(set) var projects: [Project] = []
+    private(set) var errorMessage: String?
 
     let settingsURL: URL
     private(set) var isReadOnly = false
@@ -31,12 +32,12 @@ final class ProjectStore: ObservableObject {
             .appendingPathComponent("projects.json", isDirectory: false)
     }
 
-    /// Register the script and both choices in a single write, before setup.
-    func addProject(folderURL: URL, guidedScript: String, selection: GuidedVersions) throws -> Project {
+    /// Register the optional Start script and both tool choices in a single write, before setup.
+    func addProject(inspection: ProjectInspection, guidedScript: String?, selection: GuidedVersions) throws -> Project {
         guard !isReadOnly else { throw ProjectStoreError.readOnly }
-        try Project.validate(folderURL: folderURL)
-        let folder = folderURL.standardizedFileURL
-        guard ProjectMetadataReader.inspect(folder).scripts.contains(guidedScript) else {
+        let metadata = inspection.metadata
+        let folder = metadata.registeredFolder
+        guard metadata.recognized, guidedScript.map(metadata.scripts.contains) ?? true else {
             throw ProjectStoreError.invalidFormat
         }
         let project = Project(id: UUID(), folderPath: folder.path, guidedScript: guidedScript, guidedVersions: selection)
@@ -44,12 +45,12 @@ final class ProjectStore: ObservableObject {
         return project
     }
 
-    func saveSelection(_ selection: GuidedVersions, script: String, for projectID: UUID) throws {
+    func saveSelection(_ selection: GuidedVersions, script: String?, for projectID: UUID) throws {
         guard !isReadOnly else { throw ProjectStoreError.readOnly }
         guard let index = projects.firstIndex(where: { $0.id == projectID }) else {
             throw ProjectStoreError.projectNotFound
         }
-        guard projects[index].guidedScript != nil, ManagedToolchain.supportsScriptName(script) else {
+        guard projects[index].isGuided, script.map(ManagedToolchain.supportsScriptName) ?? true else {
             throw ProjectStoreError.invalidFormat
         }
         var updated = projects
@@ -106,11 +107,12 @@ final class ProjectStore: ObservableObject {
                 loaded = try JSONDecoder().decode(Settings.self, from: data).projects
                 for (row, project) in zip(rows, loaded) {
                     var keys: Set<String> = ["id", "folderPath"]
+                    if project.isGuided { keys.insert("guidedVersions") }
                     if let script = project.guidedScript {
-                        guard ManagedToolchain.supportsScriptName(script), project.guidedVersions != nil else {
+                        guard ManagedToolchain.supportsScriptName(script), project.isGuided else {
                             throw ProjectStoreError.invalidFormat
                         }
-                        keys.formUnion(["guidedScript", "guidedVersions"])
+                        keys.insert("guidedScript")
                     }
                     guard Set(row.keys) == keys else { throw ProjectStoreError.invalidFormat }
                 }

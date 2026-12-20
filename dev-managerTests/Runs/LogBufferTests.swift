@@ -1,9 +1,43 @@
 import Foundation
+import Observation
+import os
 import Testing
 @testable import dev_manager
 
 @Suite(.serialized)
 struct LogBufferTests {
+    @Test("output observes published batches, including the first batch after clearing")
+    @MainActor
+    func batchedDisplayUpdates() {
+        let buffer = LogBuffer()
+        let section = ProjectOutputSection(buffer: buffer, position: .init(), state: nil, terminalInput: nil)
+        let updates = OSAllocatedUnfairLock(initialState: 0)
+        let runID = UUID()
+
+        func observeDisplay() {
+            // SwiftUI re-evaluates the section after each invalidation.
+            withObservationTracking {
+                _ = section.body
+            } onChange: {
+                updates.withLock { $0 += 1 }
+            }
+        }
+
+        observeDisplay()
+        buffer.append(runID: runID, stream: .stdout, text: "first\n")
+        buffer.append(runID: runID, stream: .stderr, text: "second\n")
+        #expect(updates.withLock { $0 } == 0)
+        buffer.publish()
+        #expect(updates.withLock { $0 } == 1)
+
+        observeDisplay()
+        buffer.clear()
+        #expect(updates.withLock { $0 } == 2)
+        observeDisplay()
+        buffer.begin("[RUN] npm run dev", operationID: UUID())
+        #expect(updates.withLock { $0 } == 3)
+    }
+
     @Test("complete lines do not create partial rows")
     @MainActor
     func completeLinesAndEntryBound() {

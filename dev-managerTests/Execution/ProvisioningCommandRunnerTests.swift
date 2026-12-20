@@ -25,7 +25,7 @@ struct ProvisioningCommandRunnerTests {
 
     @Test("leader exit with inherited pipes returns bounded timeout diagnostics and cleans its group")
     func descendantHoldingPipesCannotExtendCommandDeadline() async throws {
-        let root = try makeTemporaryDirectory()
+        let root = try makeTestTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let groupFile = root.appendingPathComponent("group-id")
         let script = root.appendingPathComponent("holds-pipes.sh")
@@ -69,7 +69,7 @@ struct ProvisioningCommandRunnerTests {
 
     @Test("leader-only timeout signals and reaps the owned leader within the bound")
     func leaderOnlyTimeoutReapsLeader() async throws {
-        let root = try makeTemporaryDirectory()
+        let root = try makeTestTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let leaderFile = root.appendingPathComponent("leader-id")
         let script = root.appendingPathComponent("leader-only.sh")
@@ -110,7 +110,7 @@ struct ProvisioningCommandRunnerTests {
 
     @Test("truncated UTF-8 tail discards partial leading scalar")
     func truncatedUTF8Tail() async throws {
-        let root = try makeTemporaryDirectory()
+        let root = try makeTestTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let payload = root.appendingPathComponent("payload")
         try Data((String(repeating: "😀", count: 3001) + "X").utf8).write(to: payload)
@@ -123,7 +123,7 @@ struct ProvisioningCommandRunnerTests {
 
     @Test("captured cancellation cleans and reaps the owned process group")
     func capturedCancellation() async throws {
-        let root = try makeTemporaryDirectory()
+        let root = try makeTestTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let marker = root.appendingPathComponent("pid")
         let task = Task {
@@ -156,11 +156,113 @@ struct ProvisioningCommandRunnerTests {
         #expect(!FileManager.default.fileExists(atPath: marker.path))
     }
 
-    private func makeTemporaryDirectory() throws -> URL {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dev-manager-provisioning-runner-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-        return url
+    @Test("terminal install exposes all three TTYs, streams prompts, and keeps input out of the transcript")
+    func terminalInputAndEOF() async throws {
+        let input = ProvisioningTerminalInput()
+        let (output, writer) = AsyncStream<Data>.makeStream()
+        let script = """
+            test -t 0 && test -t 1 && test -t 2 || exit 1
+            printf 'Answer: ' >&2
+            IFS= read -r answer && test "$answer" = 'fixture-answer' || exit 2
+            if IFS= read -r ignored; then exit 3; fi
+            printf 'accepted\\n'
+            """
+        #expect(!input.isAvailable && input.send(Data([0x04])) == 0)
+        let task = Task {
+            let result = await ProvisioningCommandRunner.runCancellable(URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", script], timeout: 5, terminalInput: input, onOutput: { stream, data in
+                    #expect(stream == .stdout)
+                    writer.yield(data)
+                })
+            writer.finish()
+            return result
+        }
+        defer { task.cancel() }
+        var transcript = Data()
+        for await chunk in output {
+            transcript.append(chunk)
+            if String(decoding: transcript, as: UTF8.self).contains("Answer: ") { break }
+        }
+        #expect(input.isAvailable)
+        let answer = Data("fixture-answer\n".utf8)
+        #expect(input.send(answer) == answer.count)
+        #expect(input.sendEOF())
+        let result = await task.value
+        #expect(result.succeeded && result.didStart)
+        #expect(result.stdout.contains("accepted"))
+        #expect(!result.stdout.contains("fixture-answer"))
+        #expect(!input.isAvailable && !input.sendEOF())
+    }
+
+    @Test("raw terminal accepts arrow sequence and Enter without changing argv")
+    func rawTerminalKeys() async throws {
+        let input = ProvisioningTerminalInput()
+        let (output, writer) = AsyncStream<Data>.makeStream()
+        let script = """
+            /bin/stty raw -echo || exit 1
+            printf 'ready'
+            got=$(/bin/dd bs=1 count=4 2>/dev/null)
+            test "$got" = "$(printf '\\033[A\\r')"
+            """
+        let task = Task {
+            let result = await ProvisioningCommandRunner.runCancellable(URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", script], timeout: 5, terminalInput: input,
+                onOutput: { _, data in writer.yield(data) })
+            writer.finish()
+            return result
+        }
+        defer { task.cancel() }
+        var transcript = Data()
+        for await chunk in output {
+            transcript.append(chunk)
+            if String(decoding: transcript, as: UTF8.self).contains("ready") { break }
+        }
+        #expect(input.send(Data([0x1b, 0x5b, 0x41, 0x0d])) == 4)
+        #expect(await task.value.succeeded)
+    }
+
+    @Test("deadline-free terminal install is cancellable while waiting for input")
+    func cancelTerminalRead() async throws {
+        let root = try makeTestTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let marker = root.appendingPathComponent("pid")
+        let input = ProvisioningTerminalInput()
+        let task = Task {
+            await ProvisioningCommandRunner.runCancellable(URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "sleep 30 & echo $$ > \"$MARKER\"; read answer"],
+                environment: ["MARKER": marker.path], timeout: nil, terminalInput: input)
+        }
+        defer { task.cancel() }
+        try await waitForFile(marker)
+        let pid = try #require(Int32(String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        task.cancel()
+        let result = await task.value
+        #expect(result.cancelled && !result.timedOut && !result.cleanupUnconfirmed)
+        #expect(!input.isAvailable)
+        #expect(kill(pid, 0) != 0 && !ProcessLauncher.isGroupAlive(pid))
+    }
+
+    @Test("terminal launch failure and deadlines leave input unavailable")
+    func terminalLaunchFailureAndTimeout() async {
+        let missingInput = ProvisioningTerminalInput()
+        let failed = await ProvisioningCommandRunner.runCancellable(URL(fileURLWithPath: "/dev/null/not-an-executable"),
+            arguments: [], timeout: nil, terminalInput: missingInput)
+        #expect(!failed.didStart && !missingInput.isAvailable)
+
+        let timeoutInput = ProvisioningTerminalInput()
+        let timedOut = await ProvisioningCommandRunner.runCancellable(URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "read answer"], timeout: 0.5, terminalInput: timeoutInput)
+        #expect(timedOut.didStart && timedOut.timedOut && !timedOut.cleanupUnconfirmed)
+        #expect(!timeoutInput.isAvailable)
+    }
+
+    @Test("noninteractive deadline-free launch gets EOF and cleans inherited writers after exit")
+    func terminalOptOut() async {
+        let started = ProcessInfo.processInfo.systemUptime
+        let result = await ProvisioningCommandRunner.runCancellable(URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "sleep 30 & test ! -t 0 && ! read unused && printf out && printf err >&2"], timeout: nil)
+        #expect(result.succeeded && result.stdout == "out" && result.stderr == "err")
+        #expect(ProcessInfo.processInfo.systemUptime - started < 10)
     }
 
     private func waitForFile(_ url: URL) async throws {

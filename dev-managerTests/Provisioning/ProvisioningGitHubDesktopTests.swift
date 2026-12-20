@@ -114,9 +114,9 @@ struct ProvisioningGitHubDesktopTests {
 
     @Test func quitWaitsForBrewLoggingAndVerification() async throws {
         let installs = HomebrewInstallCoordinator()
-        let brew = ProjectWorkflowTests.Gate()
-        let verification = ProjectWorkflowTests.Gate()
-        let quitStarted = ProjectWorkflowTests.Gate()
+        let brew = TestGate()
+        let verification = TestGate()
+        let quitStarted = TestGate()
         defer { brew.open(); verification.open(); quitStarted.open() }
         let probe = DesktopInstallProbe(preflight: .missing("app missing"), postflight: .ready("Desktop"))
         let model = await makeModel(probe, installs: installs, brew: brew, verification: verification)
@@ -151,7 +151,7 @@ struct ProvisioningGitHubDesktopTests {
 
     @Test func quitDuringPreflightSkipsBrewAndVetoAllowsNewInstall() async throws {
         let installs = HomebrewInstallCoordinator()
-        let preflight = ProjectWorkflowTests.Gate()
+        let preflight = TestGate()
         defer { preflight.open() }
         let probe = DesktopInstallProbe(preflight: .missing("app missing"))
         let model = await makeModel(probe, installs: installs, preflight: preflight)
@@ -174,36 +174,40 @@ struct ProvisioningGitHubDesktopTests {
     private func makeModel(
         _ probe: DesktopInstallProbe,
         installs: HomebrewInstallCoordinator? = nil,
-        preflight: ProjectWorkflowTests.Gate? = nil,
-        brew: ProjectWorkflowTests.Gate? = nil,
-        verification: ProjectWorkflowTests.Gate? = nil,
+        preflight: TestGate? = nil,
+        brew: TestGate? = nil,
+        verification: TestGate? = nil,
         desktop: ProvisioningCheck.State = .missing("app missing"),
         developerTools: ProvisioningCheck.State = .ready("Apple"),
         homebrew: ProvisioningCheck.State = .ready("Homebrew")
     ) async -> ProvisioningModel {
         let model = ProvisioningModel(dependencies: ProvisioningModelDependencies(
-            adminEligibility: { .administrator },
-            inspect: {
-                ProvisioningInspection(
-                    developerTools: .init(id: .developerTools, state: developerTools),
-                    developerToolsExecutableURL: nil,
-                    homebrew: .init(id: .homebrew, state: homebrew),
-                    githubDesktop: .init(id: .githubDesktop, state: desktop)
-                )
-            },
-            inspectTarget: { id in
-                if id == .homebrew { await preflight?.pause() }
-                if id == .githubDesktop, await probe.installCount > 0 { await verification?.pause() }
-                return await probe.inspect(id)
-            },
-            installGitHubDesktop: {
-                await brew?.pause()
-                return await probe.install()
-            },
-            recordInstallation: { label, _ in
-                #expect(label == "brew install --cask github")
-                return .wrote(URL(fileURLWithPath: "/tmp/github-desktop-test.log"))
-            }
+            inspection: .init(
+                adminEligibility: { .administrator },
+                all: {
+                    ProvisioningInspection(
+                        developerTools: .init(id: .developerTools, state: developerTools),
+                        developerToolsExecutableURL: nil,
+                        homebrew: .init(id: .homebrew, state: homebrew),
+                        githubDesktop: .init(id: .githubDesktop, state: desktop)
+                    )
+                },
+                target: { id in
+                    if id == .homebrew { await preflight?.pause() }
+                    if id == .githubDesktop, await probe.installCount > 0 { await verification?.pause() }
+                    return await probe.inspect(id)
+                }
+            ),
+            installers: .init(
+                installGitHubDesktop: {
+                    await brew?.pause()
+                    return await probe.install()
+                },
+                recordInstallation: { label, _ in
+                    #expect(label == "brew install --cask github")
+                    return .wrote(URL(fileURLWithPath: "/tmp/github-desktop-test.log"))
+                }
+            )
         ), homebrewInstalls: installs)
         await model.refreshAdminEligibilityOnOpen()
         await model.checkAgain()

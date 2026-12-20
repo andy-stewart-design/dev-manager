@@ -2,9 +2,17 @@ import Darwin
 import Foundation
 
 /// The folder and workspace observed together, before or after registration.
-struct ProjectInspection {
+nonisolated struct ProjectInspection: Sendable {
     let metadata: ProjectMetadata
     let scope: WorkspaceScope
+
+    @concurrent
+    static func read(_ folder: URL) async throws -> Self {
+        try Task.checkCancellation()
+        let inspection = try Self(folder)
+        try Task.checkCancellation()
+        return inspection
+    }
 
     init(_ folder: URL) throws {
         try Project.validate(folderURL: folder)
@@ -25,47 +33,41 @@ struct ProjectInspection {
     }
 }
 
-struct ProjectSnapshot {
+nonisolated struct ProjectSnapshot: Sendable {
     let project: Project
     let inspection: ProjectInspection
 
-    init(_ project: Project) throws {
-        self.project = project
-        inspection = try ProjectInspection(project.folderURL)
-    }
-
     // Setup and Install depend on the registration and physical ownership,
     // not on a version suggestion or the availability of the Start script.
-    @discardableResult
-    func validate(current: Project?) throws -> ProjectSnapshot {
-        guard current == project, let fresh = try? ProjectSnapshot(project),
-              fresh.inspection.scope == inspection.scope else { throw ManagedStoreError.stale }
-        return fresh
+    func refreshed() async throws -> Self {
+        let fresh = try? await ProjectInspection.read(project.folderURL)
+        try Task.checkCancellation()
+        guard let fresh, fresh.scope == inspection.scope else { throw ManagedStoreError.stale }
+        return Self(project: project, inspection: fresh)
     }
 
-    func validateStart(current: Project?) throws {
-        let fresh = try validate(current: current)
+    @concurrent
+    func checkStart() async throws {
+        let fresh = try await refreshed()
         guard let name = project.guidedScript else { throw ManagedStoreError.stale }
         try inspection.validateScript(name, against: fresh.inspection)
     }
 }
 
-/// A verified pair remains useful for Install even if the selected script disappears.
+/// A verified pair is useful for Install even without an available Start script.
 @MainActor
 final class VerifiedProject {
     let snapshot: ProjectSnapshot
     let pairing: ManagedToolchain.Selection
-    let script: String
-    var scriptAvailable: Bool { snapshot.inspection.scriptBody(script) != nil }
+    var script: String? { snapshot.project.guidedScript }
+    var scriptAvailable: Bool { script.flatMap(snapshot.inspection.scriptBody) != nil }
 
     init(snapshot: ProjectSnapshot, pairing: ManagedToolchain.Selection) throws {
         let project = snapshot.project
-        guard let script = project.guidedScript,
-              let versions = project.guidedVersions, versions.node == pairing.node,
+        guard let versions = project.guidedVersions, versions.node == pairing.node,
               versions.manager == pairing.managerChoice else { throw ManagedStoreError.stale }
         self.snapshot = snapshot
         self.pairing = pairing
-        self.script = script
     }
 }
 

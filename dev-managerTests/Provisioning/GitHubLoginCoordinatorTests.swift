@@ -289,22 +289,27 @@ struct GitHubLoginCoordinatorTests {
         let counts = LifecycleCounts()
         let context = context
         let dependencies = ProvisioningModelDependencies(
-            runGitHubLogin: { _, _, _ in await counts.run(); return await process.wait() },
-            inspectGitHubAuth: { _, host in
-                await counts.inspect()
-                return .init(host: host, outcome: .notSignedIn, environmentCredential: nil)
-            },
-            inspectGitHubAuthSummary: { _ in .unavailable },
-            inspect: {
-                func missing(_ id: ProvisioningCheck.ID) -> ProvisioningCheck {
-                    .init(id: id, state: .missing("missing"))
+            inspection: .init(
+                all: {
+                    func missing(_ id: ProvisioningCheck.ID) -> ProvisioningCheck {
+                        .init(id: id, state: .missing("missing"))
+                    }
+                    return ProvisioningInspection(
+                        developerTools: missing(.developerTools), developerToolsExecutableURL: nil,
+                        homebrew: missing(.homebrew),
+                        githubCLI: .init(id: .githubCLI, state: .ready("ready")),
+                        githubCLIContext: context)
                 }
-                return ProvisioningInspection(
-                    developerTools: missing(.developerTools), developerToolsExecutableURL: nil,
-                    homebrew: missing(.homebrew),
-                    githubCLI: .init(id: .githubCLI, state: .ready("ready")),
-                    githubCLIContext: context)
-            })
+            ),
+            gitHubAuth: .init(
+                login: { _, _, _ in await counts.run(); return await process.wait() },
+                status: { _, host in
+                    await counts.inspect()
+                    return .init(host: host, outcome: .notSignedIn, environmentCredential: nil)
+                },
+                summary: { _ in .unavailable }
+            )
+        )
         var modelA: ProvisioningModel? = ProvisioningModel(dependencies: dependencies, loginCoordinator: owner)
         let modelB = ProvisioningModel(dependencies: dependencies, loginCoordinator: owner)
         await modelA!.checkAgain()

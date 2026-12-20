@@ -177,10 +177,11 @@ nonisolated enum ProvisioningCommandRunner {
 
     nonisolated static func runCancellable(
         _ executableURL: URL, arguments: [String], environment: [String: String] = [:],
-        timeout: TimeInterval = ProvisioningConfiguration.commandTimeout,
+        timeout: TimeInterval? = ProvisioningConfiguration.commandTimeout,
         isolatedWorkingDirectory: URL? = nil,
         stdoutCapture: ProvisioningStdoutCapture = .diagnosticTail,
         target: WorkspaceScope.Directory.Identity? = nil,
+        terminalInput: ProvisioningTerminalInput? = nil,
         onOutput: ProvisioningOutputCallback? = nil
     ) async -> ProvisioningProcessResult {
         let state = ProvisioningDrainCancellation()
@@ -194,7 +195,7 @@ nonisolated enum ProvisioningCommandRunner {
                         executableURL: executableURL, arguments: arguments, environment: childEnvironment,
                         label: nil, timeout: timeout, commandCancellation: state,
                         workingDirectory: isolatedWorkingDirectory, stdoutCapture: stdoutCapture,
-                        target: target, outputRelay: onOutput.map(ProvisioningOutputRelay.init)))
+                        target: target, terminalInput: terminalInput, outputRelay: onOutput.map(ProvisioningOutputRelay.init)))
                 }
             }
         } onCancel: { state.cancel() }
@@ -225,12 +226,13 @@ nonisolated enum ProvisioningCommandRunner {
         arguments: [String],
         environment: [String: String],
         label: String?,
-        timeout: TimeInterval,
+        timeout: TimeInterval?,
         streaming: ProvisioningStreamingState? = nil,
         commandCancellation: ProvisioningDrainCancellation? = nil,
         workingDirectory: URL? = nil,
         stdoutCapture: ProvisioningStdoutCapture = .diagnosticTail,
         target: WorkspaceScope.Directory.Identity? = nil,
+        terminalInput: ProvisioningTerminalInput? = nil,
         outputRelay: ProvisioningOutputRelay? = nil
     ) -> ProvisioningProcessResult {
         if commandCancellation?.isCancelled == true {
@@ -242,7 +244,7 @@ nonisolated enum ProvisioningCommandRunner {
                 executableURL: executableURL,
                 arguments: arguments,
                 environment: environment,
-                workingDirectory: workingDirectory, target: target
+                workingDirectory: workingDirectory, target: target, terminal: terminalInput != nil
             )
         } catch {
             return ProvisioningProcessResult(
@@ -257,31 +259,39 @@ nonisolated enum ProvisioningCommandRunner {
         let collector = ProvisioningOutputCollector(streaming: streaming, stdoutCapture: stdoutCapture)
         let cancellation = ProvisioningDrainCancellation()
         let drains = DispatchGroup()
+        terminalInput?.attach(spawned.stdout)
         drains.enter()
         DispatchQueue.global(qos: .utility).async {
-            drain(spawned.stdout, into: collector, stream: .stdout, cancellation: cancellation, outputRelay: outputRelay)
+            drain(spawned.stdout, into: collector, stream: .stdout, cancellation: cancellation,
+                  outputRelay: outputRelay, terminalInput: terminalInput)
             drains.leave()
         }
-        drains.enter()
-        DispatchQueue.global(qos: .utility).async {
-            drain(spawned.stderr, into: collector, stream: .stderr, cancellation: cancellation, outputRelay: outputRelay)
-            drains.leave()
+        if let stderr = spawned.stderr {
+            drains.enter()
+            DispatchQueue.global(qos: .utility).async {
+                drain(stderr, into: collector, stream: .stderr, cancellation: cancellation, outputRelay: outputRelay)
+                drains.leave()
+            }
         }
 
-        let deadline = ProcessInfo.processInfo.systemUptime + max(0, timeout)
+        let deadline = timeout.map { ProcessInfo.processInfo.systemUptime + max(0, $0) }
         var leaderExited = false
         var outputCollected = false
-        while ProcessInfo.processInfo.systemUptime < deadline {
+        // Without a deadline, never wait indefinitely for inherited writers after
+        // the leader exits. Clean the group, then do a bounded final drain.
+        while deadline.map({ ProcessInfo.processInfo.systemUptime < $0 }) ?? true {
             if streaming?.reason != nil || commandCancellation?.isCancelled == true { break }
             if !leaderExited { leaderExited = hasObservedExit(spawned.processID) }
             outputCollected = drains.wait(timeout: .now()) == .success
-            if leaderExited && outputCollected { break }
+            if leaderExited && (outputCollected || deadline == nil || terminalInput != nil) { break }
             usleep(20_000)
         }
         if !leaderExited { leaderExited = hasObservedExit(spawned.processID) }
         outputCollected = drains.wait(timeout: .now()) == .success
 
-        var timedOut = (!leaderExited || !outputCollected) && commandCancellation?.isCancelled != true
+        terminalInput?.detach()
+        var timedOut = deadline != nil && (!leaderExited || (!outputCollected && terminalInput == nil))
+            && commandCancellation?.isCancelled != true
         if timedOut && streaming == nil {
             collector.append(Data("\nTimed out; terminating the provisioning process group.\n".utf8), stream: .stderr)
         }
@@ -308,7 +318,7 @@ nonisolated enum ProvisioningCommandRunner {
                 _ = drains.wait(timeout: .now() + ProvisioningConfiguration.processDrainCancellationGrace)
             }
         }
-        if !outputCollected && commandCancellation?.isCancelled != true { timedOut = true }
+        if !outputCollected && deadline != nil && commandCancellation?.isCancelled != true { timedOut = true }
 
         guard let status = reapProcess(
             spawned.processID,
@@ -330,8 +340,8 @@ nonisolated enum ProvisioningCommandRunner {
         // A clean owned group is not enough for an isolated probe if we had to
         // abandon its drains. A detached writer may still be using the private context.
         // outputCollected stays false even if the drain workers exit after cancellation.
-        let cleanupUnconfirmed = !groupWasClean || (workingDirectory != nil && !outputCollected)
-        let terminationStatus = exitCode(status)
+        let cleanupUnconfirmed = !groupWasClean || ((workingDirectory != nil || terminalInput != nil) && !outputCollected)
+        let terminationStatus = ProcessExit(status: status).exitCode ?? -1
         let output = collector.snapshot
         return ProvisioningProcessResult(
             succeeded: !timedOut && outputCollected && groupWasClean && terminationStatus == 0
@@ -371,7 +381,7 @@ nonisolated enum ProvisioningCommandRunner {
     private nonisolated struct ProvisioningSpawn: Sendable {
         let processID: Int32
         let stdout: Int32
-        let stderr: Int32
+        let stderr: Int32?
     }
 
     private nonisolated static func spawnProcess(
@@ -379,167 +389,61 @@ nonisolated enum ProvisioningCommandRunner {
         arguments: [String],
         environment: [String: String],
         workingDirectory: URL?,
-        target: WorkspaceScope.Directory.Identity?
+        target: WorkspaceScope.Directory.Identity?,
+        terminal: Bool
     ) throws -> ProvisioningSpawn {
-        let stdoutPipe = try makePipe()
-        let stderrPipe: (read: Int32, write: Int32)
-        do {
-            stderrPipe = try makePipe()
-        } catch {
-            close(stdoutPipe.read)
-            close(stdoutPipe.write)
-            throw error
-        }
-
-        let stdinFD = open("/dev/null", O_RDONLY)
-        guard stdinFD >= 0 else {
-            close(stdoutPipe.read); close(stdoutPipe.write)
-            close(stderrPipe.read); close(stderrPipe.write)
-            throw ProvisioningProcessError.spawnFailed("/dev/null: \(String(cString: strerror(errno)))")
-        }
-        let normalizedStdin: Int32
-        do {
-            normalizedStdin = try normalizeDescriptor(stdinFD)
-        } catch {
-            // normalizeDescriptor leaves the original open when duplication fails.
-            // Close it here; successful normalization has already closed the original.
-            close(stdinFD)
-            close(stdoutPipe.read); close(stdoutPipe.write)
-            close(stderrPipe.read); close(stderrPipe.write)
-            throw error
-        }
-
-        var actions = posix_spawn_file_actions_t(nil as OpaquePointer?)
-        var attributes = posix_spawnattr_t(nil as OpaquePointer?)
-        guard posix_spawn_file_actions_init(&actions) == 0 else {
-            close(normalizedStdin)
-            close(stdoutPipe.read); close(stdoutPipe.write)
-            close(stderrPipe.read); close(stderrPipe.write)
-            throw ProvisioningProcessError.spawnFailed("could not initialize file actions")
-        }
-        guard posix_spawnattr_init(&attributes) == 0 else {
-            posix_spawn_file_actions_destroy(&actions)
-            close(normalizedStdin)
-            close(stdoutPipe.read); close(stdoutPipe.write)
-            close(stderrPipe.read); close(stderrPipe.write)
-            throw ProvisioningProcessError.spawnFailed("could not initialize process-group attributes")
-        }
-        defer {
-            posix_spawn_file_actions_destroy(&actions)
-            posix_spawnattr_destroy(&attributes)
-        }
-
-        func closeParentDescriptors() {
-            close(normalizedStdin)
-            close(stdoutPipe.read); close(stdoutPipe.write)
-            close(stderrPipe.read); close(stderrPipe.write)
-        }
-
-        let flags = Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP)
-        guard posix_spawnattr_setflags(&attributes, flags) == 0,
-              posix_spawnattr_setpgroup(&attributes, 0) == 0,
-              posix_spawn_file_actions_adddup2(&actions, normalizedStdin, STDIN_FILENO) == 0,
-              posix_spawn_file_actions_adddup2(&actions, stdoutPipe.write, STDOUT_FILENO) == 0,
-              posix_spawn_file_actions_adddup2(&actions, stderrPipe.write, STDERR_FILENO) == 0,
-              posix_spawn_file_actions_addclose(&actions, normalizedStdin) == 0,
-              posix_spawn_file_actions_addclose(&actions, stdoutPipe.read) == 0,
-              posix_spawn_file_actions_addclose(&actions, stdoutPipe.write) == 0,
-              posix_spawn_file_actions_addclose(&actions, stderrPipe.read) == 0,
-              posix_spawn_file_actions_addclose(&actions, stderrPipe.write) == 0 else {
-            closeParentDescriptors()
-            throw ProvisioningProcessError.spawnFailed("could not configure the provisioning process group or output streams")
-        }
-
-        let commandArguments = [executableURL.path] + arguments
-        var argv = commandArguments.map { strdup($0) }
-        argv.append(nil)
-        defer { argv.compactMap { $0 }.forEach { free($0) } }
-        var envp = environment.map { strdup("\($0.key)=\($0.value)") }
-        envp.append(nil)
-        defer { envp.compactMap { $0 }.forEach { free($0) } }
-
-        var processID: pid_t = 0
-        guard setNonBlocking(stdoutPipe.read), setNonBlocking(stderrPipe.read) else {
-            closeParentDescriptors()
-            throw ProvisioningProcessError.spawnFailed("could not configure nonblocking output streams")
-        }
-
-        var folderFD: Int32 = -1
-        defer { if folderFD >= 0 { close(folderFD) } }
-        do {
-            if let target {
-                guard let workingDirectory else { throw WorkspaceLeaseError.changed }
-                let opened = open(workingDirectory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-                guard opened >= 0 else { throw WorkspaceLeaseError.changed }
-                do { folderFD = try normalizeDescriptor(opened) }
-                catch { close(opened); throw error }
-                var info = stat()
-                guard fstat(folderFD, &info) == 0, info.st_dev == target.device, info.st_ino == target.inode else {
-                    throw WorkspaceLeaseError.changed
-                }
-                let status: Int32
-                if #available(macOS 26, *) {
-                    status = posix_spawn_file_actions_addfchdir(&actions, folderFD)
-                } else {
-                    status = posix_spawn_file_actions_addfchdir_np(&actions, folderFD)
-                }
-                guard status == 0 else { throw WorkspaceLeaseError.changed }
-            } else if let workingDirectory, posix_spawn_file_actions_addchdir_np(&actions, workingDirectory.path) != 0 {
-                throw ProvisioningProcessError.spawnFailed("could not set the provisioning working directory")
+        let descriptors = LaunchDescriptors(pipeFailure: ProvisioningProcessError.pipeFailed)
+        let spawn = ProcessSpawn(descriptors: descriptors, failure: ProvisioningProcessError.spawnFailed)
+        func launch(_ streams: ProcessSpawn.Streams, stdout: Int32, stderr: Int32?) throws -> ProvisioningSpawn {
+            guard setNonBlocking(stdout), stderr.map(setNonBlocking) ?? true else {
+                throw ProvisioningProcessError.spawnFailed("could not configure nonblocking output streams")
             }
-        } catch {
-            closeParentDescriptors()
-            throw error
+            let child = try spawn.start(executable: executableURL, arguments: arguments, environment: environment,
+                                        workingDirectory: workingDirectory, target: target, streams: streams,
+                                        inheritance: .preserve)
+            return ProvisioningSpawn(processID: child, stdout: stdout, stderr: stderr)
         }
 
-        let result = argv.withUnsafeMutableBufferPointer { argvBuffer in
-            envp.withUnsafeMutableBufferPointer { envBuffer in
-                posix_spawn(
-                    &processID,
-                    executableURL.path,
-                    &actions,
-                    &attributes,
-                    argvBuffer.baseAddress,
-                    envBuffer.baseAddress
-                )
+        if terminal {
+            let (master, slave) = try makeTerminal(descriptors)
+            defer { close(slave) }
+            do {
+                return try launch(.terminal(master: master, slave: slave), stdout: master, stderr: nil)
+            } catch {
+                close(master)
+                throw error
             }
         }
-        close(normalizedStdin)
-        close(stdoutPipe.write)
-        close(stderrPipe.write)
-        guard result == 0 else {
-            close(stdoutPipe.read)
-            close(stderrPipe.read)
-            throw ProvisioningProcessError.spawnFailed(String(cString: strerror(result)))
-        }
-
-        return ProvisioningSpawn(processID: processID, stdout: stdoutPipe.read, stderr: stderrPipe.read)
-    }
-
-    private nonisolated static func makePipe() throws -> (read: Int32, write: Int32) {
-        var fds = [Int32](repeating: -1, count: 2)
-        guard pipe(&fds) == 0 else {
-            throw ProvisioningProcessError.pipeFailed(String(cString: strerror(errno)))
-        }
-        do {
-            fds[0] = try normalizeDescriptor(fds[0])
-            fds[1] = try normalizeDescriptor(fds[1])
-            return (fds[0], fds[1])
-        } catch {
-            if fds[0] >= 0 { close(fds[0]) }
-            if fds[1] >= 0 { close(fds[1]) }
-            throw error
+        return try descriptors.withOutputPipes(nullFailure: ProvisioningProcessError.spawnFailed) { pipes in
+            try launch(.pipes(pipes), stdout: pipes.stdout.read, stderr: pipes.stderr.read)
         }
     }
 
-    private nonisolated static func normalizeDescriptor(_ descriptor: Int32) throws -> Int32 {
-        guard descriptor < 3 else { return descriptor }
-        let replacement = fcntl(descriptor, F_DUPFD_CLOEXEC, 3)
-        guard replacement >= 0 else {
-            throw ProvisioningProcessError.pipeFailed("could not protect file descriptor: \(String(cString: strerror(errno)))")
+    private nonisolated static func makeTerminal(_ launchFDs: LaunchDescriptors) throws -> (Int32, Int32) {
+        var master: Int32 = -1, slave: Int32 = -1
+        var size = winsize(ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0)
+        guard openpty(&master, &slave, nil, nil, &size) == 0 else {
+            throw ProvisioningProcessError.spawnFailed("could not open terminal: \(String(cString: strerror(errno)))")
         }
-        close(descriptor)
-        return replacement
+        (master, slave) = try launchFDs.takePair(master, slave)
+        do {
+            var settings = termios()
+            guard fcntl(master, F_SETFD, FD_CLOEXEC) == 0,
+                  fcntl(slave, F_SETFD, FD_CLOEXEC) == 0,
+                  tcgetattr(slave, &settings) == 0 else {
+                throw ProvisioningProcessError.spawnFailed("could not configure terminal descriptors")
+            }
+            // Start with canonical line input but never let the terminal echo it.
+            // Node/readline may switch to raw mode to read keys and escape sequences.
+            settings.c_lflag &= ~tcflag_t(ECHO | ECHONL)
+            guard tcsetattr(slave, TCSANOW, &settings) == 0 else {
+                throw ProvisioningProcessError.spawnFailed("could not disable terminal echo")
+            }
+            return (master, slave)
+        } catch {
+            close(master); close(slave)
+            throw error
+        }
     }
 
     private nonisolated static func setNonBlocking(_ descriptor: Int32) -> Bool {
@@ -549,13 +453,7 @@ nonisolated enum ProvisioningCommandRunner {
     }
 
     private nonisolated static func hasObservedExit(_ processID: Int32) -> Bool {
-        var info = siginfo_t()
-        while true {
-            let result = waitid(P_PID, id_t(processID), &info, WEXITED | WNOHANG | WNOWAIT)
-            if result == 0 { return info.si_pid != 0 }
-            if errno == EINTR { continue }
-            return false
-        }
+        (try? ProcessExit.observed(processID: processID)) == true
     }
 
     private nonisolated static func cleanupProcessGroup(processID: Int32, grace: TimeInterval) -> Bool {
@@ -603,18 +501,15 @@ nonisolated enum ProvisioningCommandRunner {
         return nil
     }
 
-    private nonisolated static func exitCode(_ status: Int32) -> Int32 {
-        (status & 0x7f) == 0 ? (status >> 8) & 0xff : -1
-    }
-
     private nonisolated static func drain(
         _ descriptor: Int32,
         into collector: ProvisioningOutputCollector,
         stream: ProvisioningOutputCollector.OutputStream,
         cancellation: ProvisioningDrainCancellation,
-        outputRelay: ProvisioningOutputRelay?
+        outputRelay: ProvisioningOutputRelay?,
+        terminalInput: ProvisioningTerminalInput? = nil
     ) {
-        defer { close(descriptor) }
+        defer { terminalInput?.detach(); close(descriptor) }
         var buffer = [UInt8](repeating: 0, count: 4096)
         while !cancellation.isCancelled {
             var pollDescriptor = pollfd(

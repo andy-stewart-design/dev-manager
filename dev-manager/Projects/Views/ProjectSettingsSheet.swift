@@ -3,7 +3,7 @@ import SwiftUI
 
 struct ProjectSettingsSheet: View {
     let project: Project
-    @ObservedObject var store: ProjectStore
+    let store: ProjectStore
     @ObservedObject var runner: ProjectRunner
     @ObservedObject var workflow: ProjectWorkflow
     @Environment(\.dismiss) private var dismiss
@@ -13,19 +13,16 @@ struct ProjectSettingsSheet: View {
     @State private var errorMessage: String?
 
     private var canSave: Bool {
-        guard canChangeProject, let draft, let scriptDraft, let selection = draft.selection else { return false }
-        return draft.scripts.contains(scriptDraft) && (scriptDraft != project.guidedScript || selection != project.guidedVersions)
+        guard canChangeProject, let draft, let selection = draft.selection else { return false }
+        return scriptDraft != project.guidedScript || selection != project.guidedVersions
     }
 
     private var canChangeProject: Bool {
         !store.isReadOnly && workflow.canChangeProject(projectID: project.id)
     }
 
-    private var folderExists: Bool {
-        var isDirectory: ObjCBool = false
-        return FileManager.default.fileExists(atPath: project.folderURL.path, isDirectory: &isDirectory)
-            && isDirectory.boolValue
-    }
+    @State private var folderExists = true
+    @State private var saving = false
 
     var body: some View {
         ProjectFormSheet(title: "Settings for \(project.name)", isLoading: draft == nil && draftError == nil) {
@@ -67,16 +64,19 @@ struct ProjectSettingsSheet: View {
             Spacer()
             Button("Cancel") { dismiss() }
                 .keyboardShortcut(.cancelAction)
-            Button("Save", action: saveSettings)
+            Button("Save") { saving = true }
                 .keyboardShortcut(.defaultAction)
                 .disabled(!canSave)
         }
         .frame(minWidth: 580, minHeight: 560)
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
         .task { await loadSettings() }
+        .task(id: saving) { if saving { await saveSettings() } }
     }
 
     private var scriptSection: some View {
-        Section("Script and Versions") {
+        Section("Start Script and Versions") {
             if !store.isReadOnly, !canChangeProject {
                 Text("Wait for the current check, setup, or dependency installation to finish before changing this project.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -103,16 +103,21 @@ struct ProjectSettingsSheet: View {
             draft = preview
             scriptDraft = project.guidedScript.flatMap { preview.scripts.contains($0) ? $0 : nil }
         } catch {
-            if !Task.isCancelled { draftError = error.localizedDescription }
+            let unavailable = await project.folderError() != nil
+            guard !Task.isCancelled else { return }
+            folderExists = !unavailable
+            draftError = error.localizedDescription
         }
     }
 
-    private func saveSettings() {
-        guard canSave, let draft, let scriptDraft else { return }
+    private func saveSettings() async {
+        defer { saving = false }
+        guard canSave, let draft else { return }
         do {
-            try workflow.saveSettings(draft, script: scriptDraft)
+            try await workflow.saveSettings(draft, script: scriptDraft)
             dismiss()
         } catch {
+            guard !Task.isCancelled else { return }
             self.draft = nil
             draftError = "\(error.localizedDescription) Close and reopen Project Settings to review again."
         }
@@ -121,7 +126,7 @@ struct ProjectSettingsSheet: View {
 
 struct ProjectRemoveButton: View {
     let project: Project
-    @ObservedObject var store: ProjectStore
+    let store: ProjectStore
     @ObservedObject var runner: ProjectRunner
     @ObservedObject var workflow: ProjectWorkflow
     var onRemoved: () -> Void = {}

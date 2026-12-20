@@ -37,9 +37,9 @@ struct ProjectMetadataTests {
         #expect(scope.workspace == (try WorkspaceScope.Directory(worktree ? fixture.url("inner") : folder)))
         try fixture.write(#"{"workspaces":["inner/**"]}"#, "package.json")
         #expect(ProjectMetadataReader.inspect(folder).recognized)
-        #expect(throws: ProjectMetadata.Diagnostic.self) {
-            try ProjectMetadataReader.dependencyInputs(folder, tool: .npm)
-        }
+        let outer = try ProjectMetadataReader.dependencyInputs(folder, tool: .npm).scope
+        #expect(!outer.exclusive)
+        #expect(outer.workspace == (try WorkspaceScope.Directory(fixture.root)))
     }
 
     @Test(arguments: [
@@ -97,7 +97,7 @@ struct ProjectMetadataTests {
         #expect(try Data(contentsOf: manifest).count == cap + 1)
     }
 
-    @Test func refusesMetadataAliasesAndSpecialFilesButKeepsSelectedFolderAlias() throws {
+    @Test func skipsSpecialFilesBehindMetadataAliasesAndKeepsSelectedFolderAlias() throws {
         let fixture = try MetadataFixture()
         defer { fixture.remove() }
         let physical = try fixture.directory("actual/app")
@@ -108,19 +108,59 @@ struct ProjectMetadataTests {
         try #require(mkfifo(outside.path, 0o600) == 0)
         let selector = physical.appendingPathComponent(".nvmrc")
         try FileManager.default.createSymbolicLink(at: selector, withDestinationURL: outside)
-        // The escaping FIFO cannot be read: inspection rejects symlinks at fstatat and opens with O_NOFOLLOW.
+        // The target is not a regular file; the reader never consumes it.
         let escaped = ProjectMetadataReader.inspect(registered)
         #expect(escaped.registeredFolder == registered)
         #expect(escaped.recognized)
-        #expect(escaped.diagnostics.contains { $0.message.contains(".nvmrc") && $0.message.contains("symlinks") })
+        #expect(escaped.diagnostics.contains { $0.message.contains(".nvmrc") && $0.message.contains("normal file") })
         try FileManager.default.removeItem(at: selector)
         try #require(mkfifo(selector.path, 0o600) == 0)
-        #expect(ProjectMetadataReader.inspect(registered).diagnostics.contains { $0.message.contains("expected a normal file") })
+        #expect(ProjectMetadataReader.inspect(registered).diagnostics.contains { $0.message.contains("normal file") })
         try FileManager.default.removeItem(at: selector)
         let safe = ProjectMetadataReader.inspect(registered)
         #expect(safe.registeredFolder == registered)
         #expect(safe.package?.folder.hasSuffix("actual/app") == true)
         #expect(safe.diagnostics.isEmpty)
+    }
+
+    @Test func installsUseStampsWithoutInterpretingTrustedConfiguration() throws {
+        let fixture = try MetadataFixture()
+        defer { fixture.remove() }
+        try fixture.write("{malformed", "package.json")
+        try fixture.write("{}", "workspace/app/package.json")
+        try fixture.write("configDependencies: {}\nmodulesDir: custom\n", "workspace/pnpm-workspace.yaml")
+        try fixture.write("registry=https://example.invalid/\n" + String(repeating: " ", count: 1_048_576), "settings")
+        try fixture.write("module.exports = {}", "workspace/.pnpmfile.cjs")
+        try FileManager.default.createSymbolicLink(at: fixture.url("workspace/.npmrc"), withDestinationURL: fixture.url("settings"))
+        try fixture.write("lock input", "lock")
+        try #require(link(fixture.url("lock").path, fixture.url("workspace/pnpm-lock.yaml").path) == 0)
+        try FileManager.default.createSymbolicLink(at: fixture.url("workspace/node_modules"), withDestinationURL: fixture.url("absent"))
+        let folder = fixture.url("workspace/app")
+        let initial = try ProjectMetadataReader.dependencyInputs(folder, tool: .pnpm)
+        #expect(!initial.scope.exclusive)
+        #expect(initial.scope.workspace == (try WorkspaceScope.Directory(fixture.url("workspace"))))
+        try fixture.write("changed lock input", "lock")
+        #expect(try ProjectMetadataReader.dependencyInputs(folder, tool: .pnpm) == initial)
+        try fixture.write("changed registry", "settings")
+        let edited = try ProjectMetadataReader.dependencyInputs(folder, tool: .pnpm)
+        #expect(edited != initial)
+        try fixture.write("arbitrary hook edit", "workspace/.pnpmfile.cjs")
+        #expect(try ProjectMetadataReader.dependencyInputs(folder, tool: .pnpm) != edited)
+    }
+
+    @Test func scriptDiscoveryDoesNotGateInstallInspection() throws {
+        let fixture = try MetadataFixture()
+        defer { fixture.remove() }
+        let manyScripts = Dictionary(uniqueKeysWithValues: (0..<256).map { ("script-\($0)", "echo ok") })
+        let manifest = try JSONSerialization.data(withJSONObject: ["scripts": manyScripts])
+        try manifest.write(to: fixture.url("package.json"))
+        #expect(ProjectMetadataReader.inspect(fixture.root).scripts.count == manyScripts.count)
+        _ = try ProjectMetadataReader.dependencyInputs(fixture.root, tool: .npm)
+        try fixture.write(#"{"scripts":false}"#, "package.json")
+        let project = ProjectMetadataReader.inspect(fixture.root)
+        #expect(project.recognized)
+        #expect(project.scripts.isEmpty)
+        _ = try ProjectMetadataReader.dependencyInputs(fixture.root, tool: .npm)
     }
 
     @Test func stopsAtFiniteAncestorLimit() throws {
@@ -129,33 +169,6 @@ struct ProjectMetadataTests {
         let deep = Array(repeating: "d", count: 34).joined(separator: "/")
         try fixture.write("{}", deep + "/package.json")
         #expect(ProjectMetadataReader.inspect(fixture.url(deep)).diagnostics.contains { $0.message.contains("ancestor limit") })
-        #expect(throws: ProjectMetadata.Diagnostic.self) {
-            try ProjectMetadataReader.dependencyInputs(fixture.url(deep), tool: .pnpm)
-        }
+        #expect(try ProjectMetadataReader.dependencyInputs(fixture.url(deep), tool: .pnpm).scope.exclusive)
     }
-}
-
-struct MetadataFixture {
-    let root: URL
-
-    init() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-    }
-
-    func url(_ relative: String) -> URL { root.appendingPathComponent(relative) }
-
-    func directory(_ relative: String) throws -> URL {
-        let path = url(relative)
-        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
-        return path
-    }
-
-    func write(_ content: String, _ relative: String) throws {
-        let path = url(relative)
-        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(content.utf8).write(to: path)
-    }
-
-    func remove() { try? FileManager.default.removeItem(at: root) }
 }

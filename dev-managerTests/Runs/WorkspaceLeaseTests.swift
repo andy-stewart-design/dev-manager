@@ -34,12 +34,63 @@ import Testing
         leases.release(owner: owner)
         try Data(#"{"workspaces":true}"#.utf8).write(to: manifest)
         try leases.acquire(scope(first), owner: owner)
-        #expect(throws: WorkspaceLeaseError.conflict) { try leases.acquire(scope(second), owner: UUID()) }
-        leases.release(owner: owner)
         try leases.acquire(scope(second), owner: UUID())
     }
 
-    @Test func missingRegistrationKeepsPhysicalScopeWithoutBlockingUnrelatedVisits() throws {
+    @Test func installReservesOuterWorkspaceWithoutBlockingUnrelatedProjects() throws {
+        let fixture = try MetadataFixture()
+        defer { fixture.remove() }
+        try fixture.write(#"{"workspaces":["**"]}"#, "outer/package.json")
+        try fixture.write("gitdir: unused", "outer/checkout/.git")
+        for path in ["outer/checkout/app", "outer/sibling", "unrelated"] {
+            try fixture.write("{}", path + "/package.json")
+        }
+        let leases = WorkspaceLeaseRegistry()
+        func scope(_ path: String) throws -> WorkspaceScope {
+            try ProjectMetadataReader.dependencyInputs(fixture.url(path), tool: .npm).scope
+        }
+        try leases.acquire(scope("outer/checkout/app"), owner: UUID())
+        #expect(throws: WorkspaceLeaseError.conflict) { try leases.acquire(scope("outer/sibling"), owner: UUID()) }
+        try leases.acquire(scope("unrelated"), owner: UUID())
+    }
+
+    @Test(arguments: ["node_modules", "pnpm-lock.yaml"])
+    func linkedInstallOutputsConflictAcrossSeparateProjects(name: String) throws {
+        let fixture = try MetadataFixture()
+        defer { fixture.remove() }
+        for project in ["first", "second", "third"] { try fixture.write("{}", project + "/package.json") }
+        if name == "node_modules" {
+            _ = try fixture.directory("first/node_modules")
+        } else {
+            try fixture.write("", "first/pnpm-lock.yaml")
+        }
+        try FileManager.default.createSymbolicLink(at: fixture.url("second/" + name), withDestinationURL: fixture.url("first/" + name))
+        func install(_ project: String) throws -> WorkspaceScope {
+            try ProjectMetadataReader.dependencyInputs(fixture.url(project), tool: .pnpm).scope
+        }
+        let leases = WorkspaceLeaseRegistry()
+        try leases.acquire(install("first"), owner: UUID())
+        #expect(throws: WorkspaceLeaseError.conflict) { try leases.acquire(install("second"), owner: UUID()) }
+        try leases.acquire(install("third"), owner: UUID())
+    }
+
+    @Test func liveCheckDetectsWorkspaceExpansionAfterReservation() async throws {
+        let fixture = try MetadataFixture()
+        defer { fixture.remove() }
+        try fixture.write("{}", "repo/first/package.json")
+        try fixture.write("{}", "repo/second/package.json")
+        let first = try ProjectInspection(fixture.url("repo/first")).scope
+        let second = try ProjectInspection(fixture.url("repo/second")).scope
+        let leases = WorkspaceLeaseRegistry()
+        let owner = UUID()
+        try leases.acquire(first, owner: UUID())
+        try leases.acquire(second, owner: owner)
+        try await leases.check(second, owner: owner)
+        try fixture.write(#"{"workspaces":["first","second"]}"#, "repo/package.json")
+        await #expect(throws: WorkspaceLeaseError.conflict) { try await leases.check(second, owner: owner) }
+    }
+
+    @Test func missingRegistrationKeepsPhysicalScopeWithoutBlockingUnrelatedVisits() async throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: base) }
         let physical = base.appendingPathComponent("physical")
@@ -55,11 +106,11 @@ import Testing
         let leases = WorkspaceLeaseRegistry()
         try leases.acquire(scope(alias), owner: UUID())
         try FileManager.default.removeItem(at: alias)
-        try leases.check(scope(unrelated), owner: UUID())
-        #expect(throws: WorkspaceLeaseError.conflict) { try leases.check(scope(physical), owner: UUID()) }
+        try await leases.check(scope(unrelated), owner: UUID())
+        await #expect(throws: WorkspaceLeaseError.conflict) { try await leases.check(scope(physical), owner: UUID()) }
 
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: base.appendingPathComponent("absent"))
-        #expect(throws: WorkspaceLeaseError.conflict) { try leases.check(scope(unrelated), owner: UUID()) }
+        await #expect(throws: WorkspaceLeaseError.conflict) { try await leases.check(scope(unrelated), owner: UUID()) }
     }
 
     @Test func exclusiveInstallConflictsInBothDirectionsAndSurvivesRecovery() async throws {
@@ -96,7 +147,7 @@ import Testing
         #expect(live.finishDependencyInstall(projectID: otherID, owner: owner, cleanupConfirmed: true))
 
         try live.claimDependencyInstall(projectID: installID, scope: exclusive, owner: owner)
-        try live.check(projectID: installID, scope: exclusive, owner: owner)
+        try await live.check(projectID: installID, scope: exclusive, owner: owner)
         #expect(throws: WorkspaceLeaseError.conflict) { try live.claimRun(projectID: otherID, scope: run, owner: UUID()) }
         #expect(throws: WorkspaceLeaseError.conflict) { try live.claimSetup(projectID: otherID, scope: run, owner: UUID()) }
         #expect(throws: WorkspaceLeaseError.conflict) {
@@ -114,7 +165,7 @@ import Testing
         try rebooted.claimRun(projectID: otherID, scope: run, owner: owner)
     }
 
-    @Test func ordinaryInstallRefreshKeepsPhysicalReservationAndFollowsRegistrationAlias() throws {
+    @Test func ordinaryInstallRefreshKeepsPhysicalReservationAndFollowsRegistrationAlias() async throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: base) }
         let checkout = base.appendingPathComponent("checkout")
@@ -147,11 +198,11 @@ import Testing
         try Data("{}".utf8).write(to: base.appendingPathComponent("package.json"))
         let independent = try WorkspaceScope(folder: other, reservationRoot: other.path, exclusive: false)
         let checkoutScope = try WorkspaceScope(folder: checkout, reservationRoot: checkout.path, exclusive: false)
-        try leases.check(independent, owner: UUID())
-        #expect(throws: WorkspaceLeaseError.conflict) { try leases.check(checkoutScope, owner: UUID()) }
+        try await leases.check(independent, owner: UUID())
+        await #expect(throws: WorkspaceLeaseError.conflict) { try await leases.check(checkoutScope, owner: UUID()) }
         try FileManager.default.removeItem(at: alias)
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: other)
-        #expect(throws: WorkspaceLeaseError.conflict) { try leases.check(independent, owner: UUID()) }
-        #expect(throws: WorkspaceLeaseError.conflict) { try leases.check(checkoutScope, owner: UUID()) }
+        await #expect(throws: WorkspaceLeaseError.conflict) { try await leases.check(independent, owner: UUID()) }
+        await #expect(throws: WorkspaceLeaseError.conflict) { try await leases.check(checkoutScope, owner: UUID()) }
     }
 }

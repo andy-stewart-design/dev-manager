@@ -2,43 +2,46 @@ import SwiftUI
 
 struct ProjectToolsBanner: View {
     let project: Project
-    let script: String
     @ObservedObject var workflow: ProjectWorkflow
     let canStart: Bool
     let openSetup: () -> Void
     let openSettings: () -> Void
 
     var body: some View {
-        let state = workflow.states[project.id]
-        let phase = state?.phase ?? .unchecked
-        let label = status(phase, pairing: state?.summary?.pairing)
+        let state = workflow.states[project.id] ?? .unchecked(nil)
+        let label = status(state)
         ProvisioningStatusView.statusRow(
-            title: "Project tools", state: iconState(phase, ready: state?.summary?.pairing != nil),
-            detail: label + "\n\n" + details(phase, summary: state?.summary),
-            showDetails: false, subtitle: blockingReason(phase) ?? state?.summary.flatMap { values(in: $0) }, statusLabel: label,
-            showsProgress: isChecking(phase), verticalPadding: 0
+            title: "Project tools", state: iconState(state),
+            detail: label + "\n\n" + details(state),
+            showDetails: false, subtitle: subtitle(state), statusLabel: label,
+            showsProgress: isChecking(state), verticalPadding: 0
         ) {
-            HStack { actions(phase) }
+            HStack { actions(state) }
         }
     }
 
-    private func blockingReason(_ phase: ProjectWorkflow.Phase) -> String? {
-        switch phase {
-        case .attention(let reason), .failed(let reason), .unresolved(let reason): reason
-        default: nil
+    private func subtitle(_ state: ProjectWorkflow.State) -> String? {
+        switch state {
+        case .attention(let reason, _), .failed(let reason, _), .unresolved(let reason, _):
+            return reason
+        case .ready(_, let project):
+            let pairing = project.pairing
+            return "Node \(pairing.node.version) · \(pairing.manager.tool.rawValue) \(pairing.manager.version)"
+        default:
+            return state.summary?.versions.label
         }
     }
 
-    private func isChecking(_ phase: ProjectWorkflow.Phase) -> Bool {
-        switch phase {
+    private func isChecking(_ state: ProjectWorkflow.State) -> Bool {
+        switch state {
         case .inspecting, .discovering, .waiting, .working, .reinspecting: true
         default: false
         }
     }
 
-    private func iconState(_ phase: ProjectWorkflow.Phase, ready: Bool) -> ProvisioningCheck.State {
-        switch phase {
-        case .ready where ready: .ready("")
+    private func iconState(_ state: ProjectWorkflow.State) -> ProvisioningCheck.State {
+        switch state {
+        case .ready: .ready("")
         case .developmentSetup, .deferred, .missing: .missing("")
         case .attention, .failed, .unresolved: .attention("")
         case .approval: .waiting("")
@@ -47,8 +50,8 @@ struct ProjectToolsBanner: View {
     }
 
     @ViewBuilder
-    private func actions(_ phase: ProjectWorkflow.Phase) -> some View {
-        switch phase {
+    private func actions(_ state: ProjectWorkflow.State) -> some View {
+        switch state {
         case .developmentSetup:
             checkAgainIcon
             Button("Open Setup", action: openSetup).buttonStyle(.bordered)
@@ -99,14 +102,14 @@ struct ProjectToolsBanner: View {
             .buttonStyle(.bordered)
     }
 
-    private func status(_ phase: ProjectWorkflow.Phase, pairing: ManagedToolchain.Selection?) -> String {
-        switch phase {
+    private func status(_ state: ProjectWorkflow.State) -> String {
+        switch state {
         case .unchecked: "Not checked"
         case .inspecting: "Checking…"
         case .discovering: "Looking up versions…"
         case .developmentSetup, .deferred, .missing: "Setup needed"
         case .approval: "Reviewing…"
-        case .ready: pairing == nil ? "Not checked" : "Ready"
+        case .ready: "Ready"
         case .waiting: "Waiting to install…"
         case .working: "Installing…"
         case .reinspecting: "Verifying…"
@@ -117,26 +120,19 @@ struct ProjectToolsBanner: View {
         }
     }
 
-    private func values(in summary: ProjectWorkflow.Summary) -> String? {
-        if let pairing = summary.pairing { return "Node \(pairing.node.version) · \(pinLabel(pairing.manager))" }
-        return summary.versions.label
-    }
-
-    private func pinLabel(_ pin: ManagedToolchain.Pin) -> String { "\(pin.tool.rawValue) \(pin.version)" }
-
-    private func details(_ phase: ProjectWorkflow.Phase, summary: ProjectWorkflow.Summary?) -> String {
+    private func details(_ state: ProjectWorkflow.State) -> String {
         var lines: [String] = []
-        switch phase {
+        switch state {
         case .unchecked: lines.append("Check locally before starting.")
         case .developmentSetup: lines.append("Open Development Setup to install or repair private mise, then check again.")
         case .deferred: lines.append("Set up to look up the selected releases.")
-        case .attention(let reason):
+        case .attention(let reason, _):
             lines += [reason, "If the project files or script changed, review them or change the script in Project Settings."]
-        case .failed(let reason), .unresolved(let reason): lines.append(reason)
+        case .failed(let reason, _), .unresolved(let reason, _): lines.append(reason)
         case .cancelled: lines.append("Check again to see what is installed.")
         default: break
         }
-        if let summary {
+        if let summary = state.summary {
             for (label, observation): (String, ManagedToolchain.Observation) in [
                 ("Verified", .verified), ("Still missing", .missing), ("Could not verify", .unverified)
             ] {
@@ -145,7 +141,7 @@ struct ProjectToolsBanner: View {
             }
             lines.append(summary.versions.label)
         }
-        lines += ["Script: \(script)", "Working folder: \(project.folderPath)",
+        lines += ["Start script: \(project.guidedScript ?? "None")", "Working folder: \(project.folderPath)",
                   "Project dependencies are not checked or installed here."]
         return lines.joined(separator: "\n")
     }

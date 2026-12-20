@@ -54,7 +54,7 @@ struct ManagedInvocationTests {
             let install = try ManagedToolchain.dependencyInstallCommand(for: selection)
             for workload in [ManagedExecutionEnvironment.Workload.script("dev"), .install(install)] {
                 let launch = try ManagedExecutionEnvironment(selection: selection, workload: workload, folder: folder,
-                                                              context: (folder, [:]))
+                                                              context: (folder, [:]), userEnvironment: ["PATH": "/fixture/tools:/bin"])
                 defer { try? launch.prepared.removeLaunchDirectory() }
                 let shell = try #require(launch.prepared.invocation.environment["npm_config_script_shell"])
                 let script = #"node -c 'echo node' && "$1" run "$2" && command -v other"#
@@ -65,6 +65,53 @@ struct ManagedInvocationTests {
                 #expect(result.stdout == "node\n\(entry.path)\nrun\n\(literal)\n\(local.path)/other\n")
             }
         }
+    }
+
+    @Test func finderStyleLaunchLoadsInteractiveExportsWithoutAnInheritedShellPath() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try Data("export PROJECT_EXAMPLE=from_login\n".utf8).write(to: home.appendingPathComponent(".zprofile"))
+        try Data("export PROJECT_EXAMPLE=${PROJECT_EXAMPLE}_and_interactive\n".utf8).write(to: home.appendingPathComponent(".zshrc"))
+        let env = await ProjectShellEnvironment.capture(inherited: ["PATH": "/usr/bin:/bin", "ZDOTDIR": home.path],
+                                                        home: home, shellPath: "/bin/zsh")
+        #expect(env["PROJECT_EXAMPLE"] == "from_login_and_interactive")
+        #expect(env["HOME"] == home.path)
+    }
+
+    @Test func capturesLoginEnvironmentWithoutTreatingStartupNoiseAsVariables() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let shell = home.appendingPathComponent("fake-shell")
+        let script = #"""
+        #!/bin/sh
+        test "$1 $2 $3" = '-l -i -c' || exit 12
+        printf 'FAKE_TOKEN=wrong\n' >&2
+        printf 'FAKE_TOKEN=also-wrong\n'
+        export PATH='/fake/interactive/bin:/usr/bin:/bin'
+        export FROM_LOGIN='a=b
+        second line'
+        unset REMOVED_BY_LOGIN
+        exec /bin/sh -c "$4"
+        """#
+        try Data(script.utf8).write(to: shell)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: shell.path)
+        let inherited = ["FAKE_TOKEN": "synthetic!", "REMOVED_BY_LOGIN": "old", "PATH": "/usr/bin:/bin"]
+        let captured = await ProjectShellEnvironment.capture(inherited: inherited, home: home, shellPath: shell.path)
+        #expect(captured["HOME"] == home.path)
+        #expect(captured["FAKE_TOKEN"] == "synthetic!")
+        #expect(captured["FROM_LOGIN"] == "a=b\nsecond line")
+        #expect(captured["PATH"] == "/fake/interactive/bin:/usr/bin:/bin")
+        #expect(captured["REMOVED_BY_LOGIN"] == nil)
+
+        try Data("#!/bin/sh\nexec /bin/sleep 30\n".utf8).write(to: shell)
+        let fallback = await ProjectShellEnvironment.capture(inherited: inherited, home: home, shellPath: shell.path,
+                                                             timeout: 0.1)
+        #expect(fallback["HOME"] == home.path)
+        #expect(fallback["PATH"] == inherited["PATH"])
+        #expect(fallback["FAKE_TOKEN"] == "synthetic!")
+        #expect(fallback["FROM_LOGIN"] == nil)
     }
 
     @Test func streamsLiveOutputWithoutChangingBoundedCapture() async {
@@ -96,6 +143,11 @@ struct ManagedInvocationTests {
         let result = await invocation.run(timeout: 8, target: target)
         #expect(!result.succeeded && !result.cleanupUnconfirmed)
         #expect(result.stdout.isEmpty && result.stderr.contains("changed before launch"))
+        #expect(throws: WorkspaceLeaseError.changed) {
+            let unexpected = try ProcessLauncher.spawn(invocation, target: target)
+            _ = ProcessLauncher.stop(identity: .init(processID: unexpected.processID, processGroupID: unexpected.processGroupID,
+                                                      startTime: unexpected.startTime))
+        }
     }
 
     @Test func deadlineStopsAndReapsOwnedProcess() async throws {

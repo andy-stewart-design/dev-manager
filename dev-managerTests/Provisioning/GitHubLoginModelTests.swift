@@ -17,11 +17,18 @@ struct GitHubLoginModelTests {
     @Test(arguments: [0, 1, 2]) func refusedQuitLeavesRetryableModal(phase: Int) async {
         let fixture = fullInspection()
         let owner = GitHubLoginCoordinator()
-        let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, _, _ in
-            .init(completion: .cancelled, warnedAboutPlaintextStorage: false)
-        }, inspectGitHubAuth: { _, host in
-            .init(host: host, outcome: .notSignedIn, environmentCredential: nil)
-        }, inspectGitHubAuthSummary: { _ in .unavailable }, inspect: { fixture }), loginCoordinator: owner)
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(all: { fixture }),
+            gitHubAuth: .init(
+                login: { _, _, _ in
+                    .init(completion: .cancelled, warnedAboutPlaintextStorage: false)
+                },
+                status: { _, host in
+                    .init(host: host, outcome: .notSignedIn, environmentCredential: nil)
+                },
+                summary: { _ in .unavailable }
+            )
+        ), loginCoordinator: owner)
         await model.checkAgain()
         await authIdle(model)
         let observer = model.$loginState.sink { state in
@@ -50,10 +57,16 @@ struct GitHubLoginModelTests {
         let outcomes: [GitHubAuthStatus.Outcome] = [.authenticated(login: "existing", source: .stored), .unavailable(reason: .network), .unavailable(reason: .tls), .unverified(reason: .unknownState)]
         for outcome in outcomes {
             let fixture = fullInspection()
-            let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, _, _ in
-                Issue.record("login must not launch")
-                return .init(completion: .failed(.unavailable), warnedAboutPlaintextStorage: false)
-            }, inspectGitHubAuth: { _, host in .init(host: host, outcome: outcome, environmentCredential: nil) }, inspect: { fixture }))
+            let model = ProvisioningModel(dependencies: .init(
+                inspection: .init(all: { fixture }),
+                gitHubAuth: .init(
+                    login: { _, _, _ in
+                        Issue.record("login must not launch")
+                        return .init(completion: .failed(.unavailable), warnedAboutPlaintextStorage: false)
+                    },
+                    status: { _, host in .init(host: host, outcome: outcome, environmentCredential: nil) }
+                )
+            ))
             await model.checkAgain()
             model.presentLogin()
             model.continueLogin()
@@ -69,10 +82,17 @@ struct GitHubLoginModelTests {
             let selected = GitHubAuthStatus(host: "github.com", outcome: .authenticated(login: "existing", source: .stored), environmentCredential: credential ? .ghToken : nil)
             let other = GitHubAuthStatus(host: "other.example", outcome: .authenticated(login: "other", source: .stored), environmentCredential: nil)
             let summary = GitHubAuthSummary.available([selected, other])
-            let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, _, _ in
-                Issue.record("login must not launch")
-                return .init(completion: .failed(.unavailable), warnedAboutPlaintextStorage: false)
-            }, inspectGitHubAuth: { _, _ in selected }, inspectGitHubAuthSummary: { _ in summary }, inspect: { fixture }))
+            let model = ProvisioningModel(dependencies: .init(
+                inspection: .init(all: { fixture }),
+                gitHubAuth: .init(
+                    login: { _, _, _ in
+                        Issue.record("login must not launch")
+                        return .init(completion: .failed(.unavailable), warnedAboutPlaintextStorage: false)
+                    },
+                    status: { _, _ in selected },
+                    summary: { _ in summary }
+                )
+            ))
             await model.checkAgain()
             await authIdle(model)
             model.presentLogin()
@@ -88,10 +108,16 @@ struct GitHubLoginModelTests {
     @Test("exit zero without verified credentials is not success")
     func postflightRequired() async {
         let fixture = fullInspection()
-        let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, host, _ in
-            #expect(host.value == "enterprise.example")
-            return .init(completion: .exited(0), warnedAboutPlaintextStorage: true, warnedAboutNonExpiringToken: true)
-        }, inspectGitHubAuth: { _, host in .init(host: host, outcome: .notSignedIn, environmentCredential: nil) }, inspect: { fixture }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(all: { fixture }),
+            gitHubAuth: .init(
+                login: { _, host, _ in
+                    #expect(host.value == "enterprise.example")
+                    return .init(completion: .exited(0), warnedAboutPlaintextStorage: true, warnedAboutNonExpiringToken: true)
+                },
+                status: { _, host in .init(host: host, outcome: .notSignedIn, environmentCredential: nil) }
+            )
+        ))
         await model.checkAgain()
         model.presentLogin()
         model.loginHostInput = "enterprise.example"
@@ -108,9 +134,15 @@ struct GitHubLoginModelTests {
     @Test("safe login failures and CLI warnings are preserved")
     func safeFailure() async {
         let fixture = fullInspection()
-        let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, _, _ in
-            .init(completion: .failed(.invalidVerificationURL), warnedAboutPlaintextStorage: true)
-        }, inspectGitHubAuth: { _, host in .init(host: host, outcome: .notSignedIn, environmentCredential: nil) }, inspect: { fixture }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(all: { fixture }),
+            gitHubAuth: .init(
+                login: { _, _, _ in
+                    .init(completion: .failed(.invalidVerificationURL), warnedAboutPlaintextStorage: true)
+                },
+                status: { _, host in .init(host: host, outcome: .notSignedIn, environmentCredential: nil) }
+            )
+        ))
         await model.checkAgain()
         model.presentLogin()
         model.continueLogin()
@@ -124,12 +156,19 @@ struct GitHubLoginModelTests {
         let store = LoginTestStore()
         let source: GitHubCredentialSource = cancelled ? .stored : .environment(.ghToken)
         let failure: GitHubLoginFailure = cancelled ? .cancelled : .unsupportedDeviceFlow
-        let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, _, _ in
-            .init(completion: cancelled ? .cancelled : .failed(failure), warnedAboutPlaintextStorage: true)
-        }, inspectGitHubAuth: { _, host in
-            let count = await store.incrementStatus()
-            return .init(host: host, outcome: count >= 3 ? .authenticated(login: "active_managed", source: source) : .notSignedIn, environmentCredential: nil)
-        }, inspectGitHubAuthSummary: { _ in .unavailable }, inspect: { fixture }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(all: { fixture }),
+            gitHubAuth: .init(
+                login: { _, _, _ in
+                    .init(completion: cancelled ? .cancelled : .failed(failure), warnedAboutPlaintextStorage: true)
+                },
+                status: { _, host in
+                    let count = await store.incrementStatus()
+                    return .init(host: host, outcome: count >= 3 ? .authenticated(login: "active_managed", source: source) : .notSignedIn, environmentCredential: nil)
+                },
+                summary: { _ in .unavailable }
+            )
+        ))
         await model.checkAgain(); await authIdle(model)
         model.presentLogin(); model.continueLogin(); await operationIdle(model)
         #expect(model.gitHubAuthStatus?.outcome == .authenticated(login: "active_managed", source: source))
@@ -141,11 +180,17 @@ struct GitHubLoginModelTests {
     func closeClearsCode() async {
         let fixture = fullInspection()
         let gate = LoginGate()
-        let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, _, event in
-            event(.deviceCode("ABCD-1234"))
-            event(.verificationURL(URL(string: "https://github.com/login/device")!))
-            return await gate.wait()
-        }, inspectGitHubAuth: { _, host in .init(host: host, outcome: .notSignedIn, environmentCredential: nil) }, inspect: { fixture }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(all: { fixture }),
+            gitHubAuth: .init(
+                login: { _, _, event in
+                    event(.deviceCode("ABCD-1234"))
+                    event(.verificationURL(URL(string: "https://github.com/login/device")!))
+                    return await gate.wait()
+                },
+                status: { _, host in .init(host: host, outcome: .notSignedIn, environmentCredential: nil) }
+            )
+        ))
         await model.checkAgain()
         model.presentLogin()
         model.continueLogin()
@@ -185,14 +230,22 @@ struct GitHubLoginModelTests {
         let process = AsyncGate<GitHubAuthOperationResult>()
         let post = AsyncGate<GitHubAuthStatus>()
         let spies = LoginSpies()
-        let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, _, callback in
-            await store.setCallback(callback)
-            return await process.wait()
-        }, openLoginURL: { spies.urls.append($0); spies.events.append("open") }, copyLoginCode: { spies.codes.append($0); spies.events.append("copy") }, inspectGitHubAuth: { _, host in
-            let count = await store.incrementStatus()
-            if count == 3 { return await post.wait() }
-            return .init(host: host, outcome: .notSignedIn, environmentCredential: nil)
-        }, inspect: { await store.incrementInspection(); return fixture }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(all: { await store.incrementInspection(); return fixture }),
+            gitHubAuth: .init(
+                login: { _, _, callback in
+                    await store.setCallback(callback)
+                    return await process.wait()
+                },
+                openURL: { spies.urls.append($0); spies.events.append("open") },
+                copyCode: { spies.codes.append($0); spies.events.append("copy") },
+                status: { _, host in
+                    let count = await store.incrementStatus()
+                    if count == 3 { return await post.wait() }
+                    return .init(host: host, outcome: .notSignedIn, environmentCredential: nil)
+                }
+            )
+        ))
         await model.checkAgain()
         await authIdle(model)
         model.presentLogin(); model.continueLogin()
@@ -227,12 +280,20 @@ struct GitHubLoginModelTests {
         let gate = AsyncGate<GitHubAuthOperationResult>()
         let spies = LoginSpies()
         let url = URL(string: "https://github.com/login/device")!
-        let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, _, callback in
-            await store.setCallback(callback); return await gate.wait()
-        }, openLoginURL: { spies.urls.append($0); spies.events.append("open") }, copyLoginCode: { spies.codes.append($0); spies.events.append("copy") }, inspectGitHubAuth: { _, host in
-            let count = await store.incrementStatus()
-            return .init(host: host, outcome: count >= 3 ? .authenticated(login: "saved", source: .stored) : .notSignedIn, environmentCredential: nil)
-        }, inspect: { fixture }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(all: { fixture }),
+            gitHubAuth: .init(
+                login: { _, _, callback in
+                    await store.setCallback(callback); return await gate.wait()
+                },
+                openURL: { spies.urls.append($0); spies.events.append("open") },
+                copyCode: { spies.codes.append($0); spies.events.append("copy") },
+                status: { _, host in
+                    let count = await store.incrementStatus()
+                    return .init(host: host, outcome: count >= 3 ? .authenticated(login: "saved", source: .stored) : .notSignedIn, environmentCredential: nil)
+                }
+            )
+        ))
         await model.checkAgain(); await authIdle(model)
         model.presentLogin(); model.continueLogin(); await gate.waitUntilStarted()
         await store.emit(.deviceCode("TEST-1234"))
@@ -263,14 +324,20 @@ struct GitHubLoginModelTests {
     func plaintextWarningsPerHost() async {
         let fixture = fullInspection()
         let store = LoginTestStore()
-        let model = ProvisioningModel(dependencies: .init(runGitHubLogin: { _, host, _ in
-            await store.login(host.value)
-            return .init(completion: .exited(0), warnedAboutPlaintextStorage: true, warnedAboutNonExpiringToken: true)
-        }, inspectGitHubAuth: { _, host in
-            let authenticated = await store.hasCredential(host)
-            if host == "unknown.example" { return .init(host: host, outcome: .unverified(reason: .unknownState), environmentCredential: nil) }
-            return .init(host: host, outcome: authenticated ? .authenticated(login: "synthetic", source: .stored) : .notSignedIn, environmentCredential: nil)
-        }, inspect: { fixture }))
+        let model = ProvisioningModel(dependencies: .init(
+            inspection: .init(all: { fixture }),
+            gitHubAuth: .init(
+                login: { _, host, _ in
+                    await store.login(host.value)
+                    return .init(completion: .exited(0), warnedAboutPlaintextStorage: true, warnedAboutNonExpiringToken: true)
+                },
+                status: { _, host in
+                    let authenticated = await store.hasCredential(host)
+                    if host == "unknown.example" { return .init(host: host, outcome: .unverified(reason: .unknownState), environmentCredential: nil) }
+                    return .init(host: host, outcome: authenticated ? .authenticated(login: "synthetic", source: .stored) : .notSignedIn, environmentCredential: nil)
+                }
+            )
+        ))
         await model.checkAgain(); await authIdle(model)
         model.presentLogin(); model.continueLogin(); await operationIdle(model)
         if case .success = model.loginState {} else { Issue.record("expected success") }

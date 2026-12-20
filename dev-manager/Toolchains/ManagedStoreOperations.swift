@@ -168,9 +168,10 @@ final class ManagedStoreOperations: ObservableObject {
     }
 
     func prepareGuided(_ verified: VerifiedProject) async throws -> PreparedScript {
-        try await withProjectInspection { tools in
+        guard let script = verified.script else { throw ManagedStoreError.stale }
+        return try await withProjectInspection { tools in
             try await tools.prepareScript(verified.pairing, registeredFolder: verified.snapshot.project.folderURL,
-                                          script: verified.script)
+                                          script: script)
         }
     }
 

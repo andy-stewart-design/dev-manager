@@ -8,7 +8,8 @@ struct Project: Identifiable, Codable, Equatable, Sendable {
 
     static let legacySetupMessage = "This project uses the old setup. Remove it and add its folder again to set it up."
 
-    var commandSummary: String { guidedScript ?? "Needs attention" }
+    var isGuided: Bool { guidedVersions != nil }
+    var commandSummary: String { guidedScript ?? (isGuided ? "No Start script" : "Needs attention") }
 
     init(id: UUID, folderPath: String, guidedScript: String? = nil, guidedVersions: GuidedVersions? = nil) {
         self.id = id
@@ -26,7 +27,8 @@ struct Project: Identifiable, Codable, Equatable, Sendable {
         return lastComponent.isEmpty ? folderPath : lastComponent
     }
 
-    var validationError: ProjectValidationError? {
+    @concurrent
+    func folderError() async -> ProjectValidationError? {
         do {
             try Self.validate(folderURL: folderURL)
             return nil
@@ -37,7 +39,7 @@ struct Project: Identifiable, Codable, Equatable, Sendable {
         }
     }
 
-    static func validate(folderURL: URL) throws {
+    nonisolated static func validate(folderURL: URL) throws {
         guard folderURL.isFileURL, !folderURL.path.contains("\0") else {
             throw ProjectValidationError.directoryUnavailable(folderURL.path)
         }

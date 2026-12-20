@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import Observation
 
 /// Main-actor-owned retained output. It never writes to disk and is capped per project.
 @MainActor
@@ -17,9 +17,11 @@ final class ProjectOutputHistory {
 }
 
 @MainActor
-final class LogBuffer: ObservableObject {
-    @Published private(set) var revision = 0
-    private(set) var clearGeneration = 0
+@Observable
+final class LogBuffer {
+    // Only publish completed batches. A single read can update thousands of rows.
+    private(set) var revision = 0
+    @ObservationIgnored private(set) var clearGeneration = 0
 
     func publish() { revision += 1 }
 
@@ -47,12 +49,12 @@ final class LogBuffer: ObservableObject {
 
     private static let truncationMarker = "[Dev Manager truncated retained output to stay within its bounded log buffer.]\n"
 
-    private var storage: [RunLogEntry] = []
-    private var headIndex = 0
-    private var entryIndices: [UUID: Int] = [:]
-    private var truncationMarkerID: UUID?
-    private var byteCount = 0
-    private(set) var didTruncate = false
+    @ObservationIgnored private var storage: [RunLogEntry] = []
+    @ObservationIgnored private var headIndex = 0
+    @ObservationIgnored private var entryIndices: [UUID: Int] = [:]
+    @ObservationIgnored private var truncationMarkerID: UUID?
+    @ObservationIgnored private var byteCount = 0
+    @ObservationIgnored private(set) var didTruncate = false
 
     var isEmpty: Bool { activeEntryCount == 0 }
 
@@ -177,6 +179,39 @@ final class LogBuffer: ObservableObject {
         headIndex = 0
         entryIndices.removeAll(keepingCapacity: true)
         for index in storage.indices { entryIndices[storage[index].id] = index }
+    }
+}
+
+/// Install PTYs merge both streams. Remove terminal formatting and cursor
+/// controls from the plain text log, even when a sequence crosses reads.
+struct TerminalText {
+    private enum State { case text, escape, control, title, titleEscape }
+    private var state = State.text
+
+    mutating func consume(_ data: Data) -> Data {
+        guard state != .text || data.contains(0x1b) else { return data }
+        var text = Data()
+        for byte in data {
+            switch state {
+            case .text:
+                if byte == 0x1b { state = .escape }
+                else { text.append(byte) }
+            case .escape:
+                switch byte {
+                case 0x5b: state = .control // CSI
+                case 0x5d: state = .title   // OSC
+                default: state = .text
+                }
+            case .control:
+                if (0x40...0x7e).contains(byte) { state = .text }
+            case .title:
+                if byte == 0x07 { state = .text }
+                else if byte == 0x1b { state = .titleEscape }
+            case .titleEscape:
+                state = byte == 0x5c ? .text : .title
+            }
+        }
+        return text
     }
 }
 

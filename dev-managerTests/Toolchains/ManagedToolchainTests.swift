@@ -1,11 +1,9 @@
-import Darwin
 import Foundation
 import Testing
 @testable import dev_manager
 
 @Suite(.timeLimit(.minutes(1)))
 struct ManagedToolchainTests {
-    private typealias Tool = ManagedToolchain.Tool
     typealias Pin = ManagedToolchain.Pin
     private typealias Attention = ManagedToolchain.Attention
     private let node = Pin(tool: .node, version: "24.2.0")!
@@ -18,7 +16,7 @@ struct ManagedToolchainTests {
                       "--force", "^24.0.0", "https://example.org/node", "node/24.0.0", "２４.0.0"] {
             #expect(Pin(tool: .node, version: value) == nil)
         }
-        let directory = try Self.temporaryFolder()
+        let directory = try makeTestTemporaryDirectory(resolvingRealPath: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let root = directory.appendingPathComponent("store")
         let store = ManagedToolchain(root: root, run: { _, _ in
@@ -35,7 +33,7 @@ struct ManagedToolchainTests {
     }
 
     @Test func pendingSelectorsRequireAnExactResultInTheRequestedSeries() async throws {
-        let fixture = try Fixture()
+        let fixture = try ManagedToolchainFixture()
         defer { fixture.remove() }
         let store = fixture.store()
         let requested = try GuidedVersions(nodeChoice: .release(major: 24), managerChoice: .latestPnpm)
@@ -53,7 +51,7 @@ struct ManagedToolchainTests {
     }
 
     @Test func installedMenuRefreshChecksVersionsWithoutCreditingPairings() async throws {
-        let fixture = try Fixture()
+        let fixture = try ManagedToolchainFixture()
         defer { fixture.remove() }
         let store = fixture.store()
         try await store.installAfterApproval(.init(pin: node, node: node))
@@ -97,7 +95,7 @@ struct ManagedToolchainTests {
     }
 
     @Test func latestNodeLTSQueriesOnlyTheOfficialAliasAndRequiresAnExactVersion() async throws {
-        let fixture = try Fixture()
+        let fixture = try ManagedToolchainFixture()
         defer { fixture.remove() }
         let store = fixture.store()
         #expect(try await store.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm)).node == node)
@@ -110,7 +108,7 @@ struct ManagedToolchainTests {
     }
 
     @Test func setupCapturesFullJSONAndRejectsOverflow() async throws {
-        let directory = try Self.temporaryFolder()
+        let directory = try makeTestTemporaryDirectory(resolvingRealPath: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let mise = directory.appendingPathComponent("fake-mise")
         let payload = directory.appendingPathComponent("versions.json")
@@ -140,7 +138,7 @@ struct ManagedToolchainTests {
     }
 
     @Test func failedNodeValidationInvalidatesEveryPairingButManagerFailureDoesNot() async throws {
-        let fixture = try Fixture()
+        let fixture = try ManagedToolchainFixture()
         defer { fixture.remove() }
         let store = fixture.store()
         try await store.installAfterApproval(.init(pin: node, node: node))
@@ -170,7 +168,7 @@ struct ManagedToolchainTests {
     }
 
     @Test func managerCoexistenceAndWorkloadControls() async throws {
-        let fixture = try Fixture()
+        let fixture = try ManagedToolchainFixture()
         defer { fixture.remove() }
         let store = fixture.store()
         try await store.installAfterApproval(.init(pin: node, node: node))
@@ -203,47 +201,25 @@ struct ManagedToolchainTests {
             _ = try await reopened.runVerificationFixture(selection, registeredFolder: project, script: "dev:fixture", timeout: 3)
             let call = try #require(await fixture.calls.last)
             #expect(call.folder.path == project.path)
+            #expect(call.environment["PWD"] == project.path)
             let preflight = await fixture.calls.dropFirst(before).dropLast()
             #expect(preflight.allSatisfy { $0.folder.path == fixture.base.appendingPathComponent("private store/context").path })
             #expect(preflight.allSatisfy { $0.environment["MISE_OFFLINE"] == "1" })
-            #expect(Array(call.arguments.suffix(3)) == [pin == npm ? "run-script" : "run", "--", "dev:fixture"])
-            #expect(call.environment["PATH"]?.hasSuffix("/bin:/usr/bin:/bin") == true)
-            #expect(call.environment["npm_config_script_shell"]?.hasSuffix("/script-shell") == true)
+            #expect(preflight.allSatisfy { $0.environment["FIXTURE_TOKEN"] == nil })
+            #expect(call.environment["PATH"]?.hasSuffix("/bin:/fixture/tools:/usr/bin:/bin") == true)
+            #expect(call.environment["npm_config_script_shell"] == nil)
+            #expect(call.environment["HOME"] == "/fixture/home")
+            #expect(call.environment["FIXTURE_TOKEN"] == "fake-token")
+            #expect(call.environment["npm_config_userconfig"] == "/fixture/home/custom-npmrc")
+            #expect(call.environment["npm_config_offline"] == nil)
+            #expect(call.environment["MISE_OFFLINE"] == nil)
             if pin == npm {
                 #expect(call.executable == selection.nodeExecutable)
-                #expect(call.arguments.first == selection.managerEntry.path)
-                let user = try #require(call.environment["npm_config_userconfig"])
-                let global = try #require(call.environment["npm_config_globalconfig"])
-                #expect(user != global)
-                let probe = try #require(await fixture.calls.last {
-                    $0.folder.path != project.path && $0.arguments.first == selection.managerEntry.path && $0.arguments.last == "--version"
-                })
-                #expect(probe.environment["npm_config_userconfig"] == user)
-                #expect(probe.environment["npm_config_globalconfig"] == global)
-                for path in [user, global] {
-                    #expect(URL(fileURLWithPath: path).deletingLastPathComponent().path == probe.folder.path)
-                    #expect(try Data(contentsOf: URL(fileURLWithPath: path)).isEmpty)
-                }
+                #expect(call.arguments == [selection.managerEntry.path, "run", "--", "dev:fixture"])
             } else {
                 #expect(call.executable == selection.managerEntry)
-                if pin == pnpm11 {
-                    #expect(call.arguments == ["--pm-on-fail=ignore", "--config.config-dependencies=false", "run", "--", "dev:fixture"])
-                    #expect(call.environment["pnpm_config_offline"] == "true")
-                } else {
-                    let shell = try #require(call.environment["pnpm_config_script_shell"])
-                    let launch = URL(fileURLWithPath: shell).deletingLastPathComponent()
-                    #expect(call.environment["pnpm_config_cache_dir"] == launch.appendingPathComponent("cache").path)
-                    #expect(call.arguments == ["--pm-on-fail=ignore", "--runtime-on-fail=ignore", "--ignore-pnpmfile", "--offline",
-                                               "--config.verify-deps-before-run=false", "--config.shell-emulator=false",
-                                               "--store-dir=" + launch.appendingPathComponent("store").path, "run", "--", "dev:fixture"])
-                }
-                #expect(call.environment["pnpm_config_pm_on_fail"] == "ignore")
-                #expect(call.environment["pnpm_config_runtime_on_fail"] == "ignore")
-                #expect(call.environment["pnpm_config_ignore_pnpmfile"] == "true")
-                #expect(call.environment["pnpm_config_runtime"] == "false")
-                #expect(call.environment["pnpm_config_verify_deps_before_run"] == "false")
-                #expect(call.environment["pnpm_config_shell_emulator"] == "false")
-                #expect(call.environment["pnpm_config_script_shell"] == call.environment["npm_config_script_shell"])
+                #expect(call.arguments == ["--pm-on-fail=ignore", "run", "--", "dev:fixture"])
+                #expect(call.environment["pnpm_config_script_shell"] == nil)
             }
         }
         let calls = await fixture.calls.count
@@ -252,9 +228,14 @@ struct ManagedToolchainTests {
         await #expect(throws: Attention.self) { try await reopened.installAfterApproval(.init(pin: unknown, node: node)) }
         #expect(await fixture.calls.count == calls)
 
-        let last = try #require(await fixture.calls.last)
+        let last = try #require(await fixture.calls.last { $0.environment["npm_config_offline"] == "true" })
         let user = try #require(last.environment["npm_config_userconfig"])
         let global = try #require(last.environment["npm_config_globalconfig"])
+        #expect(user != global)
+        for path in [user, global] {
+            #expect(URL(fileURLWithPath: path).deletingLastPathComponent().path == last.folder.path)
+            #expect(try Data(contentsOf: URL(fileURLWithPath: path)).isEmpty)
+        }
         try FileManager.default.removeItem(atPath: user)
         try FileManager.default.createSymbolicLink(atPath: user, withDestinationPath: global)
         do {
@@ -266,7 +247,7 @@ struct ManagedToolchainTests {
     }
 
     @Test func dependencyPreparationPreservesApprovedCommandAndKeepsProbesOffline() async throws {
-        let fixture = try Fixture()
+        let fixture = try ManagedToolchainFixture()
         defer { fixture.remove() }
         let store = fixture.store()
         try await store.installAfterApproval(.init(pin: node, node: node))
@@ -293,26 +274,27 @@ struct ManagedToolchainTests {
             #expect(invocation.arguments == command.arguments)
             #expect(invocation.executable == command.executable)
             #expect(invocation.folder == folder)
-            #expect(env["npm_config_offline"] == "false")
+            #expect(env["npm_config_offline"] == nil)
+            #expect(env["MISE_OFFLINE"] == nil)
+            #expect(env["HOME"] == "/fixture/home")
+            #expect(env["FIXTURE_TOKEN"] == "fake-token")
+            #expect(env["npm_config_userconfig"] == "/fixture/home/custom-npmrc")
             let bin = try #require(install.prepared.launchDirectory).appendingPathComponent("bin/node")
             #expect(try FileManager.default.destinationOfSymbolicLink(atPath: bin.path) == selection.nodeExecutable.path)
             if selection.manager.tool == .npm {
                 #expect(command.arguments == [selection.managerEntry.path, "install"])
                 #expect(command.executable == selection.nodeExecutable)
             } else {
-                let expected = ["install", "--pm-on-fail=ignore", "--no-runtime", "--ignore-pnpmfile"]
-                #expect(command.arguments == expected + (selection.manager.version.hasPrefix("11.") ? ["--config.config-dependencies=false"] : []))
+                #expect(command.arguments == ["install", "--pm-on-fail=ignore", "--no-runtime"])
                 #expect(command.executable == selection.managerEntry)
-                #expect(env["pnpm_config_offline"] == "false")
-                #expect(env["pnpm_config_runtime_on_fail"] == "ignore")
-                #expect(env["pnpm_config_pm_on_fail"] == "ignore")
-                #expect(env["pnpm_config_script_shell"] == env["npm_config_script_shell"])
+                #expect(env["pnpm_config_offline"] == nil)
+                #expect(env["pnpm_config_script_shell"] == nil)
             }
             let probes = await fixture.calls.dropFirst(count)
             #expect(probes.allSatisfy { $0.folder != folder })
-            let wrappedProbe = try #require(probes.first { $0.environment["npm_config_script_shell"] != nil })
-            #expect(wrappedProbe.arguments.last == "--version")
-            #expect(wrappedProbe.environment["npm_config_offline"] == "true")
+            let managerProbes = probes.filter { $0.environment["npm_config_offline"] == "true" }
+            #expect(!managerProbes.isEmpty && managerProbes.allSatisfy { $0.arguments.last == "--version" })
+            #expect(probes.allSatisfy { $0.environment["FIXTURE_TOKEN"] == nil })
             #expect(probes.allSatisfy { $0.environment["MISE_OFFLINE"] == "1" })
         }
         let selected = try await store.preflight(node: node)
@@ -328,7 +310,7 @@ struct ManagedToolchainTests {
     }
 
     @Test func inventoryPathsAndEffectiveVersionsFailClosed() async throws {
-        let fixture = try Fixture()
+        let fixture = try ManagedToolchainFixture()
         defer { fixture.remove() }
         let store = fixture.store()
         try await store.installAfterApproval(.init(pin: node, node: node))
@@ -355,7 +337,7 @@ struct ManagedToolchainTests {
     }
 
     @Test func uncertainInstallRequiresActualReinspectionAndDoesNotReinstallExistingVersion() async throws {
-        let fixture = try Fixture()
+        let fixture = try ManagedToolchainFixture()
         defer { fixture.remove() }
         let store = fixture.store()
         await fixture.interruptNextInstall()
@@ -372,167 +354,5 @@ struct ManagedToolchainTests {
         #expect(await reopened.snapshot().nodes == [node])
         try await reopened.installAfterApproval(.init(pin: node, node: node))
         #expect(await fixture.cliCalls.filter { $0[0] == "install" }.count == 1)
-    }
-
-    private nonisolated static func temporaryFolder() throws -> URL {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        let physical = try #require(realpath(folder.path, nil))
-        defer { free(physical) }
-        return URL(fileURLWithPath: String(cString: physical), isDirectory: true)
-    }
-
-    actor Fixture {
-        nonisolated let base: URL
-        private let mise: URL
-        private var data: URL?
-        private var installed: [String: URL] = [:]
-        private var overrides: [String: String] = [:]
-        private var versions: [String: String] = [:]
-        private var latest = "24.2.0"
-        private var remoteWorks = true
-
-        private var interrupt = false
-        private var interruptLookup = false
-        private var beforeInventory: (@Sendable () async -> Void)?
-        private var failedInventory: ManagedToolchain.Tool?
-        private(set) var calls: [StructuredInvocation] = []
-        var cliCalls: [[String]] { calls.filter { $0.executable == mise }.map { Array($0.arguments.dropFirst(2)) } }
-
-        init() throws {
-            base = try ManagedToolchainTests.temporaryFolder()
-            mise = base.appendingPathComponent("fake-mise")
-        }
-
-        nonisolated func remove() { try? FileManager.default.removeItem(at: base) }
-        nonisolated func store(boot: @escaping @Sendable () throws -> UUID = { try PrivateMiseProvisioning.bootSession() },
-                               beforeInstall: @escaping @Sendable (String) async -> ProvisioningProcessResult? = { _ in nil }) -> ManagedToolchain {
-            ManagedToolchain(root: base.appendingPathComponent("private store"), verifiedProvider: { self.mise },
-                             run: { invocation, _ in
-                                 if invocation.arguments.dropFirst(2).first == "install",
-                                    let result = await beforeInstall(invocation.arguments[3]) {
-                                     await self.record(invocation)
-                                     return result
-                                 }
-                                 return await self.respond(invocation)
-                             }, boot: boot)
-        }
-        private func record(_ call: StructuredInvocation) { calls.append(call) }
-
-        func setLatest(_ output: String) { latest = output }
-        func overridePrefix(for pin: Pin, to prefix: URL) { installed[backend(pin.tool) + "@" + pin.version] = prefix }
-        func remoteUnavailable() { remoteWorks = false }
-        func interruptNextInstall() { interrupt = true }
-        func interruptNextLookup() { interruptLookup = true }
-        func addInstalled(_ pin: Pin) throws { try create(backend(pin.tool) + "@" + pin.version) }
-        func removeInstalled(_ pin: Pin) throws {
-            if let prefix = installed.removeValue(forKey: backend(pin.tool) + "@" + pin.version) {
-                try FileManager.default.removeItem(at: prefix)
-            }
-        }
-        func overridePath(for pin: Pin, to path: String?) { overrides[backend(pin.tool) + "@" + pin.version] = path }
-        func pauseNextInventory(_ pause: @escaping @Sendable () async -> Void) { beforeInventory = pause }
-        func failInventory(for tool: ManagedToolchain.Tool) { failedInventory = tool }
-        func overrideInstalledVersion(_ pin: Pin, entry: String, to version: String) throws {
-            let prefix = try #require(installed[backend(pin.tool) + "@" + pin.version])
-            versions[prefix.appendingPathComponent(entry).path] = version
-        }
-        func overrideVersion(for path: String, to version: String) { versions[path] = version }
-
-        private func backend(_ tool: Tool) -> String {
-            switch tool {
-            case .node: "core:node"
-            case .npm: "aqua:npm/cli"
-            case .pnpm: "aqua:pnpm/pnpm"
-            }
-        }
-
-        private func create(_ request: String) throws {
-            let parent = try #require(data)
-            let prefix = parent.appendingPathComponent("arbitrary-layout", isDirectory: true)
-                .appendingPathComponent(UUID().uuidString, isDirectory: true)
-            try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: true)
-            installed[request] = prefix
-            let version = String(request.split(separator: "@")[1])
-            let entries = if request.hasPrefix("core:node@") { ["node": "v" + version, "npm": "11.0.2"] }
-                else if request.hasPrefix("aqua:npm/cli@") { ["npm": version] } else { ["pnpm": version] }
-            for (name, output) in entries {
-                let path = prefix.appendingPathComponent(name == "npm" ? "npm-cli.js" : name)
-                try Data("inert".utf8).write(to: path)
-                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
-                versions[path.path] = output
-                if name == "npm" {
-                    try FileManager.default.createSymbolicLink(atPath: prefix.appendingPathComponent(name).path,
-                                                               withDestinationPath: "npm-cli.js")
-                }
-            }
-        }
-
-        private func respond(_ call: StructuredInvocation) async -> ProvisioningProcessResult {
-            calls.append(call)
-            if call.executable != mise {
-                if call.arguments.last == "--version" {
-                    let path = call.arguments.first?.hasSuffix("/npm-cli.js") == true ? call.arguments[0] : call.executable.path
-                    return result(versions[path])
-                }
-                return result("workload")
-            }
-            #expect(Array(call.arguments.prefix(2)) == ["--no-config", "--no-hooks"])
-            let args = Array(call.arguments.dropFirst(2))
-            #expect(call.folder.path == base.appendingPathComponent("private store/context").path)
-            #expect(call.environment["PATH"] == "/usr/bin:/bin")
-            #expect(call.environment["MISE_OFFLINE"] == (["install", "ls-remote", "latest"].contains(args[0]) ? "0" : "1"))
-            #expect(call.environment["MISE_AUTO_INSTALL"] == "0")
-            #expect(call.environment["MISE_NODE_VERIFY"] == "1")
-            for key in ["HOME", "MISE_DATA_DIR", "MISE_CONFIG_DIR", "MISE_CACHE_DIR", "MISE_STATE_DIR"] {
-                #expect(call.environment[key] == call.folder.appendingPathComponent(key).path)
-            }
-            for key in ["MISE_REGISTRY", "MISE_NODE_MIRROR_URL", "ZDOTDIR", "NODE_OPTIONS", "MISE_TRUSTED_CONFIG_PATHS"] {
-                #expect(call.environment[key] == nil)
-            }
-            data = call.environment["MISE_DATA_DIR"].map { URL(fileURLWithPath: $0) }
-            switch args[0] {
-            case "latest":
-                if args == ["latest", "aqua:pnpm/pnpm@12"] {
-                    return result(remoteWorks ? "12.1.0" : nil)
-                }
-                #expect(args == ["latest", "core:node@lts"] || args == ["latest", "core:node@24"])
-                return result(remoteWorks ? latest : nil)
-
-            case "ls":
-                if let failedInventory, args[3] == backend(failedInventory) { return result(nil) }
-                if let pause = beforeInventory {
-                    beforeInventory = nil
-                    await pause()
-                }
-                let rows: [[String: Any]] = installed.filter { $0.key.hasPrefix(args[3] + "@") }.map {
-                    ["version": String($0.key.split(separator: "@")[1]), "installed": true, "install_path": $0.value.path]
-                }
-                return result((try? JSONSerialization.data(withJSONObject: rows)).flatMap { String(data: $0, encoding: .utf8) })
-            case "install":
-                do { try create(args[1]) } catch { Issue.record(error); return result(nil) }
-                if interrupt {
-                    interrupt = false
-                    return .init(succeeded: false, stdout: "", stderr: "interrupted", terminationStatus: -1,
-                                 timedOut: false, cancelled: true, cleanupUnconfirmed: true)
-                }
-                return result("")
-            case "which":
-                if interruptLookup {
-                    interruptLookup = false
-                    return .init(succeeded: false, stdout: "", stderr: "interrupted", terminationStatus: -1,
-                                 timedOut: false, cancelled: true, cleanupUnconfirmed: true)
-                }
-                return result(overrides[args[2]] ?? installed[args[2]]?.appendingPathComponent(args[3]).path)
-            default:
-                Issue.record("Unexpected provider operation: \(args)")
-                return result(nil)
-            }
-        }
-
-        private func result(_ stdout: String?) -> ProvisioningProcessResult {
-            .init(succeeded: stdout != nil, stdout: stdout.map { $0 + "\n" } ?? "", stderr: "",
-                  terminationStatus: stdout == nil ? 1 : 0, timedOut: false)
-        }
     }
 }

@@ -102,7 +102,7 @@ struct GitHubDesktopTests {
     }
 
     @Test(arguments: [true, false]) func confirmedInitializationPrecedesDesktopLaunch(launchSucceeds: Bool) async throws {
-        let h = try await ProjectWorkflowTests.Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let project = try await h.add("Vite project")
         var launches = 0
@@ -131,7 +131,7 @@ struct GitHubDesktopTests {
     }
 
     @Test func staleReviewCannotCreateRepository() async throws {
-        let h = try await ProjectWorkflowTests.Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let project = try await h.add("Removed project")
         let desktop = GitHubDesktop(findApplication: { _ in application }, openFolder: { _, _ in

@@ -1,6 +1,6 @@
 import Foundation
 
-/// A literal, finite, owned launch.
+/// A literal, owned launch.
 nonisolated struct StructuredInvocation: Sendable {
     let executable: URL
     let arguments: [String]
@@ -17,15 +17,16 @@ nonisolated struct StructuredInvocation: Sendable {
     }
 
     /// Optionally deliver live chunks without changing final capture.
-    func run(timeout: TimeInterval, target: WorkspaceScope.Directory.Identity? = nil,
-             onOutput: ProvisioningOutputCallback? = nil) async -> ProvisioningProcessResult {
-        guard isValid, timeout.isFinite, timeout > 0 else {
+    func run(timeout: TimeInterval?, target: WorkspaceScope.Directory.Identity? = nil,
+             terminalInput: ProvisioningTerminalInput? = nil, onOutput: ProvisioningOutputCallback? = nil) async -> ProvisioningProcessResult {
+        guard isValid, timeout.map({ $0.isFinite && $0 > 0 }) ?? true,
+              terminalInput == nil || stdoutCapture == .diagnosticTail else {
             return .init(succeeded: false, stdout: "", stderr: "Invalid structured invocation.",
                          terminationStatus: -1, timedOut: false)
         }
         return await ProvisioningCommandRunner.runCancellable(executable, arguments: arguments,
             environment: environment, timeout: timeout, isolatedWorkingDirectory: folder, stdoutCapture: stdoutCapture,
-            target: target, onOutput: onOutput)
+            target: target, terminalInput: terminalInput, onOutput: onOutput)
     }
 }
 
@@ -47,14 +48,16 @@ nonisolated struct PreparedScript: Sendable {
     }
 }
 
-/// Owns a private lifecycle wrapper for one approved finite launch. If abandoned
+/// Owns a private lifecycle wrapper for one approved launch. If abandoned
 /// before launch, the caller can remove the wrapper through `prepared`.
 nonisolated struct PreparedDependencyInstall: Sendable {
     let prepared: PreparedScript
     let target: WorkspaceScope.Directory.Identity
 
-    func run(timeout: TimeInterval, onOutput: ProvisioningOutputCallback? = nil) async -> ProvisioningProcessResult {
-        let result = await prepared.invocation.run(timeout: timeout, target: target, onOutput: onOutput)
+    var terminalInput: ProvisioningTerminalInput? = nil
+
+    func run(timeout: TimeInterval?, onOutput: ProvisioningOutputCallback? = nil) async -> ProvisioningProcessResult {
+        let result = await prepared.invocation.run(timeout: timeout, target: target, terminalInput: terminalInput, onOutput: onOutput)
         if !result.cleanupUnconfirmed { try? prepared.removeLaunchDirectory() }
         return result
     }

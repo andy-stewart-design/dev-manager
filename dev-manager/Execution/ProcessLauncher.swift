@@ -15,18 +15,6 @@ nonisolated struct ProcessIdentity: Sendable {
     let startTime: RunJournalEntry.ProcessStartTime
 }
 
-nonisolated struct ProcessExit: Sendable {
-    let status: Int32
-    var exitCode: Int32? {
-        if (status & 0x7f) == 0 { return (status >> 8) & 0xff }
-        return nil
-    }
-    var signal: Int32? {
-        let value = status & 0x7f
-        return value == 0 ? nil : value
-    }
-}
-
 enum ProcessLauncherError: LocalizedError, Sendable {
     case pipeFailed(String)
     case spawnFailed(String)
@@ -46,100 +34,20 @@ enum ProcessLauncherError: LocalizedError, Sendable {
 }
 
 enum ProcessLauncher {
-    private nonisolated static let minimumDescriptor = Int32(3)
-
     nonisolated static func spawn(_ invocation: StructuredInvocation,
                                   target: WorkspaceScope.Directory.Identity? = nil) throws -> SpawnedProcess {
         guard invocation.isValid else { throw ProcessLauncherError.spawnFailed("invalid structured invocation") }
-        let folder = invocation.folder
-        let executable = invocation.executable
-        var transferReaders = false
-        let stdout = try makePipe()
-        defer { close(stdout.write); if !transferReaders { close(stdout.read) } }
-        let stderr = try makePipe()
-        defer { close(stderr.write); if !transferReaders { close(stderr.read) } }
-        let openedStdin = open("/dev/null", O_RDONLY | O_CLOEXEC)
-        guard openedStdin >= 0 else { throw ProcessLauncherError.pipeFailed("/dev/null: \(String(cString: strerror(errno)))") }
-        let stdin = try normalizeDescriptor(openedStdin)
-        defer { close(stdin) }
+        let descriptors = LaunchDescriptors(pipeFailure: ProcessLauncherError.pipeFailed)
+        let spawn = ProcessSpawn(descriptors: descriptors, failure: ProcessLauncherError.spawnFailed)
+        return try descriptors.withOutputPipes(nullFailure: ProcessLauncherError.pipeFailed) { pipes in
+            let child = try spawn.start(executable: invocation.executable, arguments: invocation.arguments,
+                                        environment: invocation.environment, workingDirectory: invocation.folder,
+                                        target: target, streams: .pipes(pipes), inheritance: .resetIDsAndSignals)
+            return try accept(child, pipes: pipes)
+        }
+    }
 
-        var folderFD: Int32 = -1
-        defer { if folderFD >= 0 { close(folderFD) } }
-        if let target {
-            let openedFolder = open(folder.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-            guard openedFolder >= 0 else { throw WorkspaceLeaseError.changed }
-            folderFD = try normalizeDescriptor(openedFolder)
-            var info = stat()
-            guard fstat(folderFD, &info) == 0,
-                  info.st_dev == target.device, info.st_ino == target.inode else { throw WorkspaceLeaseError.changed }
-        }
-
-        var actions = posix_spawn_file_actions_t(nil as OpaquePointer?)
-        var attributes = posix_spawnattr_t(nil as OpaquePointer?)
-        guard posix_spawn_file_actions_init(&actions) == 0 else {
-            throw ProcessLauncherError.spawnFailed("could not initialize file actions")
-        }
-        defer { posix_spawn_file_actions_destroy(&actions) }
-        guard posix_spawnattr_init(&attributes) == 0 else {
-            throw ProcessLauncherError.spawnFailed("could not initialize spawn attributes")
-        }
-        defer { posix_spawnattr_destroy(&attributes) }
-
-        let groupFlags = Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_RESETIDS | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK)
-        guard posix_spawnattr_setflags(&attributes, groupFlags) == 0,
-              posix_spawnattr_setpgroup(&attributes, 0) == 0 else {
-            throw ProcessLauncherError.spawnFailed("could not configure process-group ownership")
-        }
-        var defaultSignals = sigset_t()
-        sigfillset(&defaultSignals)
-        var emptyMask = sigset_t()
-        sigemptyset(&emptyMask)
-        guard posix_spawnattr_setsigdefault(&attributes, &defaultSignals) == 0,
-              posix_spawnattr_setsigmask(&attributes, &emptyMask) == 0 else {
-            throw ProcessLauncherError.spawnFailed("could not reset inherited signal state")
-        }
-
-        let chdirResult: Int32
-        if folderFD < 0 {
-            chdirResult = posix_spawn_file_actions_addchdir_np(&actions, folder.path)
-        } else if #available(macOS 26, *) {
-            chdirResult = posix_spawn_file_actions_addfchdir(&actions, folderFD)
-        } else {
-            chdirResult = posix_spawn_file_actions_addfchdir_np(&actions, folderFD)
-        }
-        guard chdirResult == 0,
-              posix_spawn_file_actions_adddup2(&actions, stdin, STDIN_FILENO) == 0,
-              posix_spawn_file_actions_adddup2(&actions, stdout.write, STDOUT_FILENO) == 0,
-              posix_spawn_file_actions_adddup2(&actions, stderr.write, STDERR_FILENO) == 0 else {
-            throw ProcessLauncherError.spawnFailed("could not configure the project directory or output streams")
-        }
-
-        let sources = [stdin, folderFD, stdout.read, stdout.write, stderr.read, stderr.write]
-        for fd in sources where fd >= 0 {
-            guard posix_spawn_file_actions_addclose(&actions, fd) == 0 else {
-                throw ProcessLauncherError.spawnFailed("could not close a private launch descriptor")
-            }
-        }
-        var argv = ([executable.path] + invocation.arguments).map { strdup($0) }
-        var envp = invocation.environment.map { strdup("\($0.key)=\($0.value)") }
-        defer {
-            argv.compactMap { $0 }.forEach { free($0) }
-            envp.compactMap { $0 }.forEach { free($0) }
-        }
-        guard argv.allSatisfy({ $0 != nil }), envp.allSatisfy({ $0 != nil }) else {
-            throw ProcessLauncherError.spawnFailed("could not allocate launch arguments")
-        }
-        argv.append(nil)
-        envp.append(nil)
-
-        var child: pid_t = 0
-        let result = argv.withUnsafeMutableBufferPointer { argvBuffer in
-            envp.withUnsafeMutableBufferPointer { envBuffer in
-                posix_spawn(&child, executable.path, &actions, &attributes, argvBuffer.baseAddress, envBuffer.baseAddress)
-            }
-        }
-        guard result == 0 else { throw ProcessLauncherError.spawnFailed(String(cString: strerror(result))) }
-
+    private nonisolated static func accept(_ child: pid_t, pipes: LaunchDescriptors.OutputPipes) throws -> SpawnedProcess {
         var currentGroup: pid_t = 0
         var startSeconds: UInt64 = 0
         var startMicros: UInt32 = 0
@@ -152,26 +60,25 @@ enum ProcessLauncher {
             throw ProcessLauncherError.ownershipObservationFailed("the created launcher process-group identity could not be verified")
         }
 
-        transferReaders = true
         return SpawnedProcess(
             processID: child,
             processGroupID: child,
-            stdout: FileHandle(fileDescriptor: stdout.read, closeOnDealloc: true),
-            stderr: FileHandle(fileDescriptor: stderr.read, closeOnDealloc: true),
+            stdout: FileHandle(fileDescriptor: pipes.stdout.read, closeOnDealloc: true),
+            stderr: FileHandle(fileDescriptor: pipes.stderr.read, closeOnDealloc: true),
             startTime: RunJournalEntry.ProcessStartTime(seconds: startSeconds, microseconds: startMicros)
         )
     }
 
-    nonisolated static func waitForExitObservation(processID: Int32) -> Result<Void, Error> {
-        var info = siginfo_t()
-        while true {
-            let result = waitid(P_PID, id_t(processID), &info, WEXITED | WNOHANG | WNOWAIT)
-            if result == 0, info.si_pid != 0 { return .success(()) }
-            if result < 0 {
-                if errno == EINTR { continue }
-                return .failure(ProcessLauncherError.ownershipObservationFailed("waitid failed: \(String(cString: strerror(errno)))"))
+    // Only cleanup may reap the leader. Suspend between nonblocking checks so
+    // long-lived dev servers don't tie up Swift concurrency workers.
+    @concurrent
+    nonisolated static func waitForExitObservation(processID: Int32) async throws {
+        do {
+            while try !ProcessExit.observed(processID: processID) {
+                try await Task.sleep(for: .milliseconds(50))
             }
-            usleep(50_000)
+        } catch let error as POSIXError {
+            throw ProcessLauncherError.ownershipObservationFailed("waitid failed: \(String(cString: strerror(error.code.rawValue)))")
         }
     }
 
@@ -197,36 +104,6 @@ enum ProcessLauncher {
         hasNonZombieMembers(groupID: groupID, leaderID: groupID)
     }
 
-    private nonisolated static func makePipe() throws -> (read: Int32, write: Int32) {
-        var fds = [Int32](repeating: -1, count: 2)
-        guard pipe(&fds) == 0 else {
-            throw ProcessLauncherError.pipeFailed(String(cString: strerror(errno)))
-        }
-        var normalizedRead: Int32 = -1
-        var normalizedWrite: Int32 = -1
-        do {
-            normalizedRead = try normalizeDescriptor(fds[0])
-            normalizedWrite = try normalizeDescriptor(fds[1])
-            return (normalizedRead, normalizedWrite)
-        } catch {
-            if fds[0] >= 0 { close(fds[0]) }
-            if fds[1] >= 0 { close(fds[1]) }
-            if normalizedRead >= 0 && normalizedRead != fds[0] { close(normalizedRead) }
-            if normalizedWrite >= 0 && normalizedWrite != fds[1] && normalizedWrite != normalizedRead { close(normalizedWrite) }
-            throw error
-        }
-    }
-
-    private nonisolated static func normalizeDescriptor(_ fd: Int32) throws -> Int32 {
-        if fd >= minimumDescriptor { return fd }
-        let replacement = fcntl(fd, F_DUPFD_CLOEXEC, minimumDescriptor)
-        close(fd)
-        guard replacement >= 0 else {
-            throw ProcessLauncherError.pipeFailed("could not protect file descriptor: \(String(cString: strerror(errno)))")
-        }
-        return replacement
-    }
-
     private nonisolated static func terminateAndReapCreatedChild(_ processID: Int32) -> Bool {
         _ = kill(processID, SIGKILL)
         var status: Int32 = 0
@@ -238,13 +115,7 @@ enum ProcessLauncher {
     }
 
     private nonisolated static func hasObservedExit(processID: Int32) -> Bool {
-        var info = siginfo_t()
-        while true {
-            let result = waitid(P_PID, id_t(processID), &info, WEXITED | WNOHANG | WNOWAIT)
-            if result == 0 { return info.si_pid != 0 }
-            if errno == EINTR { continue }
-            return false
-        }
+        (try? ProcessExit.observed(processID: processID)) == true
     }
 
     private nonisolated static func reap(processID: Int32) -> ProcessExit? {
@@ -305,11 +176,11 @@ enum ProcessLauncher {
     }
 
     private nonisolated static func waitUntilGone(groupID: Int32, leaderID: Int32, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = ContinuousClock.now + .seconds(timeout)
         repeat {
             if !hasNonZombieMembers(groupID: groupID, leaderID: leaderID) { return true }
             usleep(50_000)
-        } while Date() < deadline
+        } while ContinuousClock.now < deadline
         return !hasNonZombieMembers(groupID: groupID, leaderID: leaderID)
     }
 }

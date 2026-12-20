@@ -73,15 +73,9 @@ actor ManagedToolchain {
             return .init(selection: selection, executable: selection.nodeExecutable,
                          arguments: [selection.managerEntry.path, "install"])
         case .pnpm:
-            var arguments = ["install", "--pm-on-fail=ignore", "--no-runtime", "--ignore-pnpmfile"]
-            // v11 has a generic config override. v12 startup must see no
-            // config dependencies; dependency review rejects that setting.
-            switch pin.majorVersion {
-            case 11: arguments.append("--config.config-dependencies=false")
-            case 12: break
-            default: throw Attention.unsupported(pin.name)
-            }
-            return .init(selection: selection, executable: selection.managerEntry, arguments: arguments)
+            guard pin.supported else { throw Attention.unsupported(pin.name) }
+            return .init(selection: selection, executable: selection.managerEntry,
+                         arguments: ["install"] + ManagedExecutionEnvironment.pnpmSelectionArguments + ["--no-runtime"])
         case .node:
             throw Attention.unsupported(pin.name)
         }
@@ -169,6 +163,7 @@ actor ManagedToolchain {
     private let root: URL
     private let verifiedProvider: @Sendable () async -> URL?
     private let run: Run
+    private let projectEnvironment: @Sendable () async -> [String: String]
     private var facts = Snapshot()
     private var activeRequests: [ExactApproval]?
 
@@ -177,12 +172,14 @@ actor ManagedToolchain {
 
     init(root: URL, verifiedProvider: @escaping @Sendable () async -> URL? = { nil },
          run: @escaping Run = { await $0.run(timeout: $1) },
-         boot: @escaping @Sendable () throws -> UUID = PrivateMiseProvisioning.bootSession) {
+         boot: @escaping @Sendable () throws -> UUID = PrivateMiseProvisioning.bootSession,
+         projectEnvironment: @escaping @Sendable () async -> [String: String] = ProjectShellEnvironment.current) {
         let parent = root.deletingLastPathComponent()
         let canonicalParent = Self.canonicalPath(parent.path).map { URL(fileURLWithPath: $0, isDirectory: true) } ?? parent
         self.root = canonicalParent.appendingPathComponent(root.lastPathComponent)
         self.verifiedProvider = verifiedProvider
         self.run = run
+        self.projectEnvironment = projectEnvironment
         self.boot = boot
     }
 
@@ -733,23 +730,18 @@ actor ManagedToolchain {
         let selection = try await resolve(node: node, manager: manager, mise: mise, context: context)
         // Never replace a displayed pairing, even with a different bundled npm.
         guard selection == expected else { throw ManagedStoreError.stale }
-        let launch = try ManagedExecutionEnvironment(selection: selection, workload: workload, folder: folder, context: context)
-        do {
-            let pin = selection.manager
-            _ = try await version(launch.probe, expected: pin.version, name: pin.name)
-            guard try await resolve(node: node, manager: manager, mise: mise, context: context) == selection else {
-                throw ManagedStoreError.stale
-            }
-            try requireReadable(node: node, manager: manager)
-            facts.selections.append(selection)
-            try Task.checkCancellation()
-            return launch.prepared
-        } catch Attention.cleanupUnconfirmed(let phase) {
-            // A probe may still be using the launch directory.
-            throw Attention.cleanupUnconfirmed(phase)
-        } catch {
-            try? launch.prepared.removeLaunchDirectory()
-            throw error
+        let userEnvironment = await projectEnvironment()
+        try Task.checkCancellation()
+        // Login startup may take time. Reverify the approved pairing afterwards,
+        // still outside the checkout and without any user environment.
+        guard try await resolve(node: node, manager: manager, mise: mise, context: context) == selection else {
+            throw ManagedStoreError.stale
         }
+        try requireReadable(node: node, manager: manager)
+        try Task.checkCancellation()
+        let launch = try ManagedExecutionEnvironment(selection: selection, workload: workload, folder: folder,
+                                                     context: context, userEnvironment: userEnvironment)
+        facts.selections.append(selection)
+        return launch.prepared
     }
 }

@@ -11,7 +11,7 @@ struct ProjectDetailView: View {
     let reviewGitInitialization: (GitRepositoryReview) -> Void
 
     private var canRun: Bool {
-        workflow.canStart(projectID: project.id) && project.validationError == nil
+        workflow.canStart(projectID: project.id)
     }
 
     private var toolsVerified: Bool { workflow.states[project.id]?.readyProject != nil }
@@ -20,9 +20,9 @@ struct ProjectDetailView: View {
 
     var body: some View {
         Form {
-            if let script = project.guidedScript {
+            if project.isGuided {
                 Section("Environment") {
-                    ProjectToolsBanner(project: project, script: script, workflow: workflow,
+                    ProjectToolsBanner(project: project, workflow: workflow,
                                        canStart: runner.canStart(projectID: project.id),
                                        openSetup: openSetup, openSettings: openSettings)
                     DependencyInstallRow(projectID: project.id, toolsVerified: toolsVerified,
@@ -49,7 +49,7 @@ struct ProjectDetailView: View {
             ToolbarItem(placement: .primaryAction) {
                 GitHubDesktopButton(project: project, openSetup: openSetup, reviewInitialization: reviewGitInitialization)
             }
-            if project.guidedScript != nil {
+            if project.isGuided {
                 ToolbarItem(placement: .primaryAction) {
                     Button(action: openSettings) {
                         Label("Project Settings", systemImage: "gearshape")
@@ -58,8 +58,8 @@ struct ProjectDetailView: View {
                 }
             }
         }
-        .task(id: project.guidedScript) {
-            if project.guidedScript != nil { await workflow.openSelectedProject(projectID: project.id) }
+        .task(id: project.id) {
+            if project.isGuided { await workflow.openSelectedProject(projectID: project.id) }
         }
     }
 
@@ -71,9 +71,16 @@ struct ProjectDetailView: View {
                 Label("Another project is installing dependencies. Start and setup will be available after cleanup.",
                       systemImage: "lock")
             }
-            if let verified = workflow.states[project.id]?.readyProject, !verified.scriptAvailable {
+            if project.guidedScript == nil {
                 HStack {
-                    Label("The script “\(verified.script)” is unavailable. Choose a script in Settings.",
+                    Label("Start requires a script. Select one in Project Settings when available.", systemImage: "info.circle")
+                    Spacer()
+                    Button("Project Settings", action: openSettings)
+                }
+            } else if let script = project.guidedScript,
+                      workflow.states[project.id]?.readyProject?.scriptAvailable == false {
+                HStack {
+                    Label("The script “\(script)” is unavailable. Choose a script in Settings.",
                           systemImage: "exclamationmark.triangle")
                     Spacer()
                     Button("Project Settings", action: openSettings)
@@ -125,6 +132,7 @@ struct ProjectDetailView: View {
 
     private var outputSection: some View {
         ProjectOutputSection(buffer: runner.output.buffer(for: project.id), position: outputPosition,
-                             state: runner.state(for: project.id))
+                             state: runner.state(for: project.id),
+                             terminalInput: workflow.dependencyStates[project.id]?.terminalInput)
     }
 }

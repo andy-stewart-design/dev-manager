@@ -9,6 +9,7 @@ final class DependencyInstall {
         let command: ManagedToolchain.DependencyInstallCommand
         let folder: URL
         let scope: WorkspaceScope
+        let terminalInput = ProvisioningTerminalInput()
         fileprivate weak var issuer: DependencyInstall?
         fileprivate let binding: Binding
         fileprivate let tools: [ExecutableStamp]
@@ -25,6 +26,9 @@ final class DependencyInstall {
         }
     }
 
+    /// A history entry describes a command that ran, not an attempt to launch one.
+    enum Result: String, Codable { case succeeded, failed, cancelled }
+
     struct Outcome {
         let process: ProvisioningProcessResult
         let cancelled: Bool
@@ -32,7 +36,7 @@ final class DependencyInstall {
         let inputsChanged: Bool
         let scope: WorkspaceScope
 
-        var succeeded: Bool { process.succeeded && !cancelled && !inputsChanged }
+        var succeeded: Bool { process.succeeded && !cancelled }
         var requiresRetainedClaim: Bool { process.cleanupUnconfirmed }
 
         var message: String {
@@ -41,9 +45,9 @@ final class DependencyInstall {
             else if process.succeeded { detail = "The approved dependency command exited successfully." }
             else if process.timedOut { detail = "Dependency installation exceeded its time limit." }
             else if process.cleanupUnconfirmed { detail = "Dependency installation could not be confirmed." }
-            else { detail = process.failureDescription(for: "Dependency installation", timeout: 0) + ". Interactive input is unavailable." }
+            else { detail = process.failureDescription(for: "Dependency installation", timeout: 0) + "." }
             return detail + (process.cleanupUnconfirmed ? " Owned cleanup is unconfirmed; keep the workspace reserved." : "")
-                + (inputsChanged ? " Reviewed inputs changed; inspect the project again." : "")
+                + (inputsChanged ? " Reviewed inputs changed during installation." : "")
         }
     }
 
@@ -55,14 +59,14 @@ final class DependencyInstall {
 
     typealias Select = (ManagedToolchain.Pin, ManagedToolchain.Manager) async throws -> ManagedToolchain.Selection
     typealias Prepare = (Review, WorkspaceScope.Directory.Identity) async throws -> PreparedDependencyInstall
-    typealias Dispatch = (PreparedDependencyInstall, TimeInterval, ProvisioningOutputCallback?) async -> ProvisioningProcessResult
-    typealias CheckClaim = (UUID, WorkspaceScope) throws -> Void
+    typealias Dispatch = (PreparedDependencyInstall, TimeInterval?, ProvisioningOutputCallback?) async -> ProvisioningProcessResult
+    typealias CheckClaim = @MainActor (UUID, WorkspaceScope) async throws -> Void
 
     private let projects: ProjectStore
     private let select: Select
     private let prepare: Prepare
     private let dispatch: Dispatch
-    private let timeout: TimeInterval
+    private let timeout: TimeInterval?
 
     convenience init(projects: ProjectStore, store: ManagedStoreOperations,
                      dispatch: @escaping Dispatch = { await $0.run(timeout: $1, onOutput: $2) }) {
@@ -76,7 +80,7 @@ final class DependencyInstall {
     }
 
     init(projects: ProjectStore, select: @escaping Select, prepare: @escaping Prepare,
-         timeout: TimeInterval = 600, dispatch: @escaping Dispatch = { await $0.run(timeout: $1, onOutput: $2) }) {
+         timeout: TimeInterval? = nil, dispatch: @escaping Dispatch = { await $0.run(timeout: $1, onOutput: $2) }) {
         self.projects = projects
         self.select = select
         self.prepare = prepare
@@ -87,74 +91,78 @@ final class DependencyInstall {
     func review(_ verified: VerifiedProject) async throws -> Review {
         try Task.checkCancellation()
         let snapshot = verified.snapshot
-        try snapshot.validate(current: projects.currentProjectForLaunch(snapshot.project.id))
+        _ = try await snapshot.refreshed()
         let expected = verified.pairing
-        let initial = try binding(snapshot, tool: expected.manager.tool)
+        let initial = try await binding(snapshot.project, tool: expected.manager.tool)
+        guard initial.scope.target == snapshot.inspection.scope.target else { throw ManagedStoreError.stale }
+        try Task.checkCancellation()
         let tools = try ExecutableStamp.capture(expected)
         let selection = try await select(expected.node, expected.managerChoice)
         try Task.checkCancellation()
         guard selection == expected else { throw ManagedStoreError.stale }
-        try validate(initial, tool: expected.manager.tool)
+        try await validate(initial, tool: expected.manager.tool)
         guard try ExecutableStamp.capture(selection) == tools else { throw ManagedStoreError.stale }
         let command = try ManagedToolchain.dependencyInstallCommand(for: selection)
         return Review(issuer: self, binding: initial, command: command, tools: tools)
     }
 
+    /// Cheap checks before reserving the workspace. Execution checks the file
+    /// fingerprints again under the claim, both before and after preparation.
     func validateApproval(_ review: Review) throws {
-        guard review.issuer === self else { throw ManagedStoreError.stale }
-        try validate(review.binding, tool: review.command.selection.manager.tool)
-        guard try ExecutableStamp.capture(review.command.selection) == review.tools else { throw ManagedStoreError.stale }
+        guard review.issuer === self, projects.currentProjectForLaunch(review.projectID) == review.binding.project,
+              try ExecutableStamp.capture(review.command.selection) == review.tools else { throw ManagedStoreError.stale }
     }
 
     /// A nil, foreign or already used review cannot dispatch. The caller supplies
-    /// a synchronous check of its already-held claim (including stop/shutdown).
-    func execute(approved review: Review?, checkClaim: CheckClaim,
+    /// a check of its already-held claim (including stop/shutdown).
+    func execute(approved review: Review?, interactive: Bool = true, checkClaim: CheckClaim,
                  onDispatch: () -> Void = {}, onOutput: ProvisioningOutputCallback? = nil) async throws -> Outcome {
-        guard let review else { throw ManagedStoreError.stale }
-        guard review.issuer === self else { throw ManagedStoreError.stale }
-        do {
-            defer { review.issuer = nil }
-            try validateApproval(review)
-        }
+        guard let review, review.issuer === self else { throw ManagedStoreError.stale }
+        review.issuer = nil // Consume before the first suspension, even if validation fails.
         try Task.checkCancellation()
         let selection = review.command.selection
         let tool = selection.manager.tool
         guard let target = review.scope.target.ancestry.last else { throw ManagedStoreError.stale }
-        try checkClaim(review.projectID, review.scope)
-        let prepared = try await prepare(review, target)
+        try await checkClaim(review.projectID, review.scope)
+        try await validate(review.binding, tool: tool)
+        guard try ExecutableStamp.capture(selection) == review.tools else { throw ManagedStoreError.stale }
+        var prepared = try await prepare(review, target)
         var dispatched = false
         defer { if !dispatched { try? prepared.prepared.removeLaunchDirectory() } }
         let invocation = prepared.prepared.invocation
         guard invocation.isValid, invocation.executable == review.command.executable, invocation.arguments == review.command.arguments,
               invocation.folder.path == review.folder.path, prepared.target == target else { throw ManagedStoreError.stale }
-        // No actor suspension between final checks and handing the literal command
-        // to the owned runner. The runner also checks the selected cwd descriptor.
-        try validate(review.binding, tool: tool)
+        try await checkClaim(review.projectID, review.scope)
+        try await validate(review.binding, tool: tool)
+        // No suspension between the final registration/tool checks and handoff.
+        // The runner also checks the selected cwd descriptor.
         guard try ExecutableStamp.capture(selection) == review.tools else { throw ManagedStoreError.stale }
-        try checkClaim(review.projectID, review.scope)
         try Task.checkCancellation()
+        prepared.terminalInput = interactive ? review.terminalInput : nil
         dispatched = true
         onDispatch()
         let process = await dispatch(prepared, timeout, onOutput)
-        let fresh = try? currentBinding(review.projectID, tool: tool)
+        let fresh = try? await binding(review.binding.project, tool: tool)
         let cancelled = process.cancelled || Task.isCancelled
         return .init(process: process, cancelled: cancelled,
                      inputsChanged: fresh != review.binding || (try? ExecutableStamp.capture(selection)) != review.tools,
                      scope: review.scope)
     }
 
-    private func currentBinding(_ id: UUID, tool: ManagedToolchain.Tool) throws -> Binding {
-        guard let project = projects.currentProjectForLaunch(id) else { throw ManagedStoreError.stale }
-        return try binding(ProjectSnapshot(project), tool: tool)
+    private func binding(_ project: Project, tool: ManagedToolchain.Tool) async throws -> Binding {
+        let inputs = try await Self.readInputs(project.folderURL, tool: tool)
+        guard projects.currentProjectForLaunch(project.id) == project else { throw ManagedStoreError.stale }
+        return Binding(project: project, inputs: inputs)
     }
 
-    private func binding(_ snapshot: ProjectSnapshot, tool: ManagedToolchain.Tool) throws -> Binding {
-        let inputs = try ProjectMetadataReader.dependencyInputs(snapshot.project.folderURL, tool: tool)
-        guard inputs.scope.target == snapshot.inspection.scope.target else { throw ManagedStoreError.stale }
-        return .init(project: snapshot.project, inputs: inputs)
+    @concurrent
+    private static func readInputs(_ folder: URL, tool: ManagedToolchain.Tool) async throws -> DependencyInputs {
+        try ProjectMetadataReader.dependencyInputs(folder, tool: tool)
     }
 
-    private func validate(_ expected: Binding, tool: ManagedToolchain.Tool) throws {
-        guard (try? currentBinding(expected.project.id, tool: tool)) == expected else { throw ManagedStoreError.stale }
+    private func validate(_ expected: Binding, tool: ManagedToolchain.Tool) async throws {
+        let current = try? await binding(expected.project, tool: tool)
+        try Task.checkCancellation()
+        guard current == expected else { throw ManagedStoreError.stale }
     }
 }

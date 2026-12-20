@@ -5,7 +5,7 @@ import Foundation
 /// both spelling and physical ancestry; compare identities across aliases.
 nonisolated struct WorkspaceScope: Codable, Equatable, Sendable {
     struct Directory: Codable, Equatable, Sendable {
-        struct Identity: Codable, Equatable, Sendable {
+        struct Identity: Codable, Hashable, Sendable {
             let device: Int32
             let inode: UInt64
         }
@@ -86,9 +86,29 @@ nonisolated struct WorkspaceScope: Codable, Equatable, Sendable {
         if exclusive || other.exclusive { return true }
         let lhs = URL(fileURLWithPath: registeredPath).pathComponents
         let rhs = URL(fileURLWithPath: other.registeredPath).pathComponents
-        return lhs.starts(with: rhs) || rhs.starts(with: lhs) || [target, workspace].compactMap { $0 }.contains { dir in
-            [other.target, other.workspace].compactMap { $0 }.contains { dir.overlaps($0) }
+        let roots = [target, workspace].compactMap { $0 }
+        let otherRoots = [other.target, other.workspace].compactMap { $0 }
+        if lhs.starts(with: rhs) || rhs.starts(with: lhs) ||
+            roots.contains(where: { dir in otherRoots.contains(where: dir.overlaps) }) { return true }
+        guard reservation != nil || other.reservation != nil else { return false }
+        // Linked install outputs can be shared even by unrelated checkouts.
+        // Compare live targets, not contents: managers may rewrite their locks.
+        let outputs = Self.outputIdentities(roots)
+        return !outputs.isEmpty && !outputs.isDisjoint(with: Self.outputIdentities(otherRoots))
+    }
+
+    private static func outputIdentities(_ roots: [Directory]) -> Set<Directory.Identity> {
+        var ids = Set<Directory.Identity>()
+        for path in Set(roots.map(\.path)) {
+            let root = NSString.path(withComponents: path)
+            for name in ["node_modules", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml"] {
+                var info = stat()
+                if stat(root + "/" + name, &info) == 0 {
+                    ids.insert(.init(device: info.st_dev, inode: info.st_ino))
+                }
+            }
         }
+        return ids
     }
 }
 
@@ -110,28 +130,47 @@ final class WorkspaceLeaseRegistry {
 
     var hasExclusiveClaim: Bool { claims.values.contains(where: \.exclusive) }
 
-    // Advisory UI check; acquisition also checks the current alias targets.
+    // Advisory UI check against the scopes already reserved.
     func conflicts(with scope: WorkspaceScope) -> Bool {
         claims.values.contains { $0.overlaps(scope) }
     }
 
     func acquire(_ scope: WorkspaceScope, owner: UUID) throws {
-        guard claims[owner] == nil else { throw WorkspaceLeaseError.conflict }
-        try check(scope, owner: owner)
+        // Reserve immediately. Before doing work, check the live aliases as
+        // well, without holding up the main actor while reading manifests.
+        guard claims[owner] == nil, !conflicts(with: scope) else { throw WorkspaceLeaseError.conflict }
         claims[owner] = scope
     }
 
-    func check(_ scope: WorkspaceScope, owner: UUID) throws {
-        for (id, held) in claims where id != owner {
-            let folder = URL(fileURLWithPath: held.registeredPath, isDirectory: true)
-            guard !held.overlaps(scope) else { throw WorkspaceLeaseError.conflict }
-            if registrationIsMissing(folder) { continue }
-            guard let current = try? held.refreshed(at: folder),
-                  !current.overlaps(scope) else { throw WorkspaceLeaseError.conflict }
+    func check(_ scope: WorkspaceScope, owner: UUID) async throws {
+        while true {
+            try Task.checkCancellation()
+            let snapshot = claims
+            if snapshot.count == 1, snapshot[owner] != nil { return }
+            let conflict = try await Self.hasConflict(in: snapshot, scope: scope, owner: owner)
+            try Task.checkCancellation()
+            // A peer may have joined or left during the scan. Neither a clear
+            // result nor a conflict is authoritative for a different set.
+            guard snapshot == claims else { continue }
+            if conflict { throw WorkspaceLeaseError.conflict }
+            return
         }
     }
 
-    private func registrationIsMissing(_ folder: URL) -> Bool {
+    @concurrent
+    private static func hasConflict(in claims: [UUID: WorkspaceScope], scope: WorkspaceScope, owner: UUID) async throws -> Bool {
+        for (id, held) in claims where id != owner {
+            try Task.checkCancellation()
+            let folder = URL(fileURLWithPath: held.registeredPath, isDirectory: true)
+            if held.overlaps(scope) { return true }
+            if registrationIsMissing(folder) { continue }
+            guard let current = try? held.refreshed(at: folder),
+                  !current.overlaps(scope) else { return true }
+        }
+        return false
+    }
+
+    private nonisolated static func registrationIsMissing(_ folder: URL) -> Bool {
         var candidate = folder
         var info = stat()
         var sawMissing = false

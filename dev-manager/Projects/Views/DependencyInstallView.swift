@@ -6,14 +6,25 @@ struct DependencyInstallRow: View {
     let history: DependencyInstallHistory.Record?
     @ObservedObject var workflow: ProjectWorkflow
 
-    private var phase: ProjectWorkflow.DependencyPhase? { workflow.dependencyStates[projectID]?.phase }
-    private var canCancel: Bool { phase == .reviewing || phase == .pending || phase == .working }
-    private var isActive: Bool { canCancel || phase == .cancelling }
+    private var state: DependencyInstallCoordinator.State? { workflow.dependencyStates[projectID] }
+    private var canCancel: Bool {
+        switch state {
+        case .reviewing, .preparing, .installing: true
+        default: false
+        }
+    }
+    private var isActive: Bool {
+        if case .cancelling = state { return true }
+        return canCancel
+    }
 
     var body: some View {
-        ProvisioningStatusView.statusRow(
-            title: "Dependencies", state: iconState, detail: [status, detail].compactMap { $0 }.joined(separator: "\n\n"),
-            showDetails: false, subtitle: blockingReason, statusLabel: status, showsProgress: isActive, verticalPadding: 0
+        let presentation = state?.presentation
+        let label = presentation?.status ?? idleStatus
+        return ProvisioningStatusView.statusRow(
+            title: "Dependencies", state: iconState,
+            detail: [label, presentation?.detail].compactMap { $0 }.joined(separator: "\n\n"),
+            showDetails: false, subtitle: blockingReason, statusLabel: label, showsProgress: isActive, verticalPadding: 0
         ) {
             if canCancel {
                 Button("Cancel") { workflow.cancelDependencyInstall(projectID: projectID) }
@@ -28,57 +39,53 @@ struct DependencyInstallRow: View {
     }
 
     private var iconState: ProvisioningCheck.State {
-        switch phase {
+        switch state {
         case .approval: .waiting("")
-        case .failed, .unresolved: .attention("")
+        case .notStarted, .completed(.failed, _), .unresolved: .attention("")
         // The checkmark describes the last install, not current dependency readiness.
-        case .succeeded: .ready("")
+        case .completed(.succeeded, _): .ready("")
         case nil where history?.result == .succeeded: .ready("")
         case nil where history?.result == .failed: .attention("")
         default: .unverified("")
         }
     }
 
-    private var status: String {
-        if phase == nil, let history {
-            let date = history.finishedAt.formatted(.dateTime.month(.abbreviated).day())
-            return "Last install \(history.result.rawValue) · \(date)"
-        }
-        return switch phase {
-        case nil: toolsVerified ? "Not checked" : "Waiting for verified project tools"
-        case .reviewing: "Checking install plan…"
-        case .approval: "Waiting for approval"
-        case .pending: "Preparing install…"
-        case .working: "Installing…"
-        case .cancelling: "Cancelling…"
-        case .succeeded: "Last install succeeded"
-        case .failed where workflow.dependencyStates[projectID]?.scope == nil: "Install not started"
-        case .failed: "Last install failed"
-        case .cancelled: "Cancelled"
-        case .unresolved: "Cleanup unconfirmed"
-        }
+    private var idleStatus: String {
+        guard let history else { return toolsVerified ? "Not checked" : "Waiting for verified project tools" }
+        let date = history.finishedAt.formatted(.dateTime.month(.abbreviated).day())
+        return "Last install \(history.result.rawValue) · \(date)"
     }
 
     private var blockingReason: String? {
-        switch phase {
-        case .failed(let reason), .unresolved(let reason): reason
+        switch state {
+        case .notStarted, .completed(.failed, _), .unresolved: state?.presentation.detail
         default: nil
         }
     }
+}
 
-    private var detail: String? {
-        switch phase {
-        case .succeeded(let message): message
-        case .cancelled where workflow.dependencyStates[projectID]?.scope != nil:
-            "Changes may remain; nothing was rolled back."
-        default: blockingReason
+extension DependencyInstallCoordinator.State {
+    var presentation: (status: String, detail: String?) {
+        let noRollback = "Changes may remain; nothing was rolled back."
+        return switch self {
+        case .reviewing: ("Checking install plan…", nil)
+        case .approval: ("Waiting for approval", nil)
+        case .preparing: ("Preparing install…", nil)
+        case .installing: ("Installing…", nil)
+        case .cancelling: ("Cancelling…", nil)
+        case .cancelledBeforeStart: ("Cancelled", nil)
+        case .notStarted(let reason): ("Install not started", reason)
+        case .completed(.succeeded, let message): ("Last install succeeded", message)
+        case .completed(.failed, let reason): ("Last install failed", reason + " " + noRollback)
+        case .completed(.cancelled, _): ("Cancelled", noRollback)
+        case .unresolved(let reason, _): ("Cleanup unconfirmed", reason)
         }
     }
 }
 
 struct DependencyInstallReviewView: View {
     let projectName: String
-    let disclosure: ProjectWorkflow.DependencyDisclosure
+    let disclosure: DependencyInstallCoordinator.Disclosure
     let canConfirm: Bool
     let onCancel: () -> Void
     let onConfirm: () -> Void
@@ -112,7 +119,7 @@ struct DependencyInstallReviewView: View {
                         if manager.tool == .pnpm {
                             reviewValue("Node executable", command.selection.nodeExecutable.path)
                         }
-                        Text("The reservation prevents conflicting operations in Dev Manager. It does not restrict where scripts or tools can write.")
+                        Text("Dev Manager blocks detected conflicts. It does not restrict where scripts or tools can write.")
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
