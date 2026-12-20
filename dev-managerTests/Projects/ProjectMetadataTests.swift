@@ -172,28 +172,3 @@ struct ProjectMetadataTests {
         #expect(try ProjectMetadataReader.dependencyInputs(fixture.url(deep), tool: .pnpm).scope.exclusive)
     }
 }
-
-struct MetadataFixture {
-    let root: URL
-
-    init() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-    }
-
-    func url(_ relative: String) -> URL { root.appendingPathComponent(relative) }
-
-    func directory(_ relative: String) throws -> URL {
-        let path = url(relative)
-        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
-        return path
-    }
-
-    func write(_ content: String, _ relative: String) throws {
-        let path = url(relative)
-        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(content.utf8).write(to: path)
-    }
-
-    func remove() { try? FileManager.default.removeItem(at: root) }
-}

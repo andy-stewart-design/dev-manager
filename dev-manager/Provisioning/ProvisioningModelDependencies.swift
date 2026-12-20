@@ -36,8 +36,10 @@ nonisolated struct ProvisioningModelDependencies: Sendable {
         var installGitHubDesktop: @Sendable () async -> ProvisioningProcessResult = {
             await ProvisioningGitHubDesktopInstaller.install()
         }
-        var recordInstallation: @Sendable (String, ProvisioningProcessResult) -> ProvisioningInstallationLog.AppendResult = {
-            ProvisioningInstallationLog.append(commandLabel: $0, result: $1)
+        // Only the live app reads or appends to the user's installation log.
+        var existingLogURL: @Sendable () -> URL? = { nil }
+        var recordInstallation: @Sendable (String, ProvisioningProcessResult) -> ProvisioningInstallationLog.AppendResult = { _, _ in
+            .failed("No installation log configured.")
         }
     }
 
@@ -56,14 +58,20 @@ nonisolated struct ProvisioningModelDependencies: Sendable {
         var summary: @Sendable (ProvisioningGitHubCLIContext) async -> GitHubAuthSummary = { _ in .unsupported }
     }
 
-    static let live = Self(gitHubAuth: GitHubAuth(
-        login: { await GitHubAuthOperation.run(using: $0, hostname: $1, onEvent: $2) },
-        openURL: { _ = NSWorkspace.shared.open($0) },
-        copyCode: { code in
-            NSPasteboard.general.clearContents()
-            _ = NSPasteboard.general.setString(code, forType: .string)
-        },
-        status: { await GitHubAuthService.status(using: $0, hostname: $1) },
-        summary: { await GitHubAuthService.summary(using: $0) }
-    ))
+    static let live = Self(
+        installers: Installers(
+            existingLogURL: { ProvisioningInstallationLog.existingLogURL() },
+            recordInstallation: { ProvisioningInstallationLog.append(commandLabel: $0, result: $1) }
+        ),
+        gitHubAuth: GitHubAuth(
+            login: { await GitHubAuthOperation.run(using: $0, hostname: $1, onEvent: $2) },
+            openURL: { _ = NSWorkspace.shared.open($0) },
+            copyCode: { code in
+                NSPasteboard.general.clearContents()
+                _ = NSPasteboard.general.setString(code, forType: .string)
+            },
+            status: { await GitHubAuthService.status(using: $0, hostname: $1) },
+            summary: { await GitHubAuthService.summary(using: $0) }
+        )
+    )
 }

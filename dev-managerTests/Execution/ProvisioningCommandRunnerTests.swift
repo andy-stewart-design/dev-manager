@@ -25,7 +25,7 @@ struct ProvisioningCommandRunnerTests {
 
     @Test("leader exit with inherited pipes returns bounded timeout diagnostics and cleans its group")
     func descendantHoldingPipesCannotExtendCommandDeadline() async throws {
-        let root = try makeTemporaryDirectory()
+        let root = try makeTestTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let groupFile = root.appendingPathComponent("group-id")
         let script = root.appendingPathComponent("holds-pipes.sh")
@@ -69,7 +69,7 @@ struct ProvisioningCommandRunnerTests {
 
     @Test("leader-only timeout signals and reaps the owned leader within the bound")
     func leaderOnlyTimeoutReapsLeader() async throws {
-        let root = try makeTemporaryDirectory()
+        let root = try makeTestTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let leaderFile = root.appendingPathComponent("leader-id")
         let script = root.appendingPathComponent("leader-only.sh")
@@ -110,7 +110,7 @@ struct ProvisioningCommandRunnerTests {
 
     @Test("truncated UTF-8 tail discards partial leading scalar")
     func truncatedUTF8Tail() async throws {
-        let root = try makeTemporaryDirectory()
+        let root = try makeTestTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let payload = root.appendingPathComponent("payload")
         try Data((String(repeating: "😀", count: 3001) + "X").utf8).write(to: payload)
@@ -123,7 +123,7 @@ struct ProvisioningCommandRunnerTests {
 
     @Test("captured cancellation cleans and reaps the owned process group")
     func capturedCancellation() async throws {
-        let root = try makeTemporaryDirectory()
+        let root = try makeTestTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let marker = root.appendingPathComponent("pid")
         let task = Task {
@@ -223,7 +223,7 @@ struct ProvisioningCommandRunnerTests {
 
     @Test("deadline-free terminal install is cancellable while waiting for input")
     func cancelTerminalRead() async throws {
-        let root = try makeTemporaryDirectory()
+        let root = try makeTestTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let marker = root.appendingPathComponent("pid")
         let input = ProvisioningTerminalInput()
@@ -263,13 +263,6 @@ struct ProvisioningCommandRunnerTests {
             arguments: ["-c", "sleep 30 & test ! -t 0 && ! read unused && printf out && printf err >&2"], timeout: nil)
         #expect(result.succeeded && result.stdout == "out" && result.stderr == "err")
         #expect(ProcessInfo.processInfo.systemUptime - started < 10)
-    }
-
-    private func makeTemporaryDirectory() throws -> URL {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dev-manager-provisioning-runner-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-        return url
     }
 
     private func waitForFile(_ url: URL) async throws {

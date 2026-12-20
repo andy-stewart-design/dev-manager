@@ -114,9 +114,9 @@ struct ProvisioningGitHubDesktopTests {
 
     @Test func quitWaitsForBrewLoggingAndVerification() async throws {
         let installs = HomebrewInstallCoordinator()
-        let brew = ProjectWorkflowTests.Gate()
-        let verification = ProjectWorkflowTests.Gate()
-        let quitStarted = ProjectWorkflowTests.Gate()
+        let brew = TestGate()
+        let verification = TestGate()
+        let quitStarted = TestGate()
         defer { brew.open(); verification.open(); quitStarted.open() }
         let probe = DesktopInstallProbe(preflight: .missing("app missing"), postflight: .ready("Desktop"))
         let model = await makeModel(probe, installs: installs, brew: brew, verification: verification)
@@ -151,7 +151,7 @@ struct ProvisioningGitHubDesktopTests {
 
     @Test func quitDuringPreflightSkipsBrewAndVetoAllowsNewInstall() async throws {
         let installs = HomebrewInstallCoordinator()
-        let preflight = ProjectWorkflowTests.Gate()
+        let preflight = TestGate()
         defer { preflight.open() }
         let probe = DesktopInstallProbe(preflight: .missing("app missing"))
         let model = await makeModel(probe, installs: installs, preflight: preflight)
@@ -174,9 +174,9 @@ struct ProvisioningGitHubDesktopTests {
     private func makeModel(
         _ probe: DesktopInstallProbe,
         installs: HomebrewInstallCoordinator? = nil,
-        preflight: ProjectWorkflowTests.Gate? = nil,
-        brew: ProjectWorkflowTests.Gate? = nil,
-        verification: ProjectWorkflowTests.Gate? = nil,
+        preflight: TestGate? = nil,
+        brew: TestGate? = nil,
+        verification: TestGate? = nil,
         desktop: ProvisioningCheck.State = .missing("app missing"),
         developerTools: ProvisioningCheck.State = .ready("Apple"),
         homebrew: ProvisioningCheck.State = .ready("Homebrew")

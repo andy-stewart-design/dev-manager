@@ -6,8 +6,8 @@ import Testing
 @MainActor
 @Suite(.timeLimit(.minutes(1)))
 struct ProjectOperationLifecycleTests {
-    private typealias Harness = ProjectWorkflowTests.Harness
-    private typealias Gate = ProjectWorkflowTests.Gate
+    private typealias Harness = ProjectWorkflowHarness
+    private typealias Gate = TestGate
     private let node = ManagedToolchain.Pin(tool: .node, version: "24.2.0")!
 
     @Test func uncertainGitInitializationSettlesWorkflowWithoutReleasingWorkspace() async throws {

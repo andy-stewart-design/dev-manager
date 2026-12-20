@@ -5,13 +5,11 @@ import Testing
 @MainActor
 @Suite(.timeLimit(.minutes(1)))
 struct ProjectWorkflowTests {
-    typealias ToolFixture = ManagedToolchainTests.Fixture
-
     private let node = ManagedToolchain.Pin(tool: .node, version: "24.2.0")!
     private let npm = ManagedToolchain.Pin(tool: .npm, version: "11.9.0")!
 
     @Test func stagedDraftIsDeclarativeAndWritesGuidedAtomically() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let folder = try h.folder("draft", selector: ">=24 <25")
         var draft = try await h.workflow.previewAdd(folder: folder)
@@ -32,7 +30,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func scriptlessProjectCanSetUpAndReviewInstallButCannotStart() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         await h.fixture.setLatest("24.2.0")
         let folder = try h.folder("scriptless", selector: "24")
@@ -76,7 +74,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func dashboardSeedAndSettingsRoundTripStayAdvisory() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let initial = try await h.add("project")
         guard case .unchecked = h.workflow.states[initial.id] else { Issue.record("Expected .unchecked"); return }
@@ -97,7 +95,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func selectedReopenVerifiesSavedToolsOfflineOnceDespiteCorruptHistory() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let versions = try testVersions()
         let selected = try h.projects.addProject(folderURL: h.folder("selected", selector: nil), guidedScript: "dev", selection: versions)
@@ -135,7 +133,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func quitDiscardsApprovalBeforeAwaitAndVetoResumesWorkflowAndStore() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let project = try await h.add("quit")
         let oldApproval = try await h.review(project)
@@ -154,7 +152,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func approvedSetupHandsOffToGuidedRunInSelectedWorkspacePackage() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let root = try h.folder("workspace", extra: ",\"workspaces\":[\"packages/*\"]")
         try FileManager.default.createDirectory(at: root.appendingPathComponent(".git"), withIntermediateDirectories: false)
@@ -196,7 +194,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func unsupportedManagerRequiresExplicitChoice() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let folder = try h.folder("unsupported", extra: #","packageManager":"yarn@4.0.0""#)
         var draft = try await h.workflow.previewAdd(folder: folder)
@@ -211,7 +209,7 @@ struct ProjectWorkflowTests {
     @Test(arguments: [nil, "{invalid",
                       #"{"scripts":{"dev":" "}}"#] as [String?])
     func unavailableStartScriptCannotBeSaved(manifest: String?) async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let folder = h.fixture.base.appendingPathComponent("unsupported", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -231,7 +229,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func oldRegistrationStaysInertUntilRemovedAndAddedAgain() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let folder = try h.folder("old")
         let manifestURL = folder.appendingPathComponent("package.json")
@@ -264,7 +262,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func replacedFolderRequiresFreshPreviewAndStillUsesDevelopmentSetupRoute() async throws {
-        let h = try await Harness(providerReady: false)
+        let h = try await ProjectWorkflowHarness(providerReady: false)
         defer { h.fixture.remove() }
         let folder = try h.folder("target")
         let stale = try await h.workflow.previewAdd(folder: folder)
@@ -280,7 +278,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func discoveryIsExplicitAndExactApprovalIsSingleUseAndReusable() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         await h.fixture.setLatest("24.10.0")
         let project = try await h.add("first", selector: "24")
@@ -311,7 +309,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func resolvesDeferredNodeBeforeQueryingManager() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         await h.fixture.setLatest("24.10.0")
         let folder = try h.folder("pnpm", selector: "24", extra: ",\"engines\":{\"pnpm\":\"^11\"}")
@@ -335,7 +333,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func deferredLTSRequiresSetupAndIsSavedOnlyOnConfirmation() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         await h.fixture.setLatest("24.10.0")
         let folder = try h.folder("lts", selector: nil)
@@ -354,7 +352,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func settingsCanOverrideExactDeclarationsAndRememberChoicesOffline() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let folder = try h.folder("override", selector: "22.1.0", extra: #", "packageManager":"pnpm@11.4.0","engines":{"node":"<23"}"#)
         var draft = try await h.workflow.previewAdd(folder: folder)
@@ -382,7 +380,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func alreadyInstalledReleaseStillRequiresConfirmation() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm))
         try await h.fixture.addInstalled(node)
@@ -405,7 +403,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func emptyLookupLeavesPendingChoiceAndOffersManualSelection() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         await h.fixture.setLatest("")
         let project = try await h.add("offline", selector: nil)
@@ -421,7 +419,7 @@ struct ProjectWorkflowTests {
 
     @Test(arguments: [false, true])
     func setupOwnsConfirmationScanUntilCancellationOrExternalEditSettles(cancel: Bool) async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let project = try await h.add("pending-confirmation", selector: nil)
         let approval = try await h.review(project)
@@ -450,7 +448,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func failedConfirmationSaveCannotQueueInstall() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let project = try await h.add("pending", selector: nil)
         let approval = try await h.review(project)
@@ -462,8 +460,8 @@ struct ProjectWorkflowTests {
     }
 
     @Test func twoQueuedApprovalsReuseSameExactPinBeforeReadinessIsCredited() async throws {
-        let gate = Gate()
-        let h = try await Harness(beforeInstall: { _ in await gate.pause(); return nil })
+        let gate = TestGate()
+        let h = try await ProjectWorkflowHarness(beforeInstall: { _ in await gate.pause(); return nil })
         defer { gate.open(); h.fixture.remove() }
         let first = try await h.add("first")
         let second = try await h.add("second")
@@ -482,8 +480,8 @@ struct ProjectWorkflowTests {
     }
 
     @Test func dismissingReviewDoesNotAffectReplacementOrQueuedInstall() async throws {
-        let gate = Gate()
-        let h = try await Harness(beforeInstall: { _ in await gate.pause(); return nil })
+        let gate = TestGate()
+        let h = try await ProjectWorkflowHarness(beforeInstall: { _ in await gate.pause(); return nil })
         defer { gate.open(); h.fixture.remove() }
         let first = try await h.add("first")
         let second = try await h.add("second")
@@ -506,7 +504,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func hintOnlyEditDoesNotChangeDisplayedApproval() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let project = try await h.add("first")
         let id = try await h.review(project)
@@ -518,8 +516,8 @@ struct ProjectWorkflowTests {
     }
 
     @Test func waitingLeaseCancellationAndStaleActiveResult() async throws {
-        let gate = Gate()
-        let h = try await Harness(beforeInstall: { _ in await gate.pause(); return nil })
+        let gate = TestGate()
+        let h = try await ProjectWorkflowHarness(beforeInstall: { _ in await gate.pause(); return nil })
         defer { gate.open(); h.fixture.remove() }
         let localNode = try #require(ManagedToolchain.Pin(tool: .node, version: "24.5.0"))
         _ = try await h.tools.resolveForSetup(.init(nodeChoice: .lts, managerChoice: .bundledNpm))
@@ -570,7 +568,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func unavailableNpmCanBeCorrectedToOlderNodeAndBundledNpm() async throws {
-        let h = try await Harness(beforeInstall: { request in
+        let h = try await ProjectWorkflowHarness(beforeInstall: { request in
             guard request == "aqua:npm/cli@22.24.0" else { return nil }
             return .init(succeeded: false, stdout: "", stderr: "HTTP status client error (404 Not Found) for url (private-url)",
                          terminationStatus: 1, timedOut: false, cancelled: false)
@@ -601,7 +599,7 @@ struct ProjectWorkflowTests {
 
     @Test func partialFailureNeedsFreshReviewAndStandaloneNpmNeverFallsBack() async throws {
         let failure = FailOnce()
-        let h = try await Harness(beforeInstall: { request in
+        let h = try await ProjectWorkflowHarness(beforeInstall: { request in
             if request.contains("npm/cli"), await failure.take() {
                 return .init(succeeded: false, stdout: "", stderr: "", terminationStatus: 1,
                              timedOut: false, cancelled: false)
@@ -631,7 +629,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func enginesDoNotOverrideBundledNpm() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let project = try await h.add("bundled", selector: nil, extra: ",\"engines\":{\"npm\":\">=12\"}")
         let id = try await h.review(project)
@@ -643,7 +641,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func uncertainInstallRetainsLeaseAndBlocksQuit() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let project = try await h.add("first")
         let id = try await h.review(project)
@@ -662,7 +660,7 @@ struct ProjectWorkflowTests {
     func discoveryRecoveryOnlyVetoesQuitForOwnedUncertainProbe(priorBoot: Bool) async throws {
         let boot = UUID()
         let previousBoot = priorBoot ? UUID() : boot
-        let h = try await Harness(boot: { boot })
+        let h = try await ProjectWorkflowHarness(boot: { boot })
         defer { h.fixture.remove() }
         let previous = h.fixture.store(boot: { previousBoot })
         await h.fixture.interruptNextInstall()
@@ -684,7 +682,7 @@ struct ProjectWorkflowTests {
     }
 
     @Test func guidedStartRetainsDisplayedDefaultsAfterAnotherProjectAddsNewerTools() async throws {
-        let h = try await Harness()
+        let h = try await ProjectWorkflowHarness()
         defer { h.fixture.remove() }
         let seed = try await h.add("seed", extra: #", "packageManager":"pnpm@11.3.0""#)
         let approval = try await h.review(seed)
@@ -728,99 +726,6 @@ struct ProjectWorkflowTests {
         let refreshed = await h.tools.snapshot()
         #expect(refreshed.selections.contains { $0.node == node && $0.manager == pairing.manager })
         #expect(await h.installs() == ["core:node@24.2.0", "aqua:pnpm/pnpm@11.3.0", "core:node@24.10.0", "aqua:pnpm/pnpm@11.9.0"])
-    }
-
-    @MainActor final class Harness {
-        let fixture: ToolFixture
-        let tools: ManagedToolchain
-        let store: ManagedStoreOperations
-        let projects: ProjectStore
-        let runner: ProjectRunner
-        let journal: RunJournal
-        let workflow: ProjectWorkflow
-
-        init(providerReady: Bool = true, boot: @escaping @Sendable () throws -> UUID = { try PrivateMiseProvisioning.bootSession() },
-             dependencyBackend: ((ProjectStore, ManagedStoreOperations) -> DependencyInstall)? = nil,
-             beforeInstall: @escaping @Sendable (String) async -> ProvisioningProcessResult? = { _ in nil }) async throws {
-            let fixture = try ToolFixture()
-            self.fixture = fixture
-            let projects = ProjectStore(settingsURL: fixture.base.appendingPathComponent("projects.json"))
-            self.projects = projects
-            let mise = PrivateMiseProvisioning(root: fixture.base.appendingPathComponent("provider"), download: { _, _ in
-                Issue.record("Project setup cannot fetch a provider")
-            })
-            tools = fixture.store(boot: boot, beforeInstall: beforeInstall)
-            let store = ManagedStoreOperations(mise: mise, tools: tools, inspectProvider: {
-                providerReady ? .ready(fixture.base.appendingPathComponent("fake-mise")) : .missing
-            })
-            self.store = store
-            journal = RunJournal(url: fixture.base.appendingPathComponent("runs.json"))
-            runner = ProjectRunner(journal: journal,
-                                   prepareGuided: { try await store.prepareGuided($0) },
-                                   currentProject: { projects.currentProjectForLaunch($0) })
-            workflow = ProjectWorkflow(projects: projects, runner: runner, store: store, dependencyInstall: dependencyBackend?(projects, store))
-            await runner.recoverStaleRuns()
-        }
-
-        func folder(_ name: String, selector: String? = "24.2.0", extra: String = "") throws -> URL {
-            let folder = fixture.base.appendingPathComponent(name, isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-            try Data("{\"scripts\":{\"dev\":\"touch marker\"}\(extra)}".utf8).write(to: folder.appendingPathComponent("package.json"))
-            if let selector { try Data((selector + "\n").utf8).write(to: folder.appendingPathComponent(".node-version")) }
-            return folder
-        }
-
-        func add(_ name: String, selector: String? = "24.2.0", extra: String = "") async throws -> Project {
-            let draft = try await workflow.previewAdd(folder: folder(name, selector: selector, extra: extra))
-            return try await workflow.save(draft, guidedScript: "dev")
-        }
-
-        func review(_ project: Project) async throws -> UUID {
-            workflow.requestSetup(projectID: project.id)
-            return try await untilApproval(project.id).id
-        }
-
-        func untilApproval(_ id: UUID) async throws -> (id: UUID, summary: ProjectWorkflow.Summary) {
-            let state = try await until(id) { if case .approval = $0 { true } else { false } }
-            guard case .approval(let token, let summary) = state else { throw ManagedStoreError.stale }
-            return (token, summary)
-        }
-
-        func untilReady(_ id: UUID) async throws -> VerifiedProject {
-            let state = try await until(id) { $0.readyProject != nil }
-            return try #require(state.readyProject)
-        }
-
-        func until(_ id: UUID, _ predicate: (ProjectWorkflow.State) -> Bool) async throws -> ProjectWorkflow.State {
-            let deadline = ContinuousClock.now + .seconds(4)
-            while ContinuousClock.now < deadline {
-                if let state = workflow.states[id], predicate(state) { return state }
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            Issue.record("Workflow did not settle as expected: \(String(describing: workflow.states[id]))")
-            throw CancellationError()
-        }
-
-        func waitForRunToFinish(_ id: UUID) async throws {
-            let deadline = ContinuousClock.now + .seconds(5)
-            while runner.activeProjectIDs.contains(id), ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            try #require(!runner.activeProjectIDs.contains(id))
-        }
-
-        func installs() async -> [String] { await fixture.cliCalls.filter { $0[0] == "install" }.map { $0[1] } }
-    }
-
-    @MainActor final class Gate {
-        private var continuation: CheckedContinuation<Void, Never>?
-        func pause() async { await withCheckedContinuation { continuation = $0 } }
-        func wait() async throws {
-            let deadline = ContinuousClock.now + .seconds(4)
-            while continuation == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-            try #require(continuation != nil)
-        }
-        func open() { continuation?.resume(); continuation = nil }
     }
 
     private actor FailOnce {

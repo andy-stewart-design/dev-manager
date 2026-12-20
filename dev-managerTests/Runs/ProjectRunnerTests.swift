@@ -8,7 +8,7 @@ struct ProjectRunnerTests {
 
 @Test @MainActor
 func dependencyClaimSurvivesSameBootAndOnlyVerifiedRebootRetiresIt() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "exit 0")
     let alias = root.appendingPathComponent("alias")
@@ -59,7 +59,7 @@ func dependencyClaimSurvivesSameBootAndOnlyVerifiedRebootRetiresIt() async throw
 
 @Test @MainActor
 func gitReservationAllowsQuitButBlocksConflictsUntilVerifiedReboot() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "exit 0")
     let scope = try GitRepositoryReview(project: project).scope
@@ -95,7 +95,7 @@ func gitReservationAllowsQuitButBlocksConflictsUntilVerifiedReboot() async throw
 
 @Test @MainActor
 func gitReservationVetoesQuitUntilPersistenceCanBeVerified() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "exit 0")
     let scope = try GitRepositoryReview(project: project).scope
@@ -126,7 +126,7 @@ func gitReservationVetoesQuitUntilPersistenceCanBeVerified() async throws {
 
 @Test @MainActor
 func gitReservationNeverAdoptsCollidingLaunchOrExcusesNonGitUncertainty() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "exit 0")
     let scope = try GitRepositoryReview(project: project).scope
@@ -166,7 +166,7 @@ func gitReservationNeverAdoptsCollidingLaunchOrExcusesNonGitUncertainty() async 
 
 @Test @MainActor
 func legacyUnconfirmedLaunchNeedsABootBaselineBeforeRecovery() throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "exit 0")
     let scope = try ProjectInspection(project.folderURL).scope
@@ -186,7 +186,7 @@ func legacyUnconfirmedLaunchNeedsABootBaselineBeforeRecovery() throws {
 
 @Test @MainActor
 func duplicateOrConflictingMarkersStayBlockedAcrossBoots() throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "exit 0")
     let scope = try ProjectInspection(project.folderURL).scope
@@ -210,7 +210,7 @@ func duplicateOrConflictingMarkersStayBlockedAcrossBoots() throws {
 
 @Test @MainActor
 func dependencyClaimFailsClosedOnJournalErrors() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "exit 0")
     let scope = try WorkspaceScope(folder: project.folderURL, metadata: ProjectMetadataReader.inspect(project.folderURL))
@@ -241,7 +241,7 @@ func dependencyClaimFailsClosedOnJournalErrors() async throws {
 @Test("guided workspace runs block aliases and peers until cleanup")
 @MainActor
 func guidedWorkspaceRunsBlockAliasesAndPeersUntilCleanup() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let workspace = root.appendingPathComponent("workspace")
     try FileManager.default.createDirectory(at: workspace.appendingPathComponent(".git"), withIntermediateDirectories: true)
@@ -273,7 +273,7 @@ func guidedWorkspaceRunsBlockAliasesAndPeersUntilCleanup() async throws {
 @Test("exit observation leaves the child and its status for cleanup")
 @MainActor
 func observationDoesNotReap() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let process = try spawnFixture(makeProject(in: root, scriptBody: "exit 23"))
     let owned = identity(of: process)
@@ -295,7 +295,7 @@ func observationDoesNotReap() async throws {
 @Test("cancelling observation neither stops nor reaps the running child")
 @MainActor
 func cancelExitObservation() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let process = try spawnFixture(makeProject(in: root, scriptBody: "exec /bin/sleep 5"))
     let owned = identity(of: process)
@@ -314,7 +314,7 @@ func cancelExitObservation() async throws {
 @Test("stopAll joins cleanup for several active observers")
 @MainActor
 func stopMultipleLiveRuns() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let runner = makeRunner(journal: RunJournal(url: root.appendingPathComponent("runs.json")))
     await runner.recoverStaleRuns()
@@ -335,7 +335,7 @@ func stopMultipleLiveRuns() async throws {
 @Test("stop owns ordinary children without touching a separate run")
 @MainActor
 func stopOwnsChildrenAndIsolatesRuns() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let firstProject = try makeProject(in: root, scriptBody: #"/bin/sleep 60 & child=$!; printf '%s\n' "$child" > child.pid; wait "$child""#)
     let secondProject = try makeProject(in: root, scriptBody: "exec /bin/sleep 60")
@@ -361,7 +361,7 @@ func stopOwnsChildrenAndIsolatesRuns() async throws {
 @Test("concurrent stop requests share one cleanup barrier")
 @MainActor
 func concurrentStopRequestsShareOneCleanupBarrier() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "exec /bin/sleep 30")
     let runner = makeRunner(journal: RunJournal(url: root.appendingPathComponent("runs.json")))
@@ -377,7 +377,7 @@ func concurrentStopRequestsShareOneCleanupBarrier() async throws {
 @Test("Guided launch stops rather than retaining an unrecorded process")
 @MainActor
 func guidedJournalWriteFailureStopsRun() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "exec /bin/sleep 30")
     let journalFolder = root.appendingPathComponent("journal")
@@ -412,7 +412,7 @@ func childIdentityRequiresExpectedParent() {
 @Test("startup recovers an old journal with a matching identity")
 @MainActor
 func recoversMatchingOldJournal() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "exec /bin/sleep 30")
     let owned = identity(of: try spawnFixture(project))
@@ -432,7 +432,7 @@ func recoversMatchingOldJournal() async throws {
 @Test("Quit rechecks startup recovery without trusting a discarded record")
 @MainActor
 func quitRechecksStartupRecovery() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "exec /bin/sleep 30")
     let fixture = try spawnFixture(project)
@@ -460,7 +460,7 @@ func quitRechecksStartupRecovery() async throws {
 @Test("high-rate short lines stay bounded")
 @MainActor
 func highRateShortLinesStayBounded() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "/usr/bin/yes x | /usr/bin/head -c 500000; sleep 1")
     let runner = makeRunner(journal: RunJournal(url: root.appendingPathComponent("runs.json")))
@@ -479,7 +479,7 @@ func highRateShortLinesStayBounded() async throws {
 @Test("unterminated output is capped and marked")
 @MainActor
 func unterminatedOutputIsCappedAndMarked() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "/usr/bin/head -c 131072 /dev/zero | /usr/bin/tr '\\0' x; sleep 1")
     let runner = makeRunner(journal: RunJournal(url: root.appendingPathComponent("runs.json")))
@@ -496,7 +496,7 @@ func unterminatedOutputIsCappedAndMarked() async throws {
 @Test("missing prepared executable fails to spawn without fallback")
 @MainActor
 func missingExecutableIsVisible() async throws {
-    let root = try makeRunnerTemporaryDirectory()
+    let root = try makeTestTemporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let project = try makeProject(in: root, scriptBody: "exit 0")
     let runner = ProjectRunner(journal: RunJournal(url: root.appendingPathComponent("runs.json")), prepareGuided: { verified in
@@ -530,14 +530,6 @@ private func waitForFile(_ url: URL) async throws {
         try await Task.sleep(for: .milliseconds(50))
     }
     Issue.record("Timed out waiting for child PID file")
-}
-
-@MainActor
-private func makeRunnerTemporaryDirectory() throws -> URL {
-    let url = FileManager.default.temporaryDirectory
-        .appendingPathComponent("dev-manager-runner-\(UUID().uuidString)", isDirectory: true)
-    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
-    return url
 }
 
 @MainActor

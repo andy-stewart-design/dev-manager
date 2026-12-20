@@ -2,18 +2,6 @@ import Foundation
 import Testing
 @testable import dev_manager
 
-func testVersions(_ version: String = "24.2.0") throws -> GuidedVersions {
-    try .init(nodeChoice: .exact(.init(tool: .node, version: version)!), managerChoice: .bundledNpm)
-}
-
-@MainActor
-func verifiedRunFixture(_ project: Project, node: URL = URL(fileURLWithPath: "/bin/echo")) throws -> VerifiedProject {
-    let pairing = ManagedToolchain.Selection(node: .init(tool: .node, version: "24.2.0")!,
-        nodeExecutable: node, manager: .init(tool: .npm, version: "11.0.0")!,
-        managerEntry: URL(fileURLWithPath: "/bin/sh"), bundledNpm: true)
-    return try VerifiedProject(snapshot: ProjectSnapshot(project), pairing: pairing)
-}
-
 @MainActor
 @Suite(.serialized)
 struct GuidedRunTests {
@@ -290,8 +278,7 @@ struct GuidedRunTests {
     }
 
     private func fixture() throws -> (URL, Project) {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let folder = try makeTestTemporaryDirectory()
         try Data(#"{"scripts":{"dev":"echo original","preview":"echo preview"}}"#.utf8).write(to: folder.appendingPathComponent("package.json"))
         let project = Project(id: UUID(), folderPath: folder.path, guidedScript: "dev", guidedVersions: try testVersions())
         return (folder, project)

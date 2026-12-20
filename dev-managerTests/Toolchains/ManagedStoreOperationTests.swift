@@ -6,7 +6,7 @@ import Testing
 @Suite(.timeLimit(.minutes(1)))
 struct ManagedStoreOperationTests {
     private typealias Owner = ManagedStoreOperations
-    private typealias Fixture = ManagedToolchainTests.Fixture
+    private typealias Fixture = ManagedToolchainFixture
     private let node = ManagedToolchain.Pin(tool: .node, version: "24.2.0")!
     private let other = ManagedToolchain.Pin(tool: .node, version: "24.3.0")!
     private let installed = ManagedToolchain.Pin(tool: .node, version: "24.4.0")!
@@ -209,7 +209,8 @@ struct ManagedStoreOperationTests {
         let approval = try #require(owner.reviewProvider())
         let earlyID: UUID?
         if lockAfterInitialInspection {
-            earlyID = try #require(owner.approve(approval))
+            let approvedID = try #require(owner.approve(approval))
+            earlyID = approvedID
             await journalCheck.arrived()
         } else {
             earlyID = nil

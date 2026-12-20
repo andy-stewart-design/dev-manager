@@ -55,7 +55,7 @@ final class ProvisioningModel: ObservableObject {
     private var adminEligibilityRequest: UUID?
     @Published private(set) var operationState: OperationState?
     @Published private(set) var checks: [ProvisioningCheck] = []
-    @Published private(set) var installationLogURL: URL? = ProvisioningInstallationLog.existingLogURL()
+    @Published private(set) var installationLogURL: URL?
     @Published private(set) var installationFailureLogURL: URL?
     @Published private(set) var installationLogWarning: String?
     @Published private(set) var messagePresentation: MessagePresentation?
@@ -96,6 +96,7 @@ final class ProvisioningModel: ObservableObject {
         self.homebrewInstalls = homebrewInstalls ?? HomebrewInstallCoordinator()
         inspector = dependencies.inspection
         installers = dependencies.installers
+        installationLogURL = dependencies.installers.existingLogURL()
         gitHubAuth = dependencies.gitHubAuth
         loginCoordinatorSubscription = self.loginCoordinator.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()

@@ -1,12 +1,23 @@
 #if DEBUG
 import Foundation
 import Combine
+import os
 import Testing
 @testable import dev_manager
 
 @MainActor
 @Suite("Provisioning model operation state", .timeLimit(.minutes(1)))
 struct ProvisioningModelOperationTests {
+    @Test("injected setup uses only its configured installation log")
+    func injectedInstallationLog() {
+        let model = ProvisioningModel(dependencies: .init())
+        #expect(model.installationLogURL == nil)
+
+        let log = URL(fileURLWithPath: "/fixture/provisioning.log")
+        let configured = ProvisioningModel(dependencies: .init(installers: .init(existingLogURL: { log })))
+        #expect(configured.installationLogURL == log)
+    }
+
     @Test("reopening updates administrator eligibility without another tools inspection")
     func refreshAdminEligibilityOnReopen() async {
         let eligibility = AsyncGate<ProvisioningAdminEligibility>()
@@ -142,27 +153,23 @@ struct ProvisioningModelOperationTests {
 
     @Test("cancelled full inspection retains ownership until drain")
     func cancelledFullInspectionRetainsOwnershipUntilDrain() async {
-        let inspectionProbe = InspectionProbe<ProvisioningInspection>()
+        let inspectionProbe = AsyncGate<ProvisioningInspection>()
         await inspectionProbe.resolve(inspection(githubCLIState: .missing("initial gh missing")))
-        let targetProbe = InspectionProbe<ProvisioningTargetedInspection>()
-        let calls = CallCounter()
+        let targetProbe = AsyncGate<ProvisioningTargetedInspection>()
+        let recorder = InstallationRecorderBox()
         let installCalls = CallCounter()
         let dependencies = ProvisioningModelDependencies(
             inspection: .init(
                 adminEligibility: { .administrator },
-                all: {
-                    switch await calls.next() {
-                    case 0: return await inspectionProbe.wait()
-                    default: return await inspectionProbe.wait()
-                    }
-                },
+                all: { await inspectionProbe.wait() },
                 target: { _ in await targetProbe.wait() }
             ),
             installers: .init(
                 installGitHubCLI: {
                     _ = await installCalls.next()
                     return successfulProcess()
-                }
+                },
+                recordInstallation: { recorder.record($0, $1) }
             )
         )
         let model = ProvisioningModel(dependencies: dependencies)
@@ -194,6 +201,7 @@ struct ProvisioningModelOperationTests {
         #expect(model.githubCLIContext == contextBeforeCancellation)
         #expect(model.messagePresentation == .progress("Inspecting installed tools…"))
         #expect(model.installationFailureLogURL == failureLogBeforeCancellation)
+        #expect(recorder.value == 0)
 
         let current = Task { await model.checkAgain() }
         await inspectionProbe.waitUntilStarted(3)
@@ -204,9 +212,9 @@ struct ProvisioningModelOperationTests {
 
     @Test("cancelled targeted inspection retains ownership until drain")
     func cancelledTargetedInspectionRetainsOwnershipUntilDrain() async {
-        let fullProbe = InspectionProbe<ProvisioningInspection>()
+        let fullProbe = AsyncGate<ProvisioningInspection>()
         await fullProbe.resolve(inspection(githubCLIState: .missing("gh missing")))
-        let targetProbe = InspectionProbe<ProvisioningTargetedInspection>()
+        let targetProbe = AsyncGate<ProvisioningTargetedInspection>()
         let target = ProvisioningCheck.ID.githubCLI
         let dependencies = ProvisioningModelDependencies(
             inspection: .init(
@@ -431,10 +439,11 @@ struct ProvisioningModelOperationTests {
 
     @Test("cancelled preflight retains parent tool ownership and never installs")
     func cancelledPreflightRetainsParentOwnership() async {
-        let fullProbe = InspectionProbe<ProvisioningInspection>()
+        let fullProbe = AsyncGate<ProvisioningInspection>()
         await fullProbe.resolve(inspection(githubCLIState: .missing("gh missing")))
-        let preflightProbe = InspectionProbe<ProvisioningTargetedInspection>()
+        let preflightProbe = AsyncGate<ProvisioningTargetedInspection>()
         let installCalls = CallCounter()
+        let recorder = InstallationRecorderBox()
         let dependencies = ProvisioningModelDependencies(
             inspection: .init(
                 adminEligibility: { .administrator },
@@ -445,7 +454,8 @@ struct ProvisioningModelOperationTests {
                 installGitHubCLI: {
                     _ = await installCalls.next()
                     return successfulProcess()
-                }
+                },
+                recordInstallation: { recorder.record($0, $1) }
             )
         )
         let model = ProvisioningModel(dependencies: dependencies)
@@ -465,14 +475,15 @@ struct ProvisioningModelOperationTests {
         await cancelled.value
         #expect(model.operationState == nil)
         #expect(await installCalls.value == 0)
+        #expect(recorder.value == 0)
     }
 
     @Test("cancelled postflight retains parent ownership and suppresses returned inspection")
     func cancelledPostflightRetainsParentOwnership() async {
-        let fullProbe = InspectionProbe<ProvisioningInspection>()
+        let fullProbe = AsyncGate<ProvisioningInspection>()
         await fullProbe.resolve(inspection(githubCLIState: .missing("gh missing")))
-        let targetProbe = InspectionProbe<ProvisioningTargetedInspection>()
-        let installStarted = AsyncSignal()
+        let targetProbe = AsyncGate<ProvisioningTargetedInspection>()
+        let installCalls = CallCounter()
         let recorder = InstallationRecorderBox()
         let dependencies = ProvisioningModelDependencies(
             inspection: .init(
@@ -482,7 +493,7 @@ struct ProvisioningModelOperationTests {
             ),
             installers: .init(
                 installGitHubCLI: {
-                    await installStarted.signal()
+                    _ = await installCalls.next()
                     return successfulProcess()
                 },
                 recordInstallation: { label, result in recorder.record(label, result) }
@@ -494,8 +505,8 @@ struct ProvisioningModelOperationTests {
         let installTask = Task { await model.installTool(.githubCLI) }
         await targetProbe.waitUntilStarted()
         await targetProbe.resolve(targetedInspection(.githubCLI, githubCLIState: .missing("preflight missing")))
-        await installStarted.wait()
         await targetProbe.waitUntilStarted(2)
+        #expect(await installCalls.value == 1)
         let checksBeforeCancellation = model.checks
         let ownership = model.operationState
         installTask.cancel()
@@ -566,21 +577,14 @@ private actor CallCounter {
     var value: Int { count }
 }
 
-private final class InstallationRecorderBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var countStorage = 0
+private struct InstallationRecorderBox: Sendable {
+    private let count = OSAllocatedUnfairLock(initialState: 0)
     let url = URL(fileURLWithPath: "/tmp/dev-manager-provisioning-test.log")
 
-    var value: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return countStorage
-    }
+    var value: Int { count.withLock { $0 } }
 
     func record(_ label: String, _ result: ProvisioningProcessResult) -> ProvisioningInstallationLog.AppendResult {
-        lock.lock()
-        countStorage += 1
-        lock.unlock()
+        count.withLock { $0 += 1 }
         return .wrote(url)
     }
 }
@@ -606,30 +610,15 @@ private actor CallbackBox {
     }
 }
 
-private actor AsyncSignal {
-    private var signaled = false
-    private var continuations: [CheckedContinuation<Void, Never>] = []
-
-    func wait() async {
-        if signaled { return }
-        await withCheckedContinuation { continuation in
-            continuations.append(continuation)
-        }
-    }
-
-    func signal() {
-        signaled = true
-        let waiting = continuations
-        continuations.removeAll()
-        waiting.forEach { $0.resume() }
-    }
-}
-
+/// Each wait consumes one value, even if the waiting task was cancelled.
+/// Tests can assert ownership while the operation is still suspended.
 private actor AsyncGate<Value: Sendable> {
     private var continuations: [CheckedContinuation<Value, Never>] = []
     private var pending: [Value] = []
     private var startedCount = 0
     private var startWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    var calls: Int { startedCount }
 
     func waitUntilStarted(_ expected: Int = 1) async {
         guard startedCount < expected else { return }
@@ -644,43 +633,6 @@ private actor AsyncGate<Value: Sendable> {
         if !pending.isEmpty { return pending.removeFirst() }
         return await withCheckedContinuation { continuation in
             continuations.append(continuation)
-        }
-    }
-
-    func resolve(_ value: Value) {
-        if !continuations.isEmpty {
-            continuations.removeFirst().resume(returning: value)
-        } else {
-            pending.append(value)
-        }
-    }
-}
-
-/// A deterministic, cancellation-agnostic dependency probe. It signals entry
-/// before suspending, so tests never use a yield as a proxy for operation state.
-private actor InspectionProbe<Value: Sendable> {
-    private var continuations: [CheckedContinuation<Value, Never>] = []
-    private var pending: [Value] = []
-    private var startedCount = 0
-    private var startWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
-
-    var calls: Int { startedCount }
-
-    func wait() async -> Value {
-        startedCount += 1
-        let ready = startWaiters.filter { $0.0 <= startedCount }
-        startWaiters.removeAll { $0.0 <= startedCount }
-        ready.forEach { $0.1.resume() }
-        if !pending.isEmpty { return pending.removeFirst() }
-        return await withCheckedContinuation { continuation in
-            continuations.append(continuation)
-        }
-    }
-
-    func waitUntilStarted(_ expected: Int = 1) async {
-        guard startedCount < expected else { return }
-        await withCheckedContinuation { continuation in
-            startWaiters.append((expected, continuation))
         }
     }
 
