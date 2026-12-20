@@ -30,19 +30,21 @@ final class ProjectOutputPositions {
 }
 
 struct ProjectOutputSection: View {
-    @ObservedObject var buffer: LogBuffer
+    let buffer: LogBuffer
     let position: ProjectOutputPositions.Position
     let state: RunState?
     let terminalInput: ProvisioningTerminalInput?
 
     var body: some View {
+        // Subscribe even when the text view isn't mounted yet.
+        let revision = buffer.revision
         Section {
             VStack(alignment: .leading, spacing: 4) {
                 Group {
                     if buffer.isEmpty {
                         Text("")
                     } else {
-                        OutputTextView(buffer: buffer, revision: buffer.revision, position: position)
+                        OutputTextView(buffer: buffer, revision: revision, position: position)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

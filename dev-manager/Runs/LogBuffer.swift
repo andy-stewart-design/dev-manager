@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import Observation
 
 /// Main-actor-owned retained output. It never writes to disk and is capped per project.
 @MainActor
@@ -17,9 +17,11 @@ final class ProjectOutputHistory {
 }
 
 @MainActor
-final class LogBuffer: ObservableObject {
-    @Published private(set) var revision = 0
-    private(set) var clearGeneration = 0
+@Observable
+final class LogBuffer {
+    // Only publish completed batches. A single read can update thousands of rows.
+    private(set) var revision = 0
+    @ObservationIgnored private(set) var clearGeneration = 0
 
     func publish() { revision += 1 }
 
@@ -47,12 +49,12 @@ final class LogBuffer: ObservableObject {
 
     private static let truncationMarker = "[Dev Manager truncated retained output to stay within its bounded log buffer.]\n"
 
-    private var storage: [RunLogEntry] = []
-    private var headIndex = 0
-    private var entryIndices: [UUID: Int] = [:]
-    private var truncationMarkerID: UUID?
-    private var byteCount = 0
-    private(set) var didTruncate = false
+    @ObservationIgnored private var storage: [RunLogEntry] = []
+    @ObservationIgnored private var headIndex = 0
+    @ObservationIgnored private var entryIndices: [UUID: Int] = [:]
+    @ObservationIgnored private var truncationMarkerID: UUID?
+    @ObservationIgnored private var byteCount = 0
+    @ObservationIgnored private(set) var didTruncate = false
 
     var isEmpty: Bool { activeEntryCount == 0 }
 

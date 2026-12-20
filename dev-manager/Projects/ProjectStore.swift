@@ -1,15 +1,16 @@
-import Combine
 import Darwin
 import Foundation
+import Observation
 
 @MainActor
-final class ProjectStore: ObservableObject {
+@Observable
+final class ProjectStore {
     static let schemaVersion = 4
-    private var loadedBytes: Data?
+    @ObservationIgnored private var loadedBytes: Data?
     private static let settingsByteLimit = 1024 * 1024
 
-    @Published private(set) var projects: [Project] = []
-    @Published private(set) var errorMessage: String?
+    private(set) var projects: [Project] = []
+    private(set) var errorMessage: String?
 
     let settingsURL: URL
     private(set) var isReadOnly = false

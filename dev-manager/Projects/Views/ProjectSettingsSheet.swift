@@ -3,7 +3,7 @@ import SwiftUI
 
 struct ProjectSettingsSheet: View {
     let project: Project
-    @ObservedObject var store: ProjectStore
+    let store: ProjectStore
     @ObservedObject var runner: ProjectRunner
     @ObservedObject var workflow: ProjectWorkflow
     @Environment(\.dismiss) private var dismiss
@@ -126,7 +126,7 @@ struct ProjectSettingsSheet: View {
 
 struct ProjectRemoveButton: View {
     let project: Project
-    @ObservedObject var store: ProjectStore
+    let store: ProjectStore
     @ObservedObject var runner: ProjectRunner
     @ObservedObject var workflow: ProjectWorkflow
     var onRemoved: () -> Void = {}

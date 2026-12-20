@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import os
 import Testing
 @testable import dev_manager
 
@@ -13,6 +15,32 @@ extension ProjectSnapshot {
     init(_ project: Project) throws {
         try self.init(project: project, inspection: ProjectInspection(project.folderURL))
     }
+}
+
+@Test("project list and error banner observe separate store changes")
+@MainActor
+func projectStoreObservation() throws {
+    let root = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try writePackage(at: root)
+    let store = ProjectStore(settingsURL: root.appendingPathComponent("settings.json"))
+    let changes = OSAllocatedUnfairLock(initialState: [String]())
+    withObservationTracking {
+        _ = store.projects
+    } onChange: {
+        changes.withLock { $0.append("projects") }
+    }
+    withObservationTracking {
+        _ = store.errorMessage
+    } onChange: {
+        changes.withLock { $0.append("error") }
+    }
+
+    store.report(error: ProjectStoreError.invalidFormat)
+    store.clearError()
+    #expect(changes.withLock { $0 } == ["error"])
+    _ = try store.addProject(folderURL: root, guidedScript: "dev", selection: testVersions())
+    #expect(changes.withLock { $0 } == ["error", "projects"])
 }
 
 @Test("project folders and scripts persist with stable identity")

@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @ObservedObject var store: ProjectStore
+    let store: ProjectStore
     @ObservedObject var runner: ProjectRunner
     @ObservedObject var workflow: ProjectWorkflow
     var loginCoordinator: GitHubLoginCoordinator = GitHubLoginCoordinator()
@@ -81,9 +81,7 @@ struct ContentView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            if let errorMessage = store.errorMessage {
-                StoreErrorBanner(message: errorMessage)
-            }
+            StoreErrorBanner(store: store)
         }
         .fileImporter(
             isPresented: $isShowingFolderPicker,
@@ -285,20 +283,22 @@ struct ContentView: View {
 }
 
 private struct StoreErrorBanner: View {
-    let message: String
+    let store: ProjectStore
 
     var body: some View {
-        Label {
-            Text(message)
-                .textSelection(.enabled)
-        } icon: {
-            Image(systemName: "exclamationmark.triangle.fill")
+        if let message = store.errorMessage {
+            Label {
+                Text(message)
+                    .textSelection(.enabled)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill")
+            }
+            .foregroundStyle(.orange)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(.regularMaterial)
         }
-        .foregroundStyle(.orange)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal)
-        .padding(.vertical, 8)
-        .background(.regularMaterial)
     }
 }
 

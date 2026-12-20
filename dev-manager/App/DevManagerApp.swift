@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct dev_managerApp: App {
-    @StateObject private var projectStore: ProjectStore
+    @State private var projectStore: ProjectStore
     @StateObject private var projectRunner: ProjectRunner
     @StateObject private var workflow: ProjectWorkflow
     @StateObject private var loginCoordinator = GitHubLoginCoordinator()
@@ -14,7 +14,7 @@ struct dev_managerApp: App {
 
     init() {
         let projects = ProjectStore()
-        _projectStore = StateObject(wrappedValue: projects)
+        _projectStore = State(initialValue: projects)
         do {
             managedStore = try ManagedStoreOperations.production()
             managedStoreIssue = nil
